@@ -280,6 +280,26 @@ def cscores_quantiles(
     return formatted
 
 
+def _long_all_zero_mask(normMat: np.ndarray, minBins: int) -> np.ndarray:
+    allZeroVec = np.all(normMat <= 0.0, axis=0)
+    nBins = int(allZeroVec.size)
+    maskVec = np.zeros(nBins, dtype=bool)
+    if nBins == 0 or not np.any(allZeroVec):
+        return maskVec
+    paddedVec = np.empty(nBins + 2, dtype=np.int8)
+    paddedVec[0] = 0
+    paddedVec[1 : nBins + 1] = allZeroVec
+    paddedVec[nBins + 1] = 0
+    edgesVec = np.diff(paddedVec)
+    startsVec = np.flatnonzero(edgesVec == 1)
+    endsVec = np.flatnonzero(edgesVec == -1)
+    minRun = max(1, int(minBins))
+    for startIdx, endIdx in zip(startsVec, endsVec):
+        if int(endIdx - startIdx) >= minRun:
+            maskVec[int(startIdx) : int(endIdx)] = True
+    return maskVec
+
+
 def _make_null_blocks(num_loci: int, num_blocks: int) -> list[tuple[int, int]]:
     numLoci = int(num_loci)
     numBlocks = int(num_blocks)
@@ -409,12 +429,21 @@ def _solve_cached_chromosome(chrom_: str) -> tuple[str, float, dict, np.ndarray,
     if not np.isfinite(chrom_gamma) or chrom_gamma < 0.0:
         raise ValueError(f"{chrom_} gamma must be finite and non-negative")
 
-    # apply post-budget blacklist floor only after estimateStationaryBootstrapBudget
+    # apply post-budget exclusion floor only after estimateStationaryBootstrapBudget
     solve_scores = raw_scores
-    blacklist_mask = chrom_data.get("blacklistMask")
-    if blacklist_mask is not None and np.any(blacklist_mask):
+    mappable_mask = chrom_data.get("mappableMask")
+    if mappable_mask is not None:
+        floor_mask = ~np.asarray(mappable_mask, dtype=bool)
+    else:
+        blacklist_mask = chrom_data.get("blacklistMask")
+        floor_mask = (
+            np.asarray(blacklist_mask, dtype=bool)
+            if blacklist_mask is not None
+            else None
+        )
+    if floor_mask is not None and np.any(floor_mask):
         solve_scores = raw_scores.copy()
-        solve_scores[np.asarray(blacklist_mask, dtype=bool)] = -1.0e6
+        solve_scores[floor_mask] = -1.0e6
 
     chrom_budget_blocks = None
     if state["selection_penalty"] is None:
@@ -538,11 +567,17 @@ def _build_chrom_cache(
                             "direct" if normMat.shape[0] == 1 else "directMedian"
                         ),
                     }
+                    mappableMask = ~blacklistMask
                 else:
                     if not np.all(np.isfinite(normMat)):
                         raise ValueError(f"{chrom} count matrix contains non-finite values")
                     # pass linear non-negative normMatrix because score_loci_wls applies log2(1 + x)
                     linearMat = np.maximum(normMat, 0.0)
+                    longZeroMask = _long_all_zero_mask(
+                        linearMat,
+                        max(1, 50_000 // intervalBP),
+                    )
+                    mappableMask = (~blacklistMask) & (~longZeroMask)
                     chromScores, scoreDetails = score_loci_wls(
                         linearMat,
                         interval_bp=intervalBP,
@@ -570,12 +605,17 @@ def _build_chrom_cache(
                 depPath = os.path.join(depSpoolDir, f"matrix_{chromIndex}.npy")
                 np.save(depPath, dependenceMat, allow_pickle=False)
 
+                effectiveGamma = float(peakCfg.gamma) * (
+                    100.0 / float(max(int(intervalBP), 1))
+                )
                 cacheEntry: dict[str, Any] = {
                     "intervals": chromIntervals,
                     "scores": chromScores,
                     "zScores": scoreDetails.get("z_scores"),
                     "blacklistMask": blacklistMask,
-                    "gamma": float(peakCfg.gamma),
+                    "mappableMask": mappableMask,
+                    "configuredGamma": float(peakCfg.gamma),
+                    "gamma": effectiveGamma,
                     "intervalBP": int(intervalBP),
                     "endBP": int(endBP),
                     "numLoci": int(chromScores.shape[0]),
@@ -669,15 +709,21 @@ def _build_chrom_cache(
             int(seq.generate_state(1, dtype=np.uint64)[0]) for seq in blockSeedSeqs
         )
 
-        # estimate budgets on benignly zero-masked scores before any -1e6 DP floor
+        # estimate budgets on mappable loci before any -1e6 DP floor
         for chrom, data in chrom_cache.items():
             chromScores = data["scores"]
+            chromMappableMask = data.get("mappableMask")
             intervalBP = int(data["intervalBP"])
             budgetBlocks: list[dict[str, Any]] = []
             blockSlices = _make_null_blocks(chromScores.shape[0], numNullBlocks)
             chromIntervals = np.asarray(data["intervals"], dtype=np.int64)
             for blockID, (startIdx, stopIdx) in enumerate(blockSlices):
                 blockScores = chromScores[startIdx:stopIdx]
+                blockValidMask = (
+                    chromMappableMask[startIdx:stopIdx]
+                    if chromMappableMask is not None
+                    else None
+                )
                 _, blockMeta = estimateStationaryBootstrapBudget(
                     blockScores,
                     workingSpan,
@@ -686,6 +732,8 @@ def _build_chrom_cache(
                     numBootstrap=int(peakCfg.budgetBootstrapDraws),
                     randomSeed=next(blockSeeds),
                     useLocalBootstrapRadius=bool(peakCfg.localBootstrapRadius),
+                    validMask=blockValidMask,
+                    minThreshold=0.0,
                     returnDetails=True,
                 )
                 budgetBlocks.append(
@@ -788,7 +836,10 @@ def _resolve_budgets(
         blocks = budget_metadata["budgetBlocks"]
         for block in blocks:
             unit_key = f"{chrom}:{int(block['blockID'])}"
-            block["posteriorBudgetFraction"] = float(unit_budgets[unit_key])
+            postMappable = float(unit_budgets[unit_key])
+            validFrac = float(block.get("validFraction", 1.0))
+            block["posteriorMappableBudgetFraction"] = postMappable
+            block["posteriorBudgetFraction"] = postMappable * validFrac
         budget_metadata["posteriorBudgetFraction"] = float(
             np.average(
                 [block["posteriorBudgetFraction"] for block in blocks],
@@ -845,6 +896,9 @@ def _solve_cached_chromosomes(
             "scoreLowerBoundZ": float(peakCfg.scoreLowerBoundZ),
             "broadScoreLowerBoundZ": float(peakCfg.broadScoreLowerBoundZ),
             "minimumPeakScore": float(peakCfg.minPeakScore),
+            "configuredGamma": float(
+                chrom_cache[chrom_].get("configuredGamma", chrom_cache[chrom_]["gamma"])
+            ),
             "gamma": float(chrom_cache[chrom_]["gamma"]),
             "budgetMode": str(chrom_meta["budget_mode"]),
             "softBudgetPenalty": float(chrom_meta["soft_budget_penalty"]),
@@ -969,11 +1023,20 @@ def _build_broad_parent_records(
         weak_scores = np.asarray(z_scores, dtype=np.float64) - float(
             cfg["broadScoreLowerBoundZ"]
         )
-        # zeroed blacklisted bins have positive shifted z so apply -1e6 floor before broad DP
-        blacklist_mask = chrom_data.get("blacklistMask")
-        if blacklist_mask is not None and np.any(blacklist_mask):
+        # zeroed unmappable bins have positive shifted z so apply -1e6 floor before broad DP
+        mappable_mask = chrom_data.get("mappableMask")
+        if mappable_mask is not None:
+            floor_mask = ~np.asarray(mappable_mask, dtype=bool)
+        else:
+            blacklist_mask = chrom_data.get("blacklistMask")
+            floor_mask = (
+                np.asarray(blacklist_mask, dtype=bool)
+                if blacklist_mask is not None
+                else None
+            )
+        if floor_mask is not None and np.any(floor_mask):
             weak_scores = weak_scores.copy()
-            weak_scores[np.asarray(blacklist_mask, dtype=bool)] = -1.0e6
+            weak_scores[floor_mask] = -1.0e6
 
         weak_solution, _, weak_meta = solve_chrom_exact(
             weak_scores,

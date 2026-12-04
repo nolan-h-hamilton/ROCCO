@@ -1487,7 +1487,7 @@ def _parsePeakConfig(
         "peakParams.localBootstrapRadius",
     )
     numNullBlocks = _checkInt(
-        _cfgGet(configMap, "peakParams.numNullBlocks", 4),
+        _cfgGet(configMap, "peakParams.numNullBlocks", 1),
         "peakParams.numNullBlocks",
         minVal=1,
     )

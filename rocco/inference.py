@@ -439,6 +439,8 @@ def estimateStationaryBootstrapBudget(
     numBootstrap: int = 64,
     randomSeed: int = 42,
     useLocalBootstrapRadius: bool = True,
+    validMask: np.ndarray | None = None,
+    minThreshold: float | None = None,
     returnDetails: bool = False,
 ) -> float | tuple[float, dict[str, Any]]:
     scores = np.asarray(scoreTrack, dtype=np.float64)
@@ -490,9 +492,32 @@ def estimateStationaryBootstrapBudget(
     if not isinstance(returnDetails, (bool, np.bool_)):
         raise ValueError("`returnDetails` must be boolean")
 
-    nullCenter, nullScale = _estimateStationaryNull(scores)
+    minThresholdValue: float | None = None
+    if minThreshold is not None:
+        if isinstance(minThreshold, (bool, np.bool_)) or not isinstance(
+            minThreshold,
+            (int, float, np.integer, np.floating),
+        ):
+            raise ValueError("`minThreshold` must be a finite number")
+        minThresholdValue = float(minThreshold)
+        if not np.isfinite(minThresholdValue):
+            raise ValueError("`minThreshold` must be finite")
+
+    validMaskVec: np.ndarray | None = None
+    if validMask is not None:
+        validMaskVec = np.asarray(validMask, dtype=bool)
+        if validMaskVec.shape != scores.shape:
+            raise ValueError("`validMask` must have the same shape as `scoreTrack`")
+
+    nTotal = int(scores.size)
+    nValid = int(np.count_nonzero(validMaskVec)) if validMaskVec is not None else nTotal
+    useValidMask = validMaskVec is not None and nValid >= 64
+    fitScoresVec = scores[validMaskVec] if useValidMask else scores
+    validFraction = float(nValid / nTotal) if useValidMask else 1.0
+
+    nullCenter, nullScale = _estimateStationaryNull(fitScoresVec)
     template, templateMetadata = _prepareStationaryNullTemplate(
-        scores,
+        fitScoresVec,
         nullCenter,
     )
     tailAlpha = float(stats.norm.sf(thresholdZValue))
@@ -508,19 +533,22 @@ def estimateStationaryBootstrapBudget(
         )
     )
     threshold = float(nullCenter + thresholdOffset)
-    tailTrack = scores > threshold
+    if minThresholdValue is not None and threshold < minThresholdValue:
+        threshold = float(minThresholdValue)
+    effectiveOffset = float(threshold - nullCenter)
+    tailTrack = fitScoresVec > threshold
     trackTailOccupancy = float(np.mean(tailTrack))
 
     useLocalRadius = bool(useLocalBootstrapRadius)
     maxLocalRadiusIntervals = int(1_000_000 // stepBPValue) if useLocalRadius else -1
     if useLocalRadius:
-        if blockLength >= scores.size:
-            localRadiusIntervals = int(scores.size - 1)
+        if blockLength >= fitScoresVec.size:
+            localRadiusIntervals = int(fitScoresVec.size - 1)
         else:
             localRadiusIntervals = int(
                 min(
-                    np.ceil(np.sqrt(float(blockLength * scores.size))),
-                    scores.size - 1,
+                    np.ceil(np.sqrt(float(blockLength * fitScoresVec.size))),
+                    fitScoresVec.size - 1,
                 )
             )
         localRadiusIntervals = min(
@@ -542,7 +570,7 @@ def estimateStationaryBootstrapBudget(
             ),
             dtype=np.float64,
         )
-        nullOccupancies[drawIndex] = float(np.mean(draw > thresholdOffset))
+        nullOccupancies[drawIndex] = float(np.mean(draw > effectiveOffset))
 
     nullTailOccupancy = float(np.mean(nullOccupancies))
     nullTailOccupancySD = float(np.std(nullOccupancies, ddof=1))
@@ -550,7 +578,7 @@ def estimateStationaryBootstrapBudget(
     signedTailExcess = float(trackTailOccupancy - nullTailOccupancy)
     budgetFraction = float(max(signedTailExcess, 0.0))
 
-    essMaxLag = int(min(scores.size - 1, blockLength))
+    essMaxLag = int(min(fitScoresVec.size - 1, blockLength))
     effectiveTotalCount, autocorrelationTime, essLagsUsed = (
         _estimate_effective_sample_size(
             tailTrack.astype(np.float64),
@@ -579,18 +607,21 @@ def estimateStationaryBootstrapBudget(
         "tailAlpha": float(tailAlpha),
         "thresholdOffset": float(thresholdOffset),
         "threshold": float(threshold),
+        "minThreshold": minThresholdValue,
         "trackTailOccupancy": float(trackTailOccupancy),
         "nullTailOccupancy": float(nullTailOccupancy),
         "nullTailOccupancySD": float(nullTailOccupancySD),
         "nullTailMCSE": float(nullTailMCSE),
         "signedTailExcess": float(signedTailExcess),
         "budgetFraction": float(budgetFraction),
+        "validFraction": float(validFraction),
         "effectiveCount": float(effectiveCount),
         "effectiveTotalCount": float(effectiveTotalCount),
         "autocorrelationTime": float(autocorrelationTime),
         "essMaxLag": int(essMaxLag),
         "essLagsUsed": int(essLagsUsed),
-        "numLoci": int(scores.size),
+        "numLoci": int(nTotal),
+        "numValidLoci": int(fitScoresVec.size),
     }
     return budgetFraction, details
 

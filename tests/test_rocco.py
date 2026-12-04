@@ -2902,3 +2902,170 @@ def test_low_memory_spool_cleanup_on_exception(tmp_path, monkeypatch):
     assert len(seen_spool_paths) == 1
     assert not seen_spool_paths[0].exists()
     assert not seen_spool_paths[0].parent.exists()
+
+
+@pytest.mark.correctness
+def test_c1_valid_mask_mappable_budget_scaling_and_min_threshold():
+    rng = np.random.default_rng(2026)
+    n_euch = 1000
+    n_gap = 1500
+    euch_scores = rng.normal(-0.4, 0.12, size=n_euch)
+    euch_scores[100:140] = 2.0
+    euch_scores[600:650] = 2.2
+
+    # unmasked centromere gap at ~0 shifts nullCenter upward when validMask is omitted
+    full_scores = np.concatenate([np.full(n_gap, -0.01, dtype=np.float64), euch_scores])
+    valid_mask = np.concatenate(
+        [np.zeros(n_gap, dtype=bool), np.ones(n_euch, dtype=bool)]
+    )
+
+    bud_clean, meta_clean = estimateStationaryBootstrapBudget(
+        euch_scores,
+        16,
+        stepBP=100,
+        numBootstrap=16,
+        randomSeed=7,
+        returnDetails=True,
+    )
+    bud_masked, meta_masked = estimateStationaryBootstrapBudget(
+        full_scores,
+        16,
+        stepBP=100,
+        numBootstrap=16,
+        randomSeed=7,
+        validMask=valid_mask,
+        returnDetails=True,
+    )
+    _, meta_unmasked = estimateStationaryBootstrapBudget(
+        full_scores,
+        16,
+        stepBP=100,
+        numBootstrap=16,
+        randomSeed=7,
+        returnDetails=True,
+    )
+
+    assert bud_masked == pytest.approx(bud_clean)
+    assert meta_masked["nullCenter"] == pytest.approx(meta_clean["nullCenter"])
+    assert meta_masked["threshold"] == pytest.approx(meta_clean["threshold"])
+    assert meta_masked["validFraction"] == pytest.approx(n_euch / (n_euch + n_gap))
+    assert meta_unmasked["threshold"] > meta_masked["threshold"] + 0.5
+
+    # left-censored sparse track where nullCenter + thresholdOffset < 0 gets floored at 0
+    sparse = np.full(1000, -0.60, dtype=np.float64)
+    sparse[:250] += rng.uniform(-0.08, 0.0, size=250)
+    sparse[600:950] = -0.15
+    sparse[950:990] = 1.5
+    bud_unfloored, meta_unfloored = estimateStationaryBootstrapBudget(
+        sparse,
+        12,
+        stepBP=100,
+        numBootstrap=16,
+        randomSeed=11,
+        returnDetails=True,
+    )
+    bud_floored, meta_floored = estimateStationaryBootstrapBudget(
+        sparse,
+        12,
+        stepBP=100,
+        numBootstrap=16,
+        randomSeed=11,
+        minThreshold=0.0,
+        returnDetails=True,
+    )
+    assert meta_unfloored["threshold"] < 0.0
+    assert meta_floored["threshold"] == pytest.approx(0.0)
+    assert bud_floored < bud_unfloored
+
+    # _resolve_budgets converts pooled mappable posterior to full-grid DP budget
+    chrom_cache = {
+        "chr1": {
+            "budgetMetadata": {
+                "budgetBlocks": [
+                    {
+                        "blockID": 0,
+                        "numLoci": 1000,
+                        "effectiveCount": 20.0,
+                        "effectiveTotalCount": 400.0,
+                        "validFraction": 0.6,
+                    }
+                ]
+            }
+        }
+    }
+    chrom_budgets, _ = ROCCO_IMPL._resolve_budgets(
+        chrom_cache,
+        {
+            "budget": None,
+            "scaleChromBudgets": 1.0,
+            "budgetPosteriorQuantile": 0.1,
+            "selectionPenalty": None,
+        },
+    )
+    blk = chrom_budgets["chr1"]["budgetBlocks"][0]
+    assert blk["posteriorBudgetFraction"] == pytest.approx(
+        blk["posteriorMappableBudgetFraction"] * 0.6
+    )
+
+    # _long_all_zero_mask flags only contiguous all-zero runs >= minBins
+    mat = np.ones((2, 30), dtype=np.float64)
+    mat[:, 2:10] = 0.0
+    mat[:, 15:18] = 0.0
+    mat[0, 20:28] = 0.0
+    zero_mask = ROCCO_IMPL._long_all_zero_mask(mat, minBins=5)
+    assert np.all(zero_mask[2:10])
+    assert not np.any(zero_mask[:2])
+    assert not np.any(zero_mask[10:])
+
+
+@pytest.mark.correctness
+def test_c2_gamma_scales_inversely_with_interval_size_bp(tmp_path):
+    chrom_len = 80_000
+    sizes_file = tmp_path / "c2.sizes"
+    sizes_file.write_text(f"chr1\t{chrom_len}\n", encoding="utf-8")
+    rng = np.random.default_rng(3030)
+    bg_path = tmp_path / "c2.bedgraph"
+    bg_lines = []
+    centers = (18_000, 40_000, 62_000)
+    for start in range(0, chrom_len, 50):
+        mid = start + 25
+        val = float(rng.normal(0.0, 0.2))
+        for center in centers:
+            val += 8.0 * float(np.exp(-0.5 * ((mid - center) / 350.0) ** 2))
+        bg_lines.append(f"chr1\t{start}\t{start + 50}\t{val:.4f}\n")
+    bg_path.write_text("".join(bg_lines), encoding="utf-8")
+
+    widths_by_step = {}
+    peaks_by_step = {}
+    for step_bp, expected_gamma in ((50, 2.0), (100, 1.0), (200, 0.5)):
+        cfg = resolveConfig(
+            {
+                "genomeParams": {
+                    "chromSizesFile": str(sizes_file),
+                    "useBlacklist": False,
+                },
+                "inputParams": {"files": [str(bg_path)]},
+                "countingParams": {
+                    "intervalSizeBP": step_bp,
+                    "normMethod": "NONE",
+                },
+                "peakParams": {
+                    "gamma": 1.0,
+                    "budgetBootstrapDraws": 16,
+                    "bootstrapDraws": 50,
+                    "windowCount": 32,
+                },
+                "outputParams": {"outputFile": str(tmp_path / f"peaks_{step_bp}.bed")},
+            }
+        )
+        cache, _ = ROCCO_IMPL._build_chrom_cache(cfg)
+        assert cache["chr1"]["configuredGamma"] == pytest.approx(1.0)
+        assert cache["chr1"]["gamma"] == pytest.approx(expected_gamma)
+
+        out = run_rocco(cfg)
+        records = _load_bed_records(Path(out["outputFile"]))
+        peaks_by_step[step_bp] = len(records)
+        widths_by_step[step_bp] = float(np.median([e - s for _, s, e in records]))
+
+    assert peaks_by_step[50] == peaks_by_step[100] == len(centers)
+    assert abs(widths_by_step[50] - widths_by_step[100]) <= 200.0

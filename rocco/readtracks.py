@@ -129,7 +129,6 @@ def _automaticThreadCount(specs: Sequence[ccounts.SourceSpec]) -> int:
     handleCount = sum(spec.sourceKind != "H5AD" for spec in specs)
     if handleCount == 0:
         return 1
-    # paired-end or fragment-length inspection can open an additional BAM handle
     handleCount += int(any(spec.sourceKind == "BAM" for spec in specs))
 
     try:
