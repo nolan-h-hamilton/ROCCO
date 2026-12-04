@@ -1,5 +1,6 @@
 import os
 
+from Cython.Build import cythonize
 from setuptools import Extension, find_packages, setup
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -42,11 +43,13 @@ extensions = [
     ),
     Extension(
         "rocco._wls",
-        sources=[
-            "rocco/_wls.c",
-            "rocco/native/wls_backend.c",
-        ],
-        include_dirs=[get_numpy_include(), "rocco"],
+        sources=["rocco/_wls.c"],
+        include_dirs=[get_numpy_include()],
+        extra_compile_args=BASE_COMPILE_ARGS,
+    ),
+    Extension(
+        "rocco._gls",
+        sources=["rocco/_gls.pyx"],
         extra_compile_args=BASE_COMPILE_ARGS,
     ),
 ]
@@ -90,9 +93,12 @@ setup(
         "ChIP-seq",
     ],
     python_requires=">=3.10, <4",
-    ext_modules=extensions,
+    ext_modules=cythonize(
+        extensions,
+        compiler_directives={"language_level": "3"},
+    ),
     install_requires=[
-        "ccounts>=0.6.0b0",
+        "ccounts>=0.7.0b0",
         "numpy>=2.1",
         "scipy>=1.11",
         "pandas>=2.0",

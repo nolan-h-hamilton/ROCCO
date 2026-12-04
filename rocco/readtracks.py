@@ -1,4 +1,4 @@
-"""ccounts adapter for track reading, library normalization, and blacklist masking."""
+"""ccounts adapter for track reading, library normalization, length-scale estimation, and blacklist masking."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 import logging
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -22,6 +23,12 @@ logger = logging.getLogger(__name__)
 _MAX_DIRECT_READ_BINS = 500_000
 _SF_TARGET_ELIGIBLE_BINS = 10_000
 _SF_MIN_REF_DIST = 10
+_FALLBACK_LENGTH_SCALE_BP = 3000.0
+_FALLBACK_WORKING_SPAN_BP = 5000.0
+_CCOUNTS_DEFAULT_LENGTH_SCALE_BIN_BP = 150
+_DEFAULT_SCALE_START_BP = 500
+_MAX_CI_SCALE_MULTIPLIER = 4.0
+_PRESCORED_QUANT_LEVELS = 100_000.0
 
 
 def _resolveBamExtensions(
@@ -639,9 +646,830 @@ def readChromosomeTrack(
     }
 
 
+def _mergeExclusionIntervals(
+    intervals: Sequence[tuple[int, int]],
+    chromLen: int,
+) -> list[tuple[int, int]]:
+    clamped: list[tuple[int, int]] = []
+    limit = int(chromLen)
+    for startRaw, endRaw in intervals:
+        start = max(0, int(startRaw))
+        end = min(limit, int(endRaw))
+        if end > start:
+            clamped.append((start, end))
+    if not clamped:
+        return []
+    clamped.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in clamped:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _unmaskedSpans(
+    chromLen: int,
+    exclusions: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    limit = int(chromLen)
+    for left, right in exclusions:
+        if left > cursor:
+            spans.append((cursor, int(left)))
+        if right > cursor:
+            cursor = int(right)
+    if limit > cursor:
+        spans.append((cursor, limit))
+    return spans
+
+
+def _matchedCcountsAssembly(chromSizes: Mapping[str, int]) -> str | None:
+    matches = [
+        assembly
+        for assembly, sizes in ccounts.assemblyChromosomeSizes.items()
+        if all(
+            sizes.get(chrom) == int(length)
+            for chrom, length in chromSizes.items()
+        )
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _minimumLengthScaleBlockBP(
+    method: str,
+    binSizeBP: int,
+    scaleStartBP: int | None,
+) -> int:
+    step = int(binSizeBP)
+    if method == "dob":
+        lowerBP = max(4 * step, 0 if scaleStartBP is None else int(scaleStartBP))
+        minBins = (lowerBP + step - 1) // step
+        if minBins % 2 == 1:
+            minBins += 1
+        return 3 * minBins * step
+    lowerBP = max(3 * step, 0 if scaleStartBP is None else int(scaleStartBP))
+    minBins = (lowerBP + step - 1) // step
+    if minBins % 2 == 0:
+        minBins += 1
+    return max(minBins * step, lowerBP)
+
+
+def _resolveLengthScaleGrid(
+    method: str,
+    binSizeBP: int,
+    requestedBlockWidthBP: int,
+    maxUnmaskedSpanBP: int,
+    scaleStartBP: int | None = _DEFAULT_SCALE_START_BP,
+) -> tuple[int, int | None, int] | None:
+    step = int(binSizeBP)
+    maxUsableBP = (int(maxUnmaskedSpanBP) // step) * step
+    if maxUsableBP <= 0:
+        return None
+
+    effScaleStartBP: int | None = scaleStartBP
+    minBlockBP = _minimumLengthScaleBlockBP(method, step, effScaleStartBP)
+    if maxUsableBP < minBlockBP and effScaleStartBP is not None:
+        effScaleStartBP = None
+        minBlockBP = _minimumLengthScaleBlockBP(method, step, None)
+    if maxUsableBP < minBlockBP:
+        return None
+
+    reqSnappedBP = max(minBlockBP, (int(requestedBlockWidthBP) // step) * step)
+    if reqSnappedBP <= maxUsableBP:
+        blockWidthBP = reqSnappedBP
+    elif maxUsableBP >= 2 * minBlockBP:
+        # halve short-chrom block width so multiple block starts remain eligible for IJ CIs
+        blockWidthBP = max(minBlockBP, ((maxUsableBP // 2) // step) * step)
+    else:
+        blockWidthBP = maxUsableBP
+
+    if effScaleStartBP is not None and effScaleStartBP > blockWidthBP:
+        effScaleStartBP = None
+        minBlockBP = _minimumLengthScaleBlockBP(method, step, None)
+        if blockWidthBP < minBlockBP:
+            return None
+    return int(blockWidthBP), effScaleStartBP, int(minBlockBP)
+
+
+def _compactSampleLengthScale(sampleResult: Mapping[str, Any]) -> dict[str, Any]:
+    keepKeys = (
+        "sampleID",
+        "status",
+        "scaleBP",
+        "logScale",
+        "logSE",
+        "CILowerBP",
+        "CIUpperBP",
+        "CIStatus",
+        "totalEvents",
+        "analyzedBP",
+        "meanEventsPerBin",
+        "positiveScaleCount",
+        "activeBlockCount",
+        "logSD",
+        "q25BP",
+        "q50BP",
+        "q75BP",
+        "q90BP",
+        "peakWidthBP",
+        "excessCV2",
+        "signalZScore",
+        "coveredBP",
+        "coveredFraction",
+        "supportedBinCount",
+        "supportedBlockCount",
+        "lowerGridLimited",
+        "upperGridLimited",
+        "upperGridFraction",
+    )
+    return {key: sampleResult[key] for key in keepKeys if key in sampleResult}
+
+
+def _summarizeCcountsLengthScale(
+    rawResult: Mapping[str, Any] | None,
+    *,
+    intervalBP: int,
+    method: str,
+    blockWidthBP: int,
+    binSizeBP: int,
+    sampleCount: int,
+    fallbackReason: str | None = None,
+) -> dict[str, Any]:
+    step = max(int(intervalBP), 1)
+    if rawResult is not None:
+        rawScale = rawResult.get("scaleBP")
+        status = str(rawResult.get("status", "fallback"))
+        hasValidScale = (
+            status == "estimated"
+            and rawScale is not None
+            and np.isfinite(float(rawScale))
+            and float(rawScale) > 0.0
+        )
+    else:
+        rawScale = None
+        status = "fallback"
+        hasValidScale = False
+
+    if hasValidScale and rawResult is not None:
+        usedFallback = False
+        reason = None
+        scaleBP = float(rawScale)
+        ciLower = rawResult.get("CILowerBP")
+        ciUpper = rawResult.get("CIUpperBP")
+        if (
+            ciUpper is not None
+            and np.isfinite(float(ciUpper))
+            and float(ciUpper) > 0.0
+        ):
+            # cap noise-inflated IJ upper bounds while keeping tight signal CIs intact
+            maxCapBP = max(
+                scaleBP,
+                min(float(blockWidthBP), _MAX_CI_SCALE_MULTIPLIER * scaleBP),
+            )
+            workingSpanBP = float(max(scaleBP, min(float(ciUpper), maxCapBP)))
+        else:
+            workingSpanBP = scaleBP
+        workingSpanBP = float(max(float(step), workingSpanBP))
+        workingSpanIntervals = max(1, int(math.ceil(workingSpanBP / float(step))))
+        settings = rawResult.get("settings") or {}
+        sampledBlocks = int(settings.get("sampledBlockCount", 0))
+        resolvedBlockWidthBP = int(settings.get("blockWidthBP", blockWidthBP))
+        resolvedBinSizeBP = int(settings.get("binSizeBP", binSizeBP))
+        sampleSummaries = [
+            _compactSampleLengthScale(entry)
+            for entry in rawResult.get("sampleResults", ())
+        ]
+        return {
+            "method": str(settings.get("method", method)),
+            "status": status,
+            "usedFallback": usedFallback,
+            "fallbackReason": reason,
+            "scaleBP": scaleBP,
+            "rawScaleBP": scaleBP,
+            "logScale": (
+                None
+                if rawResult.get("logScale") is None
+                else float(rawResult["logScale"])
+            ),
+            "logSE": (
+                None if rawResult.get("logSE") is None else float(rawResult["logSE"])
+            ),
+            "CILowerBP": None if ciLower is None else float(ciLower),
+            "CIUpperBP": None if ciUpper is None else float(ciUpper),
+            "CIStatus": rawResult.get("CIStatus"),
+            "workingSpanBP": workingSpanBP,
+            "workingSpanIntervals": workingSpanIntervals,
+            "sampledBlockCount": sampledBlocks,
+            "blockWidthBP": resolvedBlockWidthBP,
+            "binSizeBP": resolvedBinSizeBP,
+            "sampleCount": int(rawResult.get("sampleCount", sampleCount)),
+            "definedSampleCount": int(rawResult.get("definedSampleCount", 0)),
+            "runtimeSeconds": float(rawResult.get("runtimeSeconds", 0.0)),
+            "sampleResults": sampleSummaries,
+        }
+
+    reason = fallbackReason if fallbackReason is not None else status
+    workingSpanBP = float(max(float(step), _FALLBACK_WORKING_SPAN_BP))
+    workingSpanIntervals = max(1, int(math.ceil(workingSpanBP / float(step))))
+    settings = (rawResult.get("settings") or {}) if rawResult is not None else {}
+    sampleSummaries = (
+        [_compactSampleLengthScale(entry) for entry in rawResult.get("sampleResults", ())]
+        if rawResult is not None
+        else []
+    )
+    return {
+        "method": str(settings.get("method", method)),
+        "status": status,
+        "usedFallback": True,
+        "fallbackReason": str(reason),
+        "scaleBP": float(_FALLBACK_LENGTH_SCALE_BP),
+        "rawScaleBP": None,
+        "logScale": None,
+        "logSE": None,
+        "CILowerBP": None,
+        "CIUpperBP": None,
+        "CIStatus": rawResult.get("CIStatus") if rawResult is not None else None,
+        "workingSpanBP": workingSpanBP,
+        "workingSpanIntervals": workingSpanIntervals,
+        "sampledBlockCount": int(settings.get("sampledBlockCount", 0)),
+        "blockWidthBP": int(settings.get("blockWidthBP", blockWidthBP)),
+        "binSizeBP": int(settings.get("binSizeBP", binSizeBP)),
+        "sampleCount": int(
+            rawResult.get("sampleCount", sampleCount)
+            if rawResult is not None
+            else sampleCount
+        ),
+        "definedSampleCount": int(
+            rawResult.get("definedSampleCount", 0) if rawResult is not None else 0
+        ),
+        "runtimeSeconds": float(
+            rawResult.get("runtimeSeconds", 0.0) if rawResult is not None else 0.0
+        ),
+        "sampleResults": sampleSummaries,
+    }
+
+
+def _providedLengthScaleSummary(
+    lengthScaleBP: int,
+    *,
+    intervalBP: int,
+    sampleCount: int,
+) -> dict[str, Any]:
+    step = max(int(intervalBP), 1)
+    scaleBP = float(int(lengthScaleBP))
+    workingSpanBP = float(max(float(step), scaleBP))
+    workingSpanIntervals = max(1, int(math.ceil(workingSpanBP / float(step))))
+    return {
+        "method": "provided",
+        "status": "provided",
+        "usedFallback": False,
+        "fallbackReason": None,
+        "scaleBP": scaleBP,
+        "rawScaleBP": scaleBP,
+        "logScale": float(math.log(scaleBP)),
+        "logSE": None,
+        "CILowerBP": None,
+        "CIUpperBP": None,
+        "CIStatus": None,
+        "workingSpanBP": workingSpanBP,
+        "workingSpanIntervals": workingSpanIntervals,
+        "sampledBlockCount": 0,
+        "blockWidthBP": 0,
+        "binSizeBP": step,
+        "sampleCount": int(sampleCount),
+        "definedSampleCount": int(sampleCount),
+        "runtimeSeconds": 0.0,
+        "sampleResults": [],
+    }
+
+
+def _buildLengthScaleOptions(
+    baseOptions: Mapping[str, Any],
+    *,
+    binSizeBP: int | None,
+    effectiveBinSizeBP: int,
+    blockCount: int,
+    blockWidthBP: int,
+    scaleStartBP: int | None,
+) -> ccounts.LengthScaleOptions:
+    optDict = dict(baseOptions)
+    optDict["binSizeBP"] = binSizeBP
+    optDict["blockCount"] = max(1, int(blockCount))
+    optDict["blockWidthBP"] = int(blockWidthBP)
+    optDict["scaleStartBP"] = scaleStartBP
+    if (
+        optDict.get("scaleEndBP") is not None
+        and scaleStartBP is not None
+        and int(optDict["scaleEndBP"]) < int(scaleStartBP)
+    ):
+        optDict["scaleEndBP"] = int(blockWidthBP)
+    if optDict.get("method") == "music" and optDict.get("backgroundWindowBP") is not None:
+        optDict["backgroundWindowBP"] = max(
+            int(optDict["backgroundWindowBP"]),
+            int(effectiveBinSizeBP),
+        )
+    return ccounts.LengthScaleOptions(**optDict)
+
+
+def estimateLengthScale(
+    reader: ccounts.Reader,
+    config: RoccoConfig,
+    chromSizes: Mapping[str, int] | None = None,
+    blacklistRanges: Mapping[str, Sequence[tuple[int, int]]] | None = None,
+    *,
+    chromosomes: Sequence[str] | None = None,
+    coveredRanges: Mapping[str, tuple[int, int]] | None = None,
+) -> dict[str, Any]:
+    """Estimate feature length scale and dependence span from count inputs via ccounts."""
+    peakCfg = config.peakParams
+    intervalBP = int(reader.grid.binSizeBP)
+    nSamples = len(reader.sampleIDs)
+
+    if peakCfg.lengthScaleBP is not None:
+        return _providedLengthScaleSummary(
+            peakCfg.lengthScaleBP,
+            intervalBP=intervalBP,
+            sampleCount=nSamples,
+        )
+
+    baseOptions = dict(peakCfg.lengthScaleOptions)
+    method = str(baseOptions["method"])
+    requestedBlockCount = int(baseOptions["blockCount"])
+    requestedBlockWidthBP = int(baseOptions["blockWidthBP"])
+    configuredScaleStartBP = baseOptions.get("scaleStartBP")
+
+    if chromosomes is None:
+        territory = reader.commonFeatureTerritory(
+            chromosomes=list(config.genomeParams.chromosomes)
+        )
+        candidateChroms = [
+            chrom
+            for chrom in territory["usedChromosomes"]
+            if chrom in reader.grid.chromosomeSizes
+        ]
+    else:
+        candidateChroms = [
+            chrom for chrom in chromosomes if chrom in reader.grid.chromosomeSizes
+        ]
+
+    excludeForNorm = set(config.genomeParams.excludeForNorm)
+    scaleChroms = [c for c in candidateChroms if c not in excludeForNorm]
+    if not scaleChroms:
+        scaleChroms = candidateChroms
+
+    if not scaleChroms:
+        return _summarizeCcountsLengthScale(
+            None,
+            intervalBP=intervalBP,
+            method=method,
+            blockWidthBP=requestedBlockWidthBP,
+            binSizeBP=intervalBP,
+            sampleCount=nSamples,
+            fallbackReason="no_shared_chromosomes",
+        )
+
+    hasH5AD = any(sample.sourceKind == "H5AD" for sample in config.inputParams.samples)
+    hasBinnedSource = any(
+        sample.sourceKind in {"H5AD", "BEDGRAPH"}
+        for sample in config.inputParams.samples
+    )
+    configuredBinSizeBP = baseOptions.get("binSizeBP")
+    if hasH5AD and configuredBinSizeBP not in (None, intervalBP):
+        logger.warning(
+            "H5AD counts cannot be rebinned; using intervalSizeBP=%d instead of lengthScaleOptions.binSizeBP=%d",
+            intervalBP,
+            int(configuredBinSizeBP),
+        )
+        explicitBinSizeBP: int | None = intervalBP
+        effectiveBinSizeBP = intervalBP
+    elif hasBinnedSource:
+        explicitBinSizeBP = intervalBP if configuredBinSizeBP is None else int(configuredBinSizeBP)
+        effectiveBinSizeBP = explicitBinSizeBP
+    elif configuredBinSizeBP is not None:
+        explicitBinSizeBP = int(configuredBinSizeBP)
+        effectiveBinSizeBP = explicitBinSizeBP
+    else:
+        explicitBinSizeBP = None
+        effectiveBinSizeBP = _CCOUNTS_DEFAULT_LENGTH_SCALE_BIN_BP
+
+    resolvedCovered: dict[str, tuple[int, int]] = {}
+    for chrom in scaleChroms:
+        chromLen = int(reader.grid.chromosomeSizes[chrom])
+        if coveredRanges is not None and chrom in coveredRanges:
+            startBP, endBP = coveredRanges[chrom]
+            startBP = max(0, min(chromLen, int(startBP)))
+            endBP = max(0, min(chromLen, int(endBP)))
+        else:
+            ranges: list[tuple[int, int]] = []
+            missingSample = False
+            for sampleID in reader.sampleIDs:
+                try:
+                    startRaw, endRaw = reader.chromRange(sampleID, chrom)
+                except ccounts.exceptions.SourceError:
+                    missingSample = True
+                    break
+                if int(endRaw) > int(startRaw):
+                    ranges.append((int(startRaw), int(endRaw)))
+            if missingSample or not ranges:
+                continue
+            startBP = (min(s for s, _ in ranges) // intervalBP) * intervalBP
+            endBP = min(
+                chromLen,
+                ((max(e for _, e in ranges) + intervalBP - 1) // intervalBP)
+                * intervalBP,
+            )
+        if endBP > startBP:
+            resolvedCovered[chrom] = (startBP, endBP)
+
+    if not resolvedCovered:
+        return _summarizeCcountsLengthScale(
+            None,
+            intervalBP=intervalBP,
+            method=method,
+            blockWidthBP=requestedBlockWidthBP,
+            binSizeBP=effectiveBinSizeBP,
+            sampleCount=nSamples,
+            fallbackReason="no_covered_regions",
+        )
+
+    matchedAssembly = _matchedCcountsAssembly(reader.grid.chromosomeSizes)
+    assemblyBL = (
+        ccounts.assemblyBlacklistRanges.get(matchedAssembly, {})
+        if matchedAssembly is not None
+        else {}
+    )
+
+    excludeRanges: dict[str, list[tuple[int, int]]] = {}
+    spansByChrom: dict[str, list[tuple[int, int]]] = {}
+    for chrom, chromLenRaw in reader.grid.chromosomeSizes.items():
+        chromLen = int(chromLenRaw)
+        if chrom not in resolvedCovered:
+            excludeRanges[chrom] = [(0, chromLen)]
+            continue
+        startBP, endBP = resolvedCovered[chrom]
+        rawIntervals: list[tuple[int, int]] = []
+        if startBP > 0:
+            rawIntervals.append((0, startBP))
+        if blacklistRanges and chrom in blacklistRanges:
+            rawIntervals.extend(blacklistRanges[chrom])
+        if endBP < chromLen:
+            rawIntervals.append((endBP, chromLen))
+        merged = _mergeExclusionIntervals(rawIntervals, chromLen)
+        if merged:
+            excludeRanges[chrom] = merged
+
+        # include built-in assembly blacklist when estimating available span width
+        effectiveExcl = _mergeExclusionIntervals(
+            [*merged, *assemblyBL.get(chrom, ())],
+            chromLen,
+        )
+        spans = _unmaskedSpans(chromLen, effectiveExcl)
+        if spans:
+            spansByChrom[chrom] = spans
+
+    maxUnmaskedSpanBP = max(
+        (end - start for spans in spansByChrom.values() for start, end in spans),
+        default=0,
+    )
+    gridChoice = _resolveLengthScaleGrid(
+        method,
+        effectiveBinSizeBP,
+        requestedBlockWidthBP,
+        maxUnmaskedSpanBP,
+        scaleStartBP=configuredScaleStartBP,
+    )
+    if (
+        gridChoice is None
+        and not hasBinnedSource
+        and configuredBinSizeBP is None
+        and intervalBP < effectiveBinSizeBP
+    ):
+        explicitBinSizeBP = intervalBP
+        effectiveBinSizeBP = intervalBP
+        gridChoice = _resolveLengthScaleGrid(
+            method,
+            effectiveBinSizeBP,
+            requestedBlockWidthBP,
+            maxUnmaskedSpanBP,
+            scaleStartBP=configuredScaleStartBP,
+        )
+
+    if gridChoice is None:
+        return _summarizeCcountsLengthScale(
+            None,
+            intervalBP=intervalBP,
+            method=method,
+            blockWidthBP=requestedBlockWidthBP,
+            binSizeBP=effectiveBinSizeBP,
+            sampleCount=nSamples,
+            fallbackReason="insufficient_unmasked_span",
+        )
+
+    blockWidthBP, scaleStartBP, minBlockBP = gridChoice
+
+    def _eligibleStartCount(widthBP: int) -> int:
+        total = 0
+        for spans in spansByChrom.values():
+            for spanStart, spanEnd in spans:
+                first = (spanStart + effectiveBinSizeBP - 1) // effectiveBinSizeBP
+                stop = (spanEnd - widthBP) // effectiveBinSizeBP + 1
+                if stop > first:
+                    total += stop - first
+        return total
+
+    while True:
+        eligibleStarts = _eligibleStartCount(blockWidthBP)
+        effectiveBlockCount = (
+            min(requestedBlockCount, eligibleStarts)
+            if eligibleStarts > 0
+            else requestedBlockCount
+        )
+        options = _buildLengthScaleOptions(
+            baseOptions,
+            binSizeBP=explicitBinSizeBP,
+            effectiveBinSizeBP=effectiveBinSizeBP,
+            blockCount=effectiveBlockCount,
+            blockWidthBP=blockWidthBP,
+            scaleStartBP=scaleStartBP,
+        )
+        try:
+            rawResult = reader.estimateLengthScale(
+                options=options,
+                excludeRanges=excludeRanges,
+            )
+            return _summarizeCcountsLengthScale(
+                rawResult,
+                intervalBP=intervalBP,
+                method=method,
+                blockWidthBP=blockWidthBP,
+                binSizeBP=effectiveBinSizeBP,
+                sampleCount=nSamples,
+            )
+        except ccounts.exceptions.EstimateError:
+            # built-in assembly gaps can split spans below blockWidthBP on targeted inputs
+            nextWidthBP = ((blockWidthBP // 2) // effectiveBinSizeBP) * effectiveBinSizeBP
+            if nextWidthBP < minBlockBP and scaleStartBP is not None:
+                scaleStartBP = None
+                minBlockBP = _minimumLengthScaleBlockBP(
+                    method, effectiveBinSizeBP, None
+                )
+            if nextWidthBP < minBlockBP and blockWidthBP > minBlockBP:
+                nextWidthBP = minBlockBP
+            if nextWidthBP < minBlockBP or nextWidthBP >= blockWidthBP:
+                logger.warning(
+                    "ccounts length-scale estimation lacked eligible blocks; using fallback"
+                )
+                return _summarizeCcountsLengthScale(
+                    None,
+                    intervalBP=intervalBP,
+                    method=method,
+                    blockWidthBP=blockWidthBP,
+                    binSizeBP=effectiveBinSizeBP,
+                    sampleCount=nSamples,
+                    fallbackReason="insufficient_eligible_blocks",
+                )
+            blockWidthBP = nextWidthBP
+            if scaleStartBP is not None and scaleStartBP > blockWidthBP:
+                scaleStartBP = None
+                minBlockBP = _minimumLengthScaleBlockBP(
+                    method, effectiveBinSizeBP, None
+                )
+        except (ccounts.exceptions.CountError, ccounts.exceptions.InputError) as exc:
+            logger.warning(
+                "ccounts length-scale estimation failed (%s); using fallback",
+                exc,
+            )
+            return _summarizeCcountsLengthScale(
+                None,
+                intervalBP=intervalBP,
+                method=method,
+                blockWidthBP=blockWidthBP,
+                binSizeBP=effectiveBinSizeBP,
+                sampleCount=nSamples,
+                fallbackReason=type(exc).__name__,
+            )
+
+
+def estimateLengthScaleFromTracks(
+    chromTracks: Mapping[str, tuple[np.ndarray, np.ndarray]],
+    *,
+    binSizeBP: int,
+    sampleIDs: Sequence[str],
+    config: RoccoConfig,
+) -> dict[str, Any]:
+    """Estimate feature length scale and dependence span from prescored tracks via ccounts."""
+    peakCfg = config.peakParams
+    step = max(int(binSizeBP), 1)
+    sampleTuple = tuple(str(sid) for sid in sampleIDs)
+    nSamples = len(sampleTuple)
+
+    if peakCfg.lengthScaleBP is not None:
+        return _providedLengthScaleSummary(
+            peakCfg.lengthScaleBP,
+            intervalBP=step,
+            sampleCount=nSamples,
+        )
+
+    baseOptions = dict(peakCfg.lengthScaleOptions)
+    method = str(baseOptions["method"])
+    requestedBlockCount = int(baseOptions["blockCount"])
+    requestedBlockWidthBP = int(baseOptions["blockWidthBP"])
+    configuredScaleStartBP = baseOptions.get("scaleStartBP")
+    randomSeed = int(baseOptions["randomSeed"])
+    if baseOptions.get("binSizeBP") not in (None, step):
+        logger.warning(
+            "Prescored BEDGRAPH tracks cannot be rebinned; using intervalSizeBP=%d instead of lengthScaleOptions.binSizeBP=%d",
+            step,
+            int(baseOptions["binSizeBP"]),
+        )
+
+    excludeForNorm = set(config.genomeParams.excludeForNorm)
+    scaleChroms = [c for c in chromTracks if c not in excludeForNorm]
+    if not scaleChroms:
+        scaleChroms = list(chromTracks)
+
+    if not scaleChroms or nSamples == 0:
+        return _summarizeCcountsLengthScale(
+            None,
+            intervalBP=step,
+            method=method,
+            blockWidthBP=requestedBlockWidthBP,
+            binSizeBP=step,
+            sampleCount=nSamples,
+            fallbackReason="no_tracks",
+        )
+
+    runsByChrom: dict[str, list[tuple[int, int]]] = {}
+    maxRunBins = 0
+    sampleMinVec = np.full(nSamples, np.inf, dtype=np.float64)
+    sampleMaxVec = np.full(nSamples, -np.inf, dtype=np.float64)
+    sampleAllIntVec = np.ones(nSamples, dtype=bool)
+
+    for chrom in scaleChroms:
+        trackMat, blMaskVec = chromTracks[chrom]
+        if trackMat.ndim != 2 or trackMat.shape[0] != nSamples:
+            raise ValueError(
+                f"Track matrix for {chrom!r} must have shape ({nSamples}, nBins)"
+            )
+        nBins = int(trackMat.shape[1])
+        if nBins == 0:
+            continue
+        validVec = (~np.asarray(blMaskVec, dtype=bool)) & np.all(
+            np.isfinite(trackMat), axis=0
+        )
+        if not np.any(validVec):
+            continue
+
+        paddedVec = np.empty(nBins + 2, dtype=np.int8)
+        paddedVec[0] = 0
+        paddedVec[1 : nBins + 1] = validVec
+        paddedVec[nBins + 1] = 0
+        edgesVec = np.diff(paddedVec)
+        runStartsVec = np.flatnonzero(edgesVec == 1)
+        runEndsVec = np.flatnonzero(edgesVec == -1)
+        runs = [(int(s), int(e)) for s, e in zip(runStartsVec, runEndsVec) if e > s]
+        if not runs:
+            continue
+        runsByChrom[chrom] = runs
+        maxRunBins = max(maxRunBins, max(e - s for s, e in runs))
+
+        validMat = np.asarray(trackMat[:, validVec], dtype=np.float64)
+        sampleMinVec = np.minimum(sampleMinVec, np.min(validMat, axis=1))
+        sampleMaxVec = np.maximum(sampleMaxVec, np.max(validMat, axis=1))
+        sampleAllIntVec &= (sampleMinVec >= 0.0) & np.all(
+            validMat == np.rint(validMat), axis=1
+        )
+
+    gridChoice = _resolveLengthScaleGrid(
+        method,
+        step,
+        requestedBlockWidthBP,
+        maxRunBins * step,
+        scaleStartBP=configuredScaleStartBP,
+    )
+    if gridChoice is None:
+        return _summarizeCcountsLengthScale(
+            None,
+            intervalBP=step,
+            method=method,
+            blockWidthBP=requestedBlockWidthBP,
+            binSizeBP=step,
+            sampleCount=nSamples,
+            fallbackReason="insufficient_unmasked_span",
+        )
+
+    blockWidthBP, scaleStartBP, _ = gridChoice
+    blockBins = blockWidthBP // step
+
+    startRanges: list[tuple[str, int]] = []
+    rangeEnds: list[int] = []
+    eligibleCount = 0
+    for chrom, runs in runsByChrom.items():
+        for runStart, runEnd in runs:
+            spanStarts = runEnd - runStart - blockBins + 1
+            if spanStarts > 0:
+                startRanges.append((chrom, runStart))
+                eligibleCount += spanStarts
+                rangeEnds.append(eligibleCount)
+
+    if eligibleCount <= 0:
+        return _summarizeCcountsLengthScale(
+            None,
+            intervalBP=step,
+            method=method,
+            blockWidthBP=blockWidthBP,
+            binSizeBP=step,
+            sampleCount=nSamples,
+            fallbackReason="insufficient_eligible_blocks",
+        )
+
+    nSelected = min(requestedBlockCount, eligibleCount)
+    rng = np.random.default_rng(randomSeed)
+    ranksVec = np.sort(rng.choice(eligibleCount, nSelected, replace=False))
+    rangeEndsVec = np.asarray(rangeEnds, dtype=np.int64)
+    rangeIdxVec = np.searchsorted(rangeEndsVec, ranksVec, side="right")
+
+    # global per-sample affine map keeps DoB cross-energy and IJ CIs invariant
+    maxQuantLevel = min(_PRESCORED_QUANT_LEVELS, float(2**50) / float(max(blockBins, 1)))
+    useDirectIntVec = sampleAllIntVec & (sampleMaxVec * float(blockBins) <= float(2**51))
+    scaleVec = np.zeros(nSamples, dtype=np.float64)
+    for sampleIdx in range(nSamples):
+        if useDirectIntVec[sampleIdx]:
+            continue
+        span = float(sampleMaxVec[sampleIdx] - sampleMinVec[sampleIdx])
+        if np.isfinite(span) and span > 0.0:
+            scaleVec[sampleIdx] = maxQuantLevel / span
+
+    blocksArr = np.zeros((nSelected, nSamples, blockBins), dtype=np.int64)
+    for blockIdx, (rankVal, rIdx) in enumerate(zip(ranksVec.tolist(), rangeIdxVec.tolist())):
+        chrom, runStart = startRanges[rIdx]
+        prevEnd = rangeEnds[rIdx - 1] if rIdx > 0 else 0
+        startBin = runStart + (rankVal - prevEnd)
+        trackMat = chromTracks[chrom][0]
+        sliceMat = np.asarray(
+            trackMat[:, startBin : startBin + blockBins], dtype=np.float64
+        )
+        for sampleIdx in range(nSamples):
+            if useDirectIntVec[sampleIdx]:
+                blocksArr[blockIdx, sampleIdx] = np.rint(sliceMat[sampleIdx]).astype(
+                    np.int64
+                )
+            elif scaleVec[sampleIdx] > 0.0:
+                blocksArr[blockIdx, sampleIdx] = np.rint(
+                    (sliceMat[sampleIdx] - sampleMinVec[sampleIdx]) * scaleVec[sampleIdx]
+                ).astype(np.int64)
+
+    options = _buildLengthScaleOptions(
+        baseOptions,
+        binSizeBP=step,
+        effectiveBinSizeBP=step,
+        blockCount=nSelected,
+        blockWidthBP=blockWidthBP,
+        scaleStartBP=scaleStartBP,
+    )
+    try:
+        rawResult = ccounts.estimateLengthScaleCounts(
+            blocksArr,
+            step,
+            sampleIDs=sampleTuple,
+            options=options,
+        )
+    except (
+        ccounts.exceptions.EstimateError,
+        ccounts.exceptions.CountError,
+        ccounts.exceptions.InputError,
+    ) as exc:
+        logger.warning(
+            "ccounts length-scale estimation on prescored tracks failed (%s); using fallback",
+            exc,
+        )
+        return _summarizeCcountsLengthScale(
+            None,
+            intervalBP=step,
+            method=method,
+            blockWidthBP=blockWidthBP,
+            binSizeBP=step,
+            sampleCount=nSamples,
+            fallbackReason=type(exc).__name__,
+        )
+    return _summarizeCcountsLengthScale(
+        rawResult,
+        intervalBP=step,
+        method=method,
+        blockWidthBP=blockWidthBP,
+        binSizeBP=step,
+        sampleCount=nSamples,
+    )
+
+
 __all__ = [
     "buildNormalization",
     "buildSourceSpecs",
+    "estimateLengthScale",
+    "estimateLengthScaleFromTracks",
     "openCcountsReader",
     "openSourceSpecsReader",
     "readChromosomeTrack",

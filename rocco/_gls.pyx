@@ -1,0 +1,878 @@
+# cython: language_level=3
+# cython: boundscheck=False
+# cython: wraparound=False
+# cython: cdivision=True
+# cython: initializedcheck=False
+
+"""Single-group (X = 1) distribution-free moderated variance estimation and GLS."""
+
+from libc.math cimport exp, fabs, isfinite, log, sqrt
+
+import numpy as np
+
+
+cdef inline int _bisectRightC(
+    const double[::1] arrVec,
+    int length,
+    double val,
+) noexcept nogil:
+    cdef int lo = 0, hi = length, mid
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        if arrVec[mid] <= val:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+cdef inline void _interpBracketC(
+    const double[::1] centersVec,
+    int k,
+    double xVal,
+    int *leftOut,
+    int *rightOut,
+    double *fracOut,
+) noexcept nogil:
+    cdef int rightIdx
+    cdef double x0, x1, span
+    if k <= 1 or xVal <= centersVec[0]:
+        leftOut[0] = 0
+        rightOut[0] = 0
+        fracOut[0] = 0.0
+        return
+    if xVal >= centersVec[k - 1]:
+        leftOut[0] = k - 1
+        rightOut[0] = k - 1
+        fracOut[0] = 0.0
+        return
+    rightIdx = _bisectRightC(centersVec, k, xVal)
+    if rightIdx < 1:
+        rightIdx = 1
+    elif rightIdx >= k:
+        rightIdx = k - 1
+    leftOut[0] = rightIdx - 1
+    rightOut[0] = rightIdx
+    x0 = centersVec[rightIdx - 1]
+    x1 = centersVec[rightIdx]
+    span = x1 - x0
+    if span > 0.0:
+        fracOut[0] = (xVal - x0) / span
+        if fracOut[0] < 0.0:
+            fracOut[0] = 0.0
+        elif fracOut[0] > 1.0:
+            fracOut[0] = 1.0
+    else:
+        fracOut[0] = 0.0
+
+
+cdef inline double _smallMedianC(double[::1] bufVec, int m) noexcept nogil:
+    cdef int j, k
+    cdef double val
+    for j in range(1, m):
+        val = bufVec[j]
+        k = j - 1
+        while k >= 0 and bufVec[k] > val:
+            bufVec[k + 1] = bufVec[k]
+            k -= 1
+        bufVec[k + 1] = val
+    if (m & 1) == 1:
+        return bufVec[m >> 1]
+    return 0.5 * (bufVec[(m >> 1) - 1] + bufVec[m >> 1])
+
+
+cdef void _detectDeadReplicatesC(
+    const double[:, ::1] zMat,
+    const long long[::1] subIdxVec,
+    double[::1] meanVec,
+    double[::1] stdVec,
+    double[::1] ySqVec,
+    double[::1] dotVec,
+    double[::1] otherSqVec,
+    double[::1] looCorrVec,
+    double[::1] sortBufVec,
+    unsigned char[::1] deadMaskVec,
+) noexcept nogil:
+    cdef int m = <int>zMat.shape[0]
+    cdef Py_ssize_t nSub = subIdxVec.shape[0]
+    cdef int j, activeCount = 0
+    cdef Py_ssize_t t, idx
+    cdef double totY, yVal, otherVal, denom, medStd, medCorr, flatFloor, invOther
+
+    for j in range(m):
+        deadMaskVec[j] = 0
+        meanVec[j] = 0.0
+        ySqVec[j] = 0.0
+        dotVec[j] = 0.0
+        otherSqVec[j] = 0.0
+        looCorrVec[j] = 0.0
+    if m < 3 or nSub < 2:
+        return
+
+    for t in range(nSub):
+        idx = subIdxVec[t]
+        for j in range(m):
+            meanVec[j] += zMat[j, idx]
+    for j in range(m):
+        meanVec[j] /= <double>nSub
+
+    # sample std and leave-one-out correlation in one O(m * nSub) pass
+    invOther = 1.0 / <double>(m - 1)
+    for t in range(nSub):
+        idx = subIdxVec[t]
+        totY = 0.0
+        for j in range(m):
+            totY += zMat[j, idx] - meanVec[j]
+        for j in range(m):
+            yVal = zMat[j, idx] - meanVec[j]
+            otherVal = (totY - yVal) * invOther
+            ySqVec[j] += yVal * yVal
+            dotVec[j] += yVal * otherVal
+            otherSqVec[j] += otherVal * otherVal
+
+    for j in range(m):
+        stdVec[j] = sqrt(ySqVec[j] / <double>nSub)
+        denom = sqrt(ySqVec[j] * otherSqVec[j])
+        looCorrVec[j] = dotVec[j] / denom if denom > 1.0e-12 * <double>nSub else 0.0
+        sortBufVec[j] = stdVec[j]
+
+    medStd = _smallMedianC(sortBufVec, m)
+    if medStd <= 1.0e-6:
+        return
+
+    for j in range(m):
+        sortBufVec[j] = looCorrVec[j]
+    medCorr = _smallMedianC(sortBufVec, m)
+    flatFloor = 1.0e-3 * medStd
+    if flatFloor < 1.0e-4:
+        flatFloor = 1.0e-4
+
+    for j in range(m):
+        if stdVec[j] <= flatFloor:
+            deadMaskVec[j] = 1
+        elif stdVec[j] < 0.1 * medStd and looCorrVec[j] <= 0.05 and medCorr > 0.10:
+            deadMaskVec[j] = 1
+        else:
+            activeCount += 1
+
+    # never drop below two active replicates
+    if activeCount < 2:
+        for j in range(m):
+            deadMaskVec[j] = 0
+
+
+cdef void _weightedSubMeanC(
+    const double[:, ::1] zMat,
+    const long long[::1] activeIdxVec,
+    const long long[::1] subIdxVec,
+    const double[::1] wActVec,
+    double[::1] xSubOutVec,
+) noexcept nogil:
+    cdef int mAct = <int>activeIdxVec.shape[0]
+    cdef Py_ssize_t nSub = subIdxVec.shape[0]
+    cdef int a
+    cdef Py_ssize_t t, idx
+    cdef double acc
+
+    for t in range(nSub):
+        idx = subIdxVec[t]
+        acc = 0.0
+        for a in range(mAct):
+            acc += wActVec[a] * zMat[activeIdxVec[a], idx]
+        xSubOutVec[t] = acc
+
+
+cdef void _quasiRemlScalesC(
+    const double[:, ::1] zMat,
+    const long long[::1] activeIdxVec,
+    const long long[::1] subIdxVec,
+    const long long[::1] stSubVec,
+    int k,
+    double[::1] countsVec,
+    double[::1] omegasVec,
+    double[::1] qSumVec,
+    double[::1] qBarVec,
+    double[:, ::1] e2SumMat,
+    double[::1] invGVec,
+    double[::1] gammaNewVec,
+    double[::1] gammaActVec,
+    double[::1] wActVec,
+    int maxIter,
+    double tol,
+) noexcept nogil:
+    cdef int mAct = <int>activeIdxVec.shape[0]
+    cdef Py_ssize_t nSub = subIdxVec.shape[0]
+    cdef int a, s, it, sUse, useSingleStratum = 0
+    cdef Py_ssize_t t, idx
+    cdef double keepTotal = 0.0, invGSum, xVal, diff, e2Val, qVal, lev, logMean, geoScale, relDiff, maxDiff, val
+
+    if mAct <= 2:
+        for a in range(mAct):
+            gammaActVec[a] = 1.0
+            wActVec[a] = 1.0 / <double>mAct
+        return
+
+    for s in range(k):
+        countsVec[s] = 0.0
+    for t in range(nSub):
+        countsVec[stSubVec[t]] += 1.0
+    for s in range(k):
+        if countsVec[s] >= 8.0:
+            keepTotal += countsVec[s]
+
+    if keepTotal <= 0.0:
+        useSingleStratum = 1
+        k = 1
+        countsVec[0] = <double>nSub
+        omegasVec[0] = 1.0
+    else:
+        for s in range(k):
+            omegasVec[s] = countsVec[s] / keepTotal if countsVec[s] >= 8.0 else 0.0
+
+    for a in range(mAct):
+        gammaActVec[a] = 1.0
+
+    # exact leverage-corrected quasi-REML fixed point for single-group X = 1
+    for it in range(maxIter):
+        invGSum = 0.0
+        for a in range(mAct):
+            invGVec[a] = 1.0 / gammaActVec[a]
+            invGSum += invGVec[a]
+        for a in range(mAct):
+            wActVec[a] = invGVec[a] / invGSum
+
+        for s in range(k):
+            qSumVec[s] = 0.0
+            for a in range(mAct):
+                e2SumMat[a, s] = 0.0
+
+        for t in range(nSub):
+            idx = subIdxVec[t]
+            sUse = 0 if useSingleStratum else <int>stSubVec[t]
+            xVal = 0.0
+            for a in range(mAct):
+                xVal += wActVec[a] * zMat[activeIdxVec[a], idx]
+            qVal = 0.0
+            for a in range(mAct):
+                diff = zMat[activeIdxVec[a], idx] - xVal
+                e2Val = diff * diff
+                e2SumMat[a, sUse] += e2Val
+                qVal += invGVec[a] * e2Val
+            qSumVec[sUse] += qVal
+
+        for s in range(k):
+            if countsVec[s] > 0.0:
+                val = qSumVec[s] / (countsVec[s] * <double>(mAct - 1))
+                qBarVec[s] = val if val > 1.0e-8 else 1.0e-8
+            else:
+                qBarVec[s] = 1.0
+
+        logMean = 0.0
+        for a in range(mAct):
+            val = 0.0
+            for s in range(k):
+                if omegasVec[s] > 0.0:
+                    val += omegasVec[s] * ((e2SumMat[a, s] / countsVec[s]) / qBarVec[s])
+            lev = 1.0 - wActVec[a]
+            if lev < 1.0e-3:
+                lev = 1.0e-3
+            val = val / lev
+            if val < 1.0e-4:
+                val = 1.0e-4
+            gammaNewVec[a] = val
+            logMean += log(val)
+
+        geoScale = exp(logMean / <double>mAct)
+        logMean = 0.0
+        for a in range(mAct):
+            val = gammaNewVec[a] / geoScale
+            if val < 0.02:
+                val = 0.02
+            elif val > 50.0:
+                val = 50.0
+            gammaNewVec[a] = val
+            logMean += log(val)
+
+        geoScale = exp(logMean / <double>mAct)
+        maxDiff = 0.0
+        for a in range(mAct):
+            val = gammaNewVec[a] / geoScale
+            relDiff = fabs(log(val) - log(gammaActVec[a]))
+            if relDiff > maxDiff:
+                maxDiff = relDiff
+            gammaActVec[a] = val
+        if maxDiff < tol:
+            break
+
+    invGSum = 0.0
+    for a in range(mAct):
+        invGVec[a] = 1.0 / gammaActVec[a]
+        invGSum += invGVec[a]
+    for a in range(mAct):
+        wActVec[a] = invGVec[a] / invGSum
+
+
+cdef void _fitStratumLogVarC(
+    const double[:, ::1] zMat,
+    const long long[::1] activeIdxVec,
+    const long long[::1] subIdxVec,
+    const long long[::1] stSubVec,
+    int k,
+    const double[::1] wActVec,
+    double[::1] countsVec,
+    double[:, ::1] e2SumMat,
+    double[::1] e2TotVec,
+    double[::1] rawLogVec,
+    double[:, ::1] smLogVMat,
+) noexcept nogil:
+    cdef int mAct = <int>activeIdxVec.shape[0]
+    cdef Py_ssize_t nSub = subIdxVec.shape[0]
+    cdef int a, s
+    cdef Py_ssize_t t, idx
+    cdef double xVal, diff, e2Val, lev, vVal
+
+    for s in range(k):
+        countsVec[s] = 0.0
+        for a in range(mAct):
+            e2SumMat[a, s] = 0.0
+    for a in range(mAct):
+        e2TotVec[a] = 0.0
+
+    for t in range(nSub):
+        idx = subIdxVec[t]
+        s = <int>stSubVec[t]
+        countsVec[s] += 1.0
+        xVal = 0.0
+        for a in range(mAct):
+            xVal += wActVec[a] * zMat[activeIdxVec[a], idx]
+        for a in range(mAct):
+            diff = zMat[activeIdxVec[a], idx] - xVal
+            e2Val = diff * diff
+            e2SumMat[a, s] += e2Val
+            e2TotVec[a] += e2Val
+
+    # leverage-corrected log variance per sample and stratum with 3-point smoothing
+    for a in range(mAct):
+        lev = 1.0 - wActVec[a]
+        if lev < 1.0e-3:
+            lev = 1.0e-3
+        for s in range(k):
+            vVal = (e2SumMat[a, s] / countsVec[s]) / lev if countsVec[s] >= 8.0 else (e2TotVec[a] / <double>nSub) / lev
+            if vVal < 1.0e-5:
+                vVal = 1.0e-5
+            rawLogVec[s] = log(vVal)
+
+        if k < 3:
+            for s in range(k):
+                smLogVMat[a, s] = rawLogVec[s]
+        else:
+            smLogVMat[a, 0] = 0.75 * rawLogVec[0] + 0.25 * rawLogVec[1]
+            for s in range(1, k - 1):
+                smLogVMat[a, s] = 0.25 * rawLogVec[s - 1] + 0.50 * rawLogVec[s] + 0.25 * rawLogVec[s + 1]
+            smLogVMat[a, k - 1] = 0.25 * rawLogVec[k - 2] + 0.75 * rawLogVec[k - 1]
+
+
+cdef void _disjointPairShrinkageC(
+    const double[:, ::1] zMat,
+    const long long[::1] activeIdxVec,
+    const long long[::1] subIdxVec,
+    const long long[::1] stSubVec,
+    const double[::1] centersVec,
+    const double[:, ::1] smLogVMat,
+    const double[::1] invGVec,
+    const double[::1] invGLevVec,
+    const double[::1] wActVec,
+    int k,
+    double fallbackDf,
+    double[::1] countsVec,
+    double[::1] vLocVec,
+    double[::1] rMeanVec,
+    double[::1] rVarSumVec,
+    double[:, ::1] dabMeanMat,
+    double[::1] rowSumVec,
+    double[::1] covSumVec,
+    double[::1] wStrataVec,
+) noexcept nogil:
+    cdef int mAct = <int>activeIdxVec.shape[0]
+    cdef Py_ssize_t nSub = subIdxVec.shape[0]
+    cdef int a, b, s, pIdx, nPairs, leftIdx, rightIdx
+    cdef Py_ssize_t t, idx
+    cdef double xVal, frac, logV, vVal, diff, qVal, eqVal, rDiff
+    cdef double za, zb, denom, dabC, sTot, sqSum, rowSq, dof, varR, varTheta, nDisj, wVal
+
+    if mAct < 4:
+        wVal = <double>(mAct - 1) / (<double>(mAct - 1) + (fallbackDf if fallbackDf > 1.0e-6 else 1.0e-6))
+        for s in range(k):
+            wStrataVec[s] = wVal
+        return
+
+    nPairs = (mAct * (mAct - 1)) >> 1
+    nDisj = <double>(mAct * (mAct - 1) * (mAct - 2) * (mAct - 3)) * 0.125
+
+    for s in range(k):
+        countsVec[s] = 0.0
+        rMeanVec[s] = 0.0
+        rVarSumVec[s] = 0.0
+        covSumVec[s] = 0.0
+        for pIdx in range(nPairs):
+            dabMeanMat[pIdx, s] = 0.0
+
+    # pass 1 accumulates within-stratum means of r_i and D_{ab,i} in L1-sized tables
+    for t in range(nSub):
+        idx = subIdxVec[t]
+        s = <int>stSubVec[t]
+        countsVec[s] += 1.0
+        xVal = 0.0
+        for a in range(mAct):
+            xVal += wActVec[a] * zMat[activeIdxVec[a], idx]
+        _interpBracketC(centersVec, k, xVal, &leftIdx, &rightIdx, &frac)
+
+        qVal = 0.0
+        eqVal = 0.0
+        for a in range(mAct):
+            logV = smLogVMat[a, leftIdx] + frac * (smLogVMat[a, rightIdx] - smLogVMat[a, leftIdx])
+            vVal = exp(logV)
+            if vVal < 1.0e-5:
+                vVal = 1.0e-5
+            vLocVec[a] = vVal
+            diff = zMat[activeIdxVec[a], idx] - xVal
+            qVal += invGVec[a] * diff * diff
+            eqVal += invGLevVec[a] * vVal
+        rMeanVec[s] += qVal / (eqVal if eqVal > 1.0e-8 else 1.0e-8)
+
+        pIdx = 0
+        for a in range(mAct):
+            za = zMat[activeIdxVec[a], idx]
+            for b in range(a + 1, mAct):
+                zb = zMat[activeIdxVec[b], idx]
+                denom = vLocVec[a] + vLocVec[b]
+                dabMeanMat[pIdx, s] += ((za - zb) * (za - zb)) / (denom if denom > 1.0e-8 else 1.0e-8)
+                pIdx += 1
+
+    for s in range(k):
+        if countsVec[s] > 0.0:
+            rMeanVec[s] /= countsVec[s]
+            for pIdx in range(nPairs):
+                dabMeanMat[pIdx, s] /= countsVec[s]
+
+    # pass 2 evaluates exact O(m^2) inclusion-exclusion sum over all disjoint pairs:
+    # 2 * sum_{disjoint} D_ab * D_cd = S^2 - sum_a R_a^2 + sum_{a<b} D_ab^2
+    for t in range(nSub):
+        idx = subIdxVec[t]
+        s = <int>stSubVec[t]
+        xVal = 0.0
+        for a in range(mAct):
+            xVal += wActVec[a] * zMat[activeIdxVec[a], idx]
+        _interpBracketC(centersVec, k, xVal, &leftIdx, &rightIdx, &frac)
+
+        qVal = 0.0
+        eqVal = 0.0
+        for a in range(mAct):
+            logV = smLogVMat[a, leftIdx] + frac * (smLogVMat[a, rightIdx] - smLogVMat[a, leftIdx])
+            vVal = exp(logV)
+            if vVal < 1.0e-5:
+                vVal = 1.0e-5
+            vLocVec[a] = vVal
+            diff = zMat[activeIdxVec[a], idx] - xVal
+            qVal += invGVec[a] * diff * diff
+            eqVal += invGLevVec[a] * vVal
+        rDiff = (qVal / (eqVal if eqVal > 1.0e-8 else 1.0e-8)) - rMeanVec[s]
+        rVarSumVec[s] += rDiff * rDiff
+
+        for a in range(mAct):
+            rowSumVec[a] = 0.0
+        sTot = 0.0
+        sqSum = 0.0
+        pIdx = 0
+        for a in range(mAct):
+            za = zMat[activeIdxVec[a], idx]
+            for b in range(a + 1, mAct):
+                zb = zMat[activeIdxVec[b], idx]
+                denom = vLocVec[a] + vLocVec[b]
+                dabC = (((za - zb) * (za - zb)) / (denom if denom > 1.0e-8 else 1.0e-8)) - dabMeanMat[pIdx, s]
+                sTot += dabC
+                rowSumVec[a] += dabC
+                rowSumVec[b] += dabC
+                sqSum += dabC * dabC
+                pIdx += 1
+
+        rowSq = 0.0
+        for a in range(mAct):
+            rowSq += rowSumVec[a] * rowSumVec[a]
+        covSumVec[s] += (sTot * sTot) - rowSq + sqSum
+
+    for s in range(k):
+        wStrataVec[s] = 0.0
+        if countsVec[s] >= 32.0:
+            dof = countsVec[s] - 1.0
+            varR = rVarSumVec[s] / dof
+            if varR > 1.0e-10:
+                varTheta = covSumVec[s] / (2.0 * dof * nDisj)
+                if varTheta > 0.0:
+                    wVal = varTheta / varR
+                    wStrataVec[s] = 1.0 if wVal > 1.0 else wVal
+
+
+cdef void _fusedGlsScorePassC(
+    const double[:, ::1] zMat,
+    const long long[::1] activeIdxVec,
+    const double[::1] innerVec,
+    const double[::1] centersVec,
+    const double[:, ::1] smLogVMat,
+    const double[::1] invGVec,
+    const double[::1] invGLevVec,
+    const double[::1] wActVec,
+    const double[::1] wStrataVec,
+    double[::1] vLocVec,
+    double lowerBoundZ,
+    double minEff,
+    double[::1] meanVec,
+    double[::1] seVec,
+    double[::1] priorVarVec,
+    double[::1] modVarVec,
+    double[::1] zScoresVec,
+    double[::1] scoresVec,
+) noexcept nogil:
+    cdef int mAct = <int>activeIdxVec.shape[0]
+    cdef Py_ssize_t n = zMat.shape[1]
+    cdef int k = <int>centersVec.shape[0]
+    cdef int nInner = <int>innerVec.shape[0]
+    cdef int a, s, leftIdx, rightIdx
+    cdef Py_ssize_t i
+    cdef double xVal, frac, logV, vVal, diff, qVal, eqVal, rVal, wLoc, theta
+    cdef double sig2, prec, precSum, precZ, priorPrecSum, muVal, seVal, zVal
+
+    # single fused pass over loci avoids all intermediate (m, n) matrix allocations
+    for i in range(n):
+        xVal = 0.0
+        for a in range(mAct):
+            xVal += wActVec[a] * zMat[activeIdxVec[a], i]
+
+        _interpBracketC(centersVec, k, xVal, &leftIdx, &rightIdx, &frac)
+        s = _bisectRightC(innerVec, nInner, xVal) if nInner > 0 else 0
+
+        qVal = 0.0
+        eqVal = 0.0
+        for a in range(mAct):
+            logV = smLogVMat[a, leftIdx] + frac * (smLogVMat[a, rightIdx] - smLogVMat[a, leftIdx])
+            vVal = exp(logV)
+            if vVal < 1.0e-5:
+                vVal = 1.0e-5
+            vLocVec[a] = vVal
+            diff = zMat[activeIdxVec[a], i] - xVal
+            qVal += invGVec[a] * diff * diff
+            eqVal += invGLevVec[a] * vVal
+
+        rVal = qVal / (eqVal if eqVal > 1.0e-8 else 1.0e-8)
+        wLoc = wStrataVec[s]
+        theta = (1.0 - wLoc) + wLoc * rVal
+        if theta < 1.0e-3:
+            theta = 1.0e-3
+
+        precSum = 0.0
+        precZ = 0.0
+        priorPrecSum = 0.0
+        for a in range(mAct):
+            vVal = vLocVec[a]
+            priorPrecSum += 1.0 / vVal
+            sig2 = theta * vVal
+            if sig2 < 1.0e-5:
+                sig2 = 1.0e-5
+            prec = 1.0 / sig2
+            precSum += prec
+            precZ += prec * zMat[activeIdxVec[a], i]
+
+        if precSum < 1.0e-8:
+            precSum = 1.0e-8
+        if priorPrecSum < 1.0e-8:
+            priorPrecSum = 1.0e-8
+        muVal = precZ / precSum
+        seVal = sqrt(1.0 / precSum)
+        zVal = (muVal - minEff) / (seVal + 1.0)
+
+        meanVec[i] = muVal
+        seVec[i] = seVal
+        priorVarVec[i] = <double>mAct / priorPrecSum
+        modVarVec[i] = <double>mAct / precSum
+        zScoresVec[i] = zVal
+        scoresVec[i] = zVal - lowerBoundZ
+
+
+cdef void _singleReplicateScoreC(
+    const double[::1] rowVec,
+    const long long[::1] validIdxVec,
+    double q90,
+    double lowerBoundZ,
+    double minEff,
+    double[::1] meanVec,
+    double[::1] seVec,
+    double[::1] priorVarVec,
+    double[::1] modVarVec,
+    double[::1] zScoresVec,
+    double[::1] scoresVec,
+) noexcept nogil:
+    cdef Py_ssize_t n = rowVec.shape[0]
+    cdef Py_ssize_t nValid = validIdxVec.shape[0]
+    cdef Py_ssize_t t, i, i0, i1, bgCount = 0
+    cdef double bgDiffSq = 0.0, meanVal = 0.0, varSum = 0.0, diff, s0Sq, sigma1, invDenom, zVal
+
+    # first-difference variance over contiguous mappable background pairs below sample Q90
+    for t in range(nValid - 1):
+        i0 = validIdxVec[t]
+        i1 = validIdxVec[t + 1]
+        if i1 == i0 + 1 and rowVec[i0] <= q90 and rowVec[i1] <= q90:
+            diff = rowVec[i1] - rowVec[i0]
+            bgDiffSq += diff * diff
+            bgCount += 1
+
+    if bgCount >= 32:
+        s0Sq = 0.5 * (bgDiffSq / <double>bgCount)
+    else:
+        for t in range(nValid):
+            meanVal += rowVec[validIdxVec[t]]
+        meanVal /= <double>(nValid if nValid > 0 else 1)
+        for t in range(nValid):
+            diff = rowVec[validIdxVec[t]] - meanVal
+            varSum += diff * diff
+        s0Sq = varSum / <double>(nValid if nValid > 0 else 1)
+
+    if s0Sq < 1.0e-4 or not isfinite(s0Sq):
+        s0Sq = 1.0e-4
+    sigma1 = sqrt(s0Sq)
+    invDenom = 1.0 / (sigma1 + 1.0)
+
+    for i in range(n):
+        zVal = (rowVec[i] - minEff) * invDenom
+        meanVec[i] = rowVec[i]
+        seVec[i] = sigma1
+        priorVarVec[i] = s0Sq
+        modVarVec[i] = s0Sq
+        zScoresVec[i] = zVal
+        scoresVec[i] = zVal - lowerBoundZ
+
+
+def _assignIntensityStrata(xSubVec: np.ndarray, int nStrata = 16):
+    qsVec = np.linspace(0.0, 1.0, nStrata + 1)
+    edgesVec = np.unique(np.quantile(xSubVec, qsVec))
+    if edgesVec.size < 3:
+        return (
+            np.empty(0, dtype=np.float64),
+            np.zeros(xSubVec.size, dtype=np.int64),
+            np.array([float(np.median(xSubVec))], dtype=np.float64),
+            1,
+        )
+
+    innerVec = np.ascontiguousarray(edgesVec[1 : edgesVec.size - 1], dtype=np.float64)
+    stSubVec = np.ascontiguousarray(np.digitize(xSubVec, innerVec, right=False), dtype=np.int64)
+    k = int(innerVec.size + 1)
+    centersVec = np.empty(k, dtype=np.float64)
+    for s in range(k):
+        mask = stSubVec == s
+        centersVec[s] = float(np.median(xSubVec[mask])) if np.any(mask) else float(0.5 * (edgesVec[s] + edgesVec[s + 1]))
+    centersVec = np.ascontiguousarray(np.maximum.accumulate(centersVec), dtype=np.float64)
+    return innerVec, stSubVec, centersVec, k
+
+
+def scoreCenteredGls(
+    centeredMat,
+    validMaskVec=None,
+    double lowerBoundZ=0.5,
+    double priorDf=10.0,
+    double minEffect=0.0,
+    int nStrata=16,
+    int maxFitLoci=200000,
+):
+    """Score centered log2 signal tracks via single-group (X = 1) moderated GLS.
+
+    Estimates replicate variance scales gamma_j (prod = 1) by leverage-corrected
+    quasi-REML, fits intensity-stratified sample variance trends v_{j,i}, applies
+    exact distribution-free disjoint-pair shrinkage w_s (falling back to priorDf
+    for m < 4), and evaluates unit-stabilized GLS scores (mu - minEffect) / (se + 1) - lowerBoundZ.
+    """
+    zMat = np.ascontiguousarray(centeredMat, dtype=np.float64)
+    if zMat.ndim != 2:
+        raise ValueError("`centeredMat` must be two-dimensional")
+    cdef int m = <int>zMat.shape[0]
+    cdef Py_ssize_t n = zMat.shape[1]
+    if m == 0 or n == 0:
+        raise ValueError("`centeredMat` must be non-empty")
+
+    cdef double minEff = minEffect if minEffect > 0.0 else 0.0
+    if validMaskVec is not None:
+        vMask = np.asarray(validMaskVec, dtype=bool)
+        if vMask.shape != (n,):
+            raise ValueError("`validMaskVec` must have length matching locus count")
+        validIdxVec = (
+            np.ascontiguousarray(np.flatnonzero(vMask), dtype=np.int64)
+            if int(np.count_nonzero(vMask)) >= 128
+            else np.arange(n, dtype=np.int64)
+        )
+    else:
+        validIdxVec = np.arange(n, dtype=np.int64)
+
+    meanVec = np.empty(n, dtype=np.float64)
+    seVec = np.empty(n, dtype=np.float64)
+    priorVarVec = np.empty(n, dtype=np.float64)
+    modVarVec = np.empty(n, dtype=np.float64)
+    zScoresVec = np.empty(n, dtype=np.float64)
+    scoresVec = np.empty(n, dtype=np.float64)
+
+    cdef double[:, ::1] zView = zMat
+    cdef long long[::1] validIdxView = validIdxVec
+    cdef double[::1] meanView = meanVec
+    cdef double[::1] seView = seVec
+    cdef double[::1] priorVarView = priorVarVec
+    cdef double[::1] modVarView = modVarVec
+    cdef double[::1] zScoresView = zScoresVec
+    cdef double[::1] scoresView = scoresVec
+
+    cdef double q90
+    if m == 1:
+        q90 = float(np.quantile(zMat[0, validIdxVec], 0.90))
+        with nogil:
+            _singleReplicateScoreC(
+                zView[0], validIdxView, q90, lowerBoundZ, minEff,
+                meanView, seView, priorVarView, modVarView, zScoresView, scoresView,
+            )
+        return {
+            "scores": scoresVec,
+            "mean": meanVec,
+            "standard_error": seVec,
+            "prior_variance": priorVarVec,
+            "moderated_variance": modVarVec,
+            "z_scores": zScoresVec,
+            "sample_scales": np.ones(1, dtype=np.float64),
+            "sample_weights": np.ones(1, dtype=np.float64),
+            "shrinkage_weights": np.zeros(1, dtype=np.float64),
+            "dead_replicates": np.zeros(1, dtype=bool),
+        }
+
+    cdef Py_ssize_t nValid = validIdxVec.shape[0]
+    cdef Py_ssize_t stride = nValid // maxFitLoci if nValid > maxFitLoci else 1
+    subIdxVec = np.ascontiguousarray(validIdxVec[::stride], dtype=np.int64)
+    cdef long long[::1] subIdxView = subIdxVec
+
+    deadU8Vec = np.zeros(m, dtype=np.uint8)
+    cdef unsigned char[::1] deadU8View = deadU8Vec
+    cdef double[::1] dMeanView = np.empty(m, dtype=np.float64)
+    cdef double[::1] dStdView = np.empty(m, dtype=np.float64)
+    cdef double[::1] dYSqView = np.empty(m, dtype=np.float64)
+    cdef double[::1] dDotView = np.empty(m, dtype=np.float64)
+    cdef double[::1] dOtherView = np.empty(m, dtype=np.float64)
+    cdef double[::1] dCorrView = np.empty(m, dtype=np.float64)
+    cdef double[::1] dSortView = np.empty(m, dtype=np.float64)
+    with nogil:
+        _detectDeadReplicatesC(
+            zView, subIdxView, dMeanView, dStdView, dYSqView,
+            dDotView, dOtherView, dCorrView, dSortView, deadU8View,
+        )
+
+    deadMaskArr = deadU8Vec.astype(bool)
+    activeIdxVec = np.ascontiguousarray(np.flatnonzero(~deadMaskArr), dtype=np.int64)
+    cdef long long[::1] activeIdxView = activeIdxVec
+    cdef int mAct = <int>activeIdxVec.shape[0]
+
+    gammaActVec = np.ones(mAct, dtype=np.float64)
+    wActVec = np.full(mAct, 1.0 / float(mAct), dtype=np.float64)
+    cdef double[::1] gammaActView = gammaActVec
+    cdef double[::1] wActView = wActVec
+    cdef double[::1] invGView = np.empty(mAct, dtype=np.float64)
+    cdef double[::1] invGLevView = np.empty(mAct, dtype=np.float64)
+    cdef double[::1] gammaNewView = np.empty(mAct, dtype=np.float64)
+    cdef double[::1] vLocView = np.empty(mAct, dtype=np.float64)
+    cdef double[::1] e2TotView = np.empty(mAct, dtype=np.float64)
+    cdef double[::1] rowSumView = np.empty(mAct, dtype=np.float64)
+
+    cdef int k, kCap = max(nStrata, 1)
+    cdef double[::1] countsView = np.empty(kCap, dtype=np.float64)
+    cdef double[::1] omegasView = np.empty(kCap, dtype=np.float64)
+    cdef double[::1] qSumView = np.empty(kCap, dtype=np.float64)
+    cdef double[::1] qBarView = np.empty(kCap, dtype=np.float64)
+    cdef double[::1] rawLogView = np.empty(kCap, dtype=np.float64)
+    cdef double[:, ::1] e2SumView = np.empty((mAct, kCap), dtype=np.float64)
+
+    # step 1: quasi-REML sample scales with one re-stratification pass
+    xSubVec = np.empty(subIdxVec.shape[0], dtype=np.float64)
+    cdef double[::1] xSubView = xSubVec
+    with nogil:
+        _weightedSubMeanC(zView, activeIdxView, subIdxView, wActView, xSubView)
+    innerVec, stSubVec, centersVec, k = _assignIntensityStrata(xSubVec, nStrata=nStrata)
+    cdef long long[::1] stSubView = stSubVec
+    with nogil:
+        _quasiRemlScalesC(
+            zView, activeIdxView, subIdxView, stSubView, k,
+            countsView, omegasView, qSumView, qBarView, e2SumView,
+            invGView, gammaNewView, gammaActView, wActView, 25, 1.0e-5,
+        )
+
+    with nogil:
+        _weightedSubMeanC(zView, activeIdxView, subIdxView, wActView, xSubView)
+    innerVec, stSubVec, centersVec, k = _assignIntensityStrata(xSubVec, nStrata=nStrata)
+    stSubView = stSubVec
+    with nogil:
+        _quasiRemlScalesC(
+            zView, activeIdxView, subIdxView, stSubView, k,
+            countsView, omegasView, qSumView, qBarView, e2SumView,
+            invGView, gammaNewView, gammaActView, wActView, 25, 1.0e-5,
+        )
+
+    # step 2: intensity-stratified sample log-variance table
+    smLogVMat = np.empty((mAct, k), dtype=np.float64)
+    cdef double[:, ::1] smLogVView = smLogVMat
+    with nogil:
+        _fitStratumLogVarC(
+            zView, activeIdxView, subIdxView, stSubView, k,
+            wActView, countsView, e2SumView, e2TotView, rawLogView, smLogVView,
+        )
+
+    cdef int a
+    cdef double lev
+    for a in range(mAct):
+        invGView[a] = 1.0 / gammaActView[a]
+        lev = 1.0 - wActView[a]
+        invGLevView[a] = invGView[a] * (lev if lev > 1.0e-3 else 1.0e-3)
+
+    # step 3: distribution-free disjoint-pair shrinkage w_s
+    wStrataVec = np.zeros(k, dtype=np.float64)
+    cdef double[::1] wStrataView = wStrataVec
+    cdef double[::1] centersView = centersVec
+    cdef double[::1] innerView = innerVec
+    cdef int nPairs = max((mAct * (mAct - 1)) >> 1, 1)
+    cdef double[:, ::1] dabMeanView = np.empty((nPairs, k), dtype=np.float64)
+    cdef double[::1] rMeanView = np.empty(k, dtype=np.float64)
+    cdef double[::1] rVarSumView = np.empty(k, dtype=np.float64)
+    cdef double[::1] covSumView = np.empty(k, dtype=np.float64)
+    with nogil:
+        _disjointPairShrinkageC(
+            zView, activeIdxView, subIdxView, stSubView, centersView, smLogVView,
+            invGView, invGLevView, wActView, k, priorDf,
+            countsView, vLocView, rMeanView, rVarSumView, dabMeanView, rowSumView, covSumView,
+            wStrataView,
+        )
+
+    # step 4: fused single-group GLS pass across all loci
+    with nogil:
+        _fusedGlsScorePassC(
+            zView, activeIdxView, innerView, centersView, smLogVView,
+            invGView, invGLevView, wActView, wStrataView, vLocView,
+            lowerBoundZ, minEff,
+            meanView, seView, priorVarView, modVarView, zScoresView, scoresView,
+        )
+
+    gammaFullVec = np.full(m, np.inf, dtype=np.float64)
+    wFullVec = np.zeros(m, dtype=np.float64)
+    gammaFullVec[activeIdxVec] = gammaActVec
+    wFullVec[activeIdxVec] = wActVec
+
+    return {
+        "scores": scoresVec,
+        "mean": meanVec,
+        "standard_error": seVec,
+        "prior_variance": priorVarVec,
+        "moderated_variance": modVarVec,
+        "z_scores": zScoresVec,
+        "sample_scales": gammaFullVec,
+        "sample_weights": wFullVec,
+        "shrinkage_weights": wStrataVec,
+        "dead_replicates": deadMaskArr,
+    }

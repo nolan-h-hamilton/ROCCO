@@ -6,6 +6,7 @@ build/
 dist/
 rocco.egg-info/
 .DS_Store
+rocco/_gls.c
 run_encode_als/
 vendor/htslib/**/*.o
 vendor/htslib/**/*.pico

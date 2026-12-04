@@ -1,5 +1,5 @@
 include LICENSE
 include README.md
 include THIRD_PARTY_LICENSES.md
-recursive-include rocco/native *.c
-recursive-include rocco/native *.h
+include rocco/_gls.pyx
+exclude rocco/_gls.c

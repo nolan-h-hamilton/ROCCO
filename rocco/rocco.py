@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 import logging
 import os
 from pathlib import Path
@@ -26,15 +26,18 @@ from rocco.config import (
     loadConfig,
     resolveConfig,
 )
-from rocco.dependence import choose_dependence_span
 from rocco.dp import solve_chrom_exact
 from rocco.inference import (
+    estimateGaussianEmpiricalNull,
+    estimateGaussianEmpiricalNullFdrThreshold,
     estimateStationaryBootstrapBudget,
     estimate_empirical_bayes_budgets,
     score_loci_wls,
 )
 from rocco.readtracks import (
     buildNormalization,
+    estimateLengthScale,
+    estimateLengthScaleFromTracks,
     openCcountsReader,
     readChromosomeTrack,
 )
@@ -44,24 +47,6 @@ import rocco.scores as posthoc_scores
 logger = logging.getLogger(__name__)
 _CHROM_SOLVE_PROCESS_STATE: dict[str, Any] | None = None
 _CLI_HELP_HINT = "Run `rocco --help` for usage."
-
-
-class _SpoolMatrixMapping(Mapping[str, np.ndarray]):
-    def __init__(self, matrixPaths: dict[str, str]):
-        self._matrixPaths = dict(matrixPaths)
-
-    def __getitem__(self, chromosome: str) -> np.ndarray:
-        return np.load(
-            self._matrixPaths[chromosome],
-            mmap_mode="r",
-            allow_pickle=False,
-        )
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._matrixPaths)
-
-    def __len__(self) -> int:
-        return len(self._matrixPaths)
 
 
 def _read_bed_records(
@@ -493,173 +478,170 @@ def _build_chrom_cache(
         inputCfg.trackRole == "counts" and peakCfg.peakMode in {"narrow", "both"}
     )
 
-    with tempfile.TemporaryDirectory(prefix="rocco_dependence_") as depSpoolDir:
-        with openCcountsReader(config, chromSizes=genomeCfg.chromSizes) as reader:
-            normalization, normMeta = buildNormalization(
+    with openCcountsReader(config, chromSizes=genomeCfg.chromSizes) as reader:
+        normalization, normMeta = buildNormalization(
+            reader,
+            config,
+            genomeCfg.chromSizes,
+            genomeCfg.blacklistRanges,
+        )
+        logger.info("Normalization: %s", normMeta)
+        readScaleFactor = (
+            float(countingCfg.scaleFactor) if normalization is None else 1.0
+        )
+        coveredRanges: dict[str, tuple[int, int]] = {}
+        prescoredTracks: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+
+        for chromIndex, chrom in enumerate(genomeCfg.chromosomes):
+            logger.info("Reading chromosome track: %s", chrom)
+            track = readChromosomeTrack(
                 reader,
-                config,
+                normalization,
+                chrom,
                 genomeCfg.chromSizes,
                 genomeCfg.blacklistRanges,
+                scaleFactor=readScaleFactor,
+                lowMemory=lowMemory,
+                retainRawCounts=retainRawForPeaks,
             )
-            logger.info("Normalization: %s", normMeta)
-            readScaleFactor = (
-                float(countingCfg.scaleFactor) if normalization is None else 1.0
-            )
+            if track is None:
+                logger.warning("Skipping chromosome %s: no data found", chrom)
+                continue
 
-            for chromIndex, chrom in enumerate(genomeCfg.chromosomes):
-                logger.info("Reading chromosome track: %s", chrom)
-                track = readChromosomeTrack(
-                    reader,
-                    normalization,
-                    chrom,
-                    genomeCfg.chromSizes,
-                    genomeCfg.blacklistRanges,
-                    scaleFactor=readScaleFactor,
-                    lowMemory=lowMemory,
-                    retainRawCounts=retainRawForPeaks,
-                )
-                if track is None:
-                    logger.warning("Skipping chromosome %s: no data found", chrom)
-                    continue
+            chromIntervals = np.asarray(track["intervals"], dtype=np.int64)
+            normMat = np.asarray(track["normMatrix"])
+            blacklistMask = np.asarray(track["blacklistMask"], dtype=bool)
+            intervalBP = int(track["binSizeBP"])
+            startBP = int(track["startBP"])
+            endBP = int(track["endBP"])
+            logger.info("Chromosome %s matrix: %s", chrom, normMat.shape)
 
-                chromIntervals = np.asarray(track["intervals"], dtype=np.int64)
-                normMat = np.asarray(track["normMatrix"])
-                blacklistMask = np.asarray(track["blacklistMask"], dtype=bool)
-                intervalBP = int(track["binSizeBP"])
-                endBP = int(track["endBP"])
-                logger.info("Chromosome %s matrix: %s", chrom, normMat.shape)
+            if normMat.ndim != 2 or normMat.shape[0] != len(inputCfg.samples):
+                raise ValueError(f"{chrom} matrix rows must match input tracks")
+            if normMat.shape[1] != chromIntervals.size:
+                raise ValueError(f"{chrom} matrix and coordinates do not align")
+            if intervalBP <= 0:
+                raise ValueError(f"{chrom} bin width must be positive")
 
-                if normMat.ndim != 2 or normMat.shape[0] != len(inputCfg.samples):
-                    raise ValueError(f"{chrom} matrix rows must match input tracks")
-                if normMat.shape[1] != chromIntervals.size:
-                    raise ValueError(f"{chrom} matrix and coordinates do not align")
-                if intervalBP <= 0:
-                    raise ValueError(f"{chrom} bin width must be positive")
-
-                if inputCfg.trackRole == "prescored":
-                    if np.any(np.isinf(normMat)):
-                        raise ValueError(f"{chrom} BEDGRAPH matrix contains infinite values")
-                    if normMat.shape[0] > 1:
-                        logger.warning(
-                            "Multiple BEDGRAPH tracks for %s; region scores use column median while dependence estimation retains all rows",
-                            chrom,
-                        )
-                    chromScores = np.asarray(
-                        score_central_tendency_chrom(
-                            normMat,
-                            method="quantile",
-                            quantile=0.50,
-                            power=1.0,
-                        ),
-                        dtype=np.float64,
+            if inputCfg.trackRole == "prescored":
+                if np.any(np.isinf(normMat)):
+                    raise ValueError(f"{chrom} BEDGRAPH matrix contains infinite values")
+                if normMat.shape[0] > 1:
+                    logger.warning(
+                        "Multiple BEDGRAPH tracks for %s; region scores use column median while length-scale estimation retains all rows",
+                        chrom,
                     )
-                    if not np.all(np.isfinite(chromScores)):
-                        raise ValueError(
-                            f"{chrom} has loci with no finite BEDGRAPH score"
-                        )
-                    scoreDetails: dict[str, Any] = {
-                        "mean": chromScores.astype(np.float64, copy=False),
-                    }
-                    dependenceMat = normMat
-                    prepMeta = {
-                        "signalPreparation": "asProvided",
-                        "scoringMethod": (
-                            "direct" if normMat.shape[0] == 1 else "directMedian"
-                        ),
-                    }
-                    mappableMask = ~blacklistMask
-                else:
-                    if not np.all(np.isfinite(normMat)):
-                        raise ValueError(f"{chrom} count matrix contains non-finite values")
-                    # pass linear non-negative normMatrix because score_loci_wls applies log2(1 + x)
-                    linearMat = np.maximum(normMat, 0.0)
-                    longZeroMask = _long_all_zero_mask(
-                        linearMat,
-                        max(1, 50_000 // intervalBP),
-                    )
-                    mappableMask = (~blacklistMask) & (~longZeroMask)
-                    chromScores, scoreDetails = score_loci_wls(
-                        linearMat,
-                        interval_bp=intervalBP,
-                        lower_bound_z=peakCfg.scoreLowerBoundZ,
-                        prior_df=peakCfg.scorePriorDF,
-                        min_effect=peakCfg.scoreMinEffect,
-                        precision_floor_ratio=peakCfg.scorePrecisionFloorRatio,
-                        return_details=True,
-                    )
-                    if not np.all(np.isfinite(chromScores)):
-                        raise ValueError(f"{chrom} scores contain non-finite values")
-                    dependenceMat = np.asarray(scoreDetails.pop("centered_matrix"))
-                    if not np.all(np.isfinite(dependenceMat)):
-                        raise ValueError(
-                            f"{chrom} centered matrix contains non-finite values"
-                        )
-                    prepMeta = {
-                        "signalPreparation": "log2p1SavgolOrder0",
-                        "scoringMethod": "WLS",
-                        "centeringMethod": scoreDetails["centeringMethod"],
-                        "centeringWindowBP": int(scoreDetails["centeringWindowBP"]),
-                        "centeringWindowBins": int(scoreDetails["centeringWindowBins"]),
-                    }
-
-                depPath = os.path.join(depSpoolDir, f"matrix_{chromIndex}.npy")
-                np.save(depPath, dependenceMat, allow_pickle=False)
-
-                effectiveGamma = float(peakCfg.gamma) * (
-                    100.0 / float(max(int(intervalBP), 1))
-                )
-                cacheEntry: dict[str, Any] = {
-                    "intervals": chromIntervals,
-                    "scores": chromScores,
-                    "zScores": scoreDetails.get("z_scores"),
-                    "blacklistMask": blacklistMask,
-                    "mappableMask": mappableMask,
-                    "configuredGamma": float(peakCfg.gamma),
-                    "gamma": effectiveGamma,
-                    "intervalBP": int(intervalBP),
-                    "endBP": int(endBP),
-                    "numLoci": int(chromScores.shape[0]),
-                    "sampleMultipliers": np.asarray(
-                        track["sampleMultipliers"], dtype=np.float64
+                chromScores = np.asarray(
+                    score_central_tendency_chrom(
+                        normMat,
+                        method="quantile",
+                        quantile=0.50,
+                        power=1.0,
                     ),
-                    "_dependenceMatrixPath": depPath,
-                    **prepMeta,
+                    dtype=np.float64,
+                )
+                if not np.all(np.isfinite(chromScores)):
+                    raise ValueError(
+                        f"{chrom} has loci with no finite BEDGRAPH score"
+                    )
+                scoreDetails: dict[str, Any] = {
+                    "mean": chromScores.astype(np.float64, copy=False),
+                }
+                if peakCfg.lengthScaleBP is None:
+                    prescoredTracks[chrom] = (normMat, blacklistMask)
+                prepMeta = {
+                    "signalPreparation": "asProvided",
+                    "scoringMethod": (
+                        "direct" if normMat.shape[0] == 1 else "directMedian"
+                    ),
+                }
+                mappableMask = ~blacklistMask
+            else:
+                if not np.all(np.isfinite(normMat)):
+                    raise ValueError(f"{chrom} count matrix contains non-finite values")
+                # pass linear non-negative normMatrix because score_loci_wls applies log2(1 + x)
+                linearMat = np.maximum(normMat, 0.0)
+                longZeroMask = _long_all_zero_mask(
+                    linearMat,
+                    max(1, 50_000 // intervalBP),
+                )
+                mappableMask = (~blacklistMask) & (~longZeroMask)
+                chromScores, scoreDetails = score_loci_wls(
+                    linearMat,
+                    interval_bp=intervalBP,
+                    lower_bound_z=peakCfg.scoreLowerBoundZ,
+                    prior_df=peakCfg.scorePriorDF,
+                    min_effect=peakCfg.scoreMinEffect,
+                    valid_mask=mappableMask,
+                    return_details=True,
+                )
+                if not np.all(np.isfinite(chromScores)):
+                    raise ValueError(f"{chrom} scores contain non-finite values")
+                scoreDetails.pop("centered_matrix", None)
+                prepMeta = {
+                    "signalPreparation": "log2p1SavgolOrder0",
+                    "scoringMethod": "GLS",
+                    "centeringMethod": scoreDetails["centeringMethod"],
+                    "centeringWindowBP": int(scoreDetails["centeringWindowBP"]),
+                    "centeringWindowBins": int(scoreDetails["centeringWindowBins"]),
                 }
 
-                if retainSummitMean:
-                    effectMeanVec = np.asarray(
-                        scoreDetails.get("mean", chromScores),
-                        dtype=np.float32,
+            coveredRanges[chrom] = (startBP, endBP)
+            effectiveGamma = float(peakCfg.gamma) * (
+                100.0 / float(max(int(intervalBP), 1))
+            )
+            cacheEntry: dict[str, Any] = {
+                "intervals": chromIntervals,
+                "scores": chromScores,
+                "zScores": scoreDetails.get("z_scores"),
+                "blacklistMask": blacklistMask,
+                "mappableMask": mappableMask,
+                "configuredGamma": float(peakCfg.gamma),
+                "gammaMode": str(peakCfg.gammaMode),
+                "gamma": effectiveGamma,
+                "intervalBP": int(intervalBP),
+                "endBP": int(endBP),
+                "numLoci": int(chromScores.shape[0]),
+                "sampleMultipliers": np.asarray(
+                    track["sampleMultipliers"], dtype=np.float64
+                ),
+                **prepMeta,
+            }
+
+            if retainSummitMean:
+                effectMeanVec = np.asarray(
+                    scoreDetails.get("mean", chromScores),
+                    dtype=np.float32,
+                )
+                if lowMemory and prefixSpoolDir is not None:
+                    meanPath = os.path.join(
+                        prefixSpoolDir, f"effect_mean_{chromIndex}.npy"
                     )
-                    if lowMemory and prefixSpoolDir is not None:
-                        meanPath = os.path.join(
-                            prefixSpoolDir, f"effect_mean_{chromIndex}.npy"
-                        )
-                        np.save(meanPath, effectMeanVec, allow_pickle=False)
-                        cacheEntry["effectMeanSpoolPath"] = meanPath
-                    else:
-                        cacheEntry["effectMean"] = effectMeanVec
+                    np.save(meanPath, effectMeanVec, allow_pickle=False)
+                    cacheEntry["effectMeanSpoolPath"] = meanPath
+                else:
+                    cacheEntry["effectMean"] = effectMeanVec
 
-                if retainRawForPeaks and track["rawMatrix"] is not None:
-                    prefixMat = posthoc_scores.buildPrefixSum(track["rawMatrix"])
-                    if lowMemory and prefixSpoolDir is not None:
-                        prefixPath = os.path.join(
-                            prefixSpoolDir, f"prefix_{chromIndex}.npy"
-                        )
-                        np.save(prefixPath, prefixMat, allow_pickle=False)
-                        cacheEntry["rawPrefixSpoolPath"] = prefixPath
-                    else:
-                        cacheEntry["prefixMat"] = prefixMat
+            if retainRawForPeaks and track["rawMatrix"] is not None:
+                prefixMat = posthoc_scores.buildPrefixSum(track["rawMatrix"])
+                if lowMemory and prefixSpoolDir is not None:
+                    prefixPath = os.path.join(
+                        prefixSpoolDir, f"prefix_{chromIndex}.npy"
+                    )
+                    np.save(prefixPath, prefixMat, allow_pickle=False)
+                    cacheEntry["rawPrefixSpoolPath"] = prefixPath
+                else:
+                    cacheEntry["prefixMat"] = prefixMat
 
-                chrom_cache[chrom] = cacheEntry
-                scoreLabel = (
-                    "direct input scores"
-                    if inputCfg.trackRole == "prescored"
-                    else "WLS scores"
-                )
-                logger.info(
-                    "%s %s:%s", chrom, scoreLabel, cscores_quantiles(chromScores)
-                )
+            chrom_cache[chrom] = cacheEntry
+            scoreLabel = (
+                "direct input scores"
+                if inputCfg.trackRole == "prescored"
+                else "WLS scores"
+            )
+            logger.info(
+                "%s %s:%s", chrom, scoreLabel, cscores_quantiles(chromScores)
+            )
 
         if len(chrom_cache) == 0:
             raise ValueError("No chromosome matrices were available for inference")
@@ -667,107 +649,271 @@ def _build_chrom_cache(
         intervalBPs = {int(data["intervalBP"]) for data in chrom_cache.values()}
         if len(intervalBPs) != 1:
             raise ValueError(
-                "Genome-level dependence estimation requires one bin width across chromosomes"
+                "Length-scale estimation requires one bin width across chromosomes"
             )
-        depStepBP = int(next(iter(intervalBPs)))
-        chromMatrices = _SpoolMatrixMapping(
-            {
-                chrom: data["_dependenceMatrixPath"]
-                for chrom, data in chrom_cache.items()
-            }
+        scaleStepBP = int(next(iter(intervalBPs)))
+
+        if inputCfg.trackRole == "prescored":
+            lengthScaleMeta = estimateLengthScaleFromTracks(
+                prescoredTracks,
+                binSizeBP=scaleStepBP,
+                sampleIDs=tuple(reader.sampleIDs),
+                config=config,
+            )
+            prescoredTracks.clear()
+        else:
+            lengthScaleMeta = estimateLengthScale(
+                reader,
+                config,
+                genomeCfg.chromSizes,
+                genomeCfg.blacklistRanges,
+                chromosomes=list(chrom_cache.keys()),
+                coveredRanges=coveredRanges,
+            )
+
+    logger.info(
+        "Length scale (%s, status=%s): scaleBP=%.1f, CI=(%s, %s), workingSpanBP=%.1f (%d bins)",
+        lengthScaleMeta["method"],
+        lengthScaleMeta["status"],
+        float(lengthScaleMeta["scaleBP"]),
+        (
+            f"{lengthScaleMeta['CILowerBP']:.1f}"
+            if lengthScaleMeta["CILowerBP"] is not None
+            else "None"
+        ),
+        (
+            f"{lengthScaleMeta['CIUpperBP']:.1f}"
+            if lengthScaleMeta["CIUpperBP"] is not None
+            else "None"
+        ),
+        float(lengthScaleMeta["workingSpanBP"]),
+        int(lengthScaleMeta["workingSpanIntervals"]),
+    )
+
+    workingSpan = int(lengthScaleMeta["workingSpanIntervals"])
+    if workingSpan <= 0:
+        raise ValueError("Length-scale working span must be positive")
+
+    numNullBlocks = int(peakCfg.numNullBlocks)
+    blockCount = sum(
+        len(_make_null_blocks(data["scores"].shape[0], numNullBlocks))
+        for data in chrom_cache.values()
+    )
+    blockSeedSeqs = np.random.SeedSequence(int(peakCfg.budgetBootstrapSeed)).spawn(
+        blockCount
+    )
+    blockSeeds = iter(
+        int(seq.generate_state(1, dtype=np.uint64)[0]) for seq in blockSeedSeqs
+    )
+
+    useGaussFdr = (
+        peakCfg.thresholdMode == "gauss_fdr"
+        and peakCfg.budget is None
+        and peakCfg.selectionPenalty is None
+    )
+    pooledNullCenter: float | None = None
+    pooledNullScale: float | None = None
+    pooledNullMeta: dict[str, Any] | None = None
+    needPooledNull = (not useGaussFdr) or (peakCfg.gammaMode == "auto")
+    if needPooledNull:
+        # pool mappable scores genome-wide so sparse chromosomes share one empirical null
+        pooledScoresVec = _poolMappableScores(
+            chrom_cache,
+            scoreKey="scores",
+            maxLoci=500_000,
         )
-        chromCoords = {
-            chrom: data["intervals"] for chrom, data in chrom_cache.items()
-        }
-        _, _, _, dependenceDiagnostics = choose_dependence_span(
-            chromMatrices,
-            chromCoords,
-            depStepBP,
-            window_bp=int(peakCfg.windowBP),
-            window_count=int(peakCfg.windowCount),
-            working_quantile=float(peakCfg.workingQuantile),
-            bootstrap_draws=int(peakCfg.bootstrapDraws),
+        pooledNullCenter, pooledNullScale, pooledNullMeta = (
+            estimateGaussianEmpiricalNull(
+                pooledScoresVec,
+                maxFitLoci=None,
+            )
         )
-        del chromMatrices
+        logger.info(
+            "Pooled Gaussian empirical null (%s): %s",
+            "budget" if not useGaussFdr else "auto_gamma",
+            pooledNullMeta,
+        )
+    if peakCfg.gammaMode == "auto":
+        # scale DP transition penalty by empirical null SD so gamma is dimensionless across assays
+        gammaNullScale = (
+            float(pooledNullScale)
+            if pooledNullScale is not None
+            and np.isfinite(pooledNullScale)
+            and pooledNullScale > 0.0
+            else 1.0
+        )
         for data in chrom_cache.values():
-            depPath = data.pop("_dependenceMatrixPath")
-            os.remove(depPath)
-
-        workingSpan = int(dependenceDiagnostics["workingSpanIntervals"])
-        if workingSpan <= 0:
-            raise ValueError("Genome-level dependence working span must be positive")
-
-        numNullBlocks = int(peakCfg.numNullBlocks)
-        blockCount = sum(
-            len(_make_null_blocks(data["scores"].shape[0], numNullBlocks))
-            for data in chrom_cache.values()
-        )
-        blockSeedSeqs = np.random.SeedSequence(int(peakCfg.budgetBootstrapSeed)).spawn(
-            blockCount
-        )
-        blockSeeds = iter(
-            int(seq.generate_state(1, dtype=np.uint64)[0]) for seq in blockSeedSeqs
-        )
-
-        # estimate budgets on mappable loci before any -1e6 DP floor
-        for chrom, data in chrom_cache.items():
-            chromScores = data["scores"]
-            chromMappableMask = data.get("mappableMask")
             intervalBP = int(data["intervalBP"])
-            budgetBlocks: list[dict[str, Any]] = []
-            blockSlices = _make_null_blocks(chromScores.shape[0], numNullBlocks)
-            chromIntervals = np.asarray(data["intervals"], dtype=np.int64)
-            for blockID, (startIdx, stopIdx) in enumerate(blockSlices):
-                blockScores = chromScores[startIdx:stopIdx]
-                blockValidMask = (
-                    chromMappableMask[startIdx:stopIdx]
-                    if chromMappableMask is not None
-                    else None
-                )
-                _, blockMeta = estimateStationaryBootstrapBudget(
-                    blockScores,
-                    workingSpan,
-                    stepBP=intervalBP,
-                    thresholdZ=float(peakCfg.budgetThresholdZ),
-                    numBootstrap=int(peakCfg.budgetBootstrapDraws),
-                    randomSeed=next(blockSeeds),
-                    useLocalBootstrapRadius=bool(peakCfg.localBootstrapRadius),
-                    validMask=blockValidMask,
-                    minThreshold=0.0,
-                    returnDetails=True,
-                )
-                budgetBlocks.append(
-                    _budget_block_record(
-                        blockID,
-                        startIdx,
-                        stopIdx,
-                        chromIntervals,
-                        intervalBP,
-                        blockMeta,
-                    )
-                )
-            effTotal = float(
-                sum(float(block["effectiveTotalCount"]) for block in budgetBlocks)
+            data["gamma"] = (
+                float(peakCfg.gamma)
+                * (100.0 / float(max(intervalBP, 1)))
+                * gammaNullScale
             )
-            effCount = float(
-                sum(float(block["effectiveCount"]) for block in budgetBlocks)
+            data["gammaNullScale"] = gammaNullScale
+        sampleData = next(iter(chrom_cache.values()))
+        logger.info(
+            "Auto gamma scaling: gamma=%.4f, sig0=%.4f, intervalBP=%d -> effectiveGamma=%.4f",
+            float(peakCfg.gamma),
+            gammaNullScale,
+            int(sampleData["intervalBP"]),
+            float(sampleData["gamma"]),
+        )
+    # estimate budgets on mappable loci before any -1e6 DP floor
+    for chrom, data in chrom_cache.items():
+        chromScores = data["scores"]
+        chromMappableMask = data.get("mappableMask")
+        intervalBP = int(data["intervalBP"])
+        if useGaussFdr:
+            nLoci = int(chromScores.shape[0])
+            nValid = (
+                int(np.count_nonzero(chromMappableMask))
+                if chromMappableMask is not None
+                else nLoci
             )
-            budgetMeta = {
-                "budgetFraction": effCount / effTotal,
-                "effectiveCount": effCount,
-                "effectiveTotalCount": effTotal,
-                "requestedBudgetBlockCount": int(numNullBlocks),
-                "budgetBlocks": budgetBlocks,
-            }
-            logger.info("%s stationary budget estimate: %s", chrom, budgetMeta)
+            validFrac = float(nValid / nLoci) if nLoci > 0 else 1.0
+            stubBlock = _budget_block_record(
+                0,
+                0,
+                nLoci,
+                np.asarray(data["intervals"], dtype=np.int64),
+                intervalBP,
+                {
+                    "budgetFraction": 0.0,
+                    "validFraction": validFrac,
+                    "effectiveCount": 0.0,
+                    "effectiveTotalCount": float(max(nValid, 1)),
+                    "numLoci": nLoci,
+                    "numValidLoci": nValid,
+                },
+            )
             data.update(
                 {
-                    "budgetMetadata": budgetMeta,
-                    "dependenceDiagnostics": dependenceDiagnostics,
+                    "budgetMetadata": {
+                        "budgetFraction": 0.0,
+                        "effectiveCount": 0.0,
+                        "effectiveTotalCount": float(max(nValid, 1)),
+                        "requestedBudgetBlockCount": 1,
+                        "budgetBlocks": [stubBlock],
+                    },
+                    "lengthScale": lengthScaleMeta,
                 }
             )
+            continue
+        budgetBlocks: list[dict[str, Any]] = []
+        blockSlices = _make_null_blocks(chromScores.shape[0], numNullBlocks)
+        chromIntervals = np.asarray(data["intervals"], dtype=np.int64)
+        for blockID, (startIdx, stopIdx) in enumerate(blockSlices):
+            blockScores = chromScores[startIdx:stopIdx]
+            blockValidMask = (
+                chromMappableMask[startIdx:stopIdx]
+                if chromMappableMask is not None
+                else None
+            )
+            _, blockMeta = estimateStationaryBootstrapBudget(
+                blockScores,
+                workingSpan,
+                stepBP=intervalBP,
+                thresholdZ=float(peakCfg.budgetThresholdZ),
+                numBootstrap=int(peakCfg.budgetBootstrapDraws),
+                randomSeed=next(blockSeeds),
+                useLocalBootstrapRadius=bool(peakCfg.localBootstrapRadius),
+                validMask=blockValidMask,
+                minThreshold=0.0,
+                nullCenter=pooledNullCenter,
+                nullScale=pooledNullScale,
+                returnDetails=True,
+            )
+            budgetBlocks.append(
+                _budget_block_record(
+                    blockID,
+                    startIdx,
+                    stopIdx,
+                    chromIntervals,
+                    intervalBP,
+                    blockMeta,
+                )
+            )
+        if len(budgetBlocks) > 1:
+            # share chromosome median tau so empty low-tau blocks do not outweigh signal blocks
+            blockTaus = [
+                float(block["autocorrelationTime"])
+                for block in budgetBlocks
+                if np.isfinite(float(block.get("autocorrelationTime", 1.0)))
+                and float(block.get("autocorrelationTime", 1.0)) > 0.0
+            ]
+            chromMedianTau = max(
+                float(np.median(blockTaus)) if len(blockTaus) > 0 else 1.0,
+                1.0,
+            )
+            for block in budgetBlocks:
+                block["blockAutocorrelationTime"] = float(
+                    block.get("autocorrelationTime", chromMedianTau)
+                )
+                block["autocorrelationTime"] = chromMedianTau
+                validLoci = float(block.get("numValidLoci", block["numLoci"]))
+                sharedTotal = float(max(validLoci / chromMedianTau, 1.0))
+                block["effectiveTotalCount"] = sharedTotal
+                block["effectiveCount"] = float(
+                    block["budgetFraction"] * sharedTotal
+                )
+        effTotal = float(
+            sum(float(block["effectiveTotalCount"]) for block in budgetBlocks)
+        )
+        effCount = float(
+            sum(float(block["effectiveCount"]) for block in budgetBlocks)
+        )
+        budgetMeta = {
+            "budgetFraction": effCount / effTotal,
+            "effectiveCount": effCount,
+            "effectiveTotalCount": effTotal,
+            "requestedBudgetBlockCount": int(numNullBlocks),
+            "pooledNull": pooledNullMeta,
+            "budgetBlocks": budgetBlocks,
+        }
+        logger.info("%s stationary budget estimate: %s", chrom, budgetMeta)
+        data.update(
+            {
+                "budgetMetadata": budgetMeta,
+                "lengthScale": lengthScaleMeta,
+            }
+        )
 
     return chrom_cache, normMeta
+
+
+def _poolMappableScores(
+    chromCache: Mapping[str, Mapping[str, Any]],
+    scoreKey: str = "scores",
+    *,
+    maxLoci: int = 500_000,
+) -> np.ndarray:
+    """Pool mappable chromosome scores with uniform striding up to `maxLoci`."""
+    totalMappable = 0
+    totalAll = 0
+    for chromData in chromCache.values():
+        arrVec = chromData[scoreKey]
+        totalAll += int(arrVec.size)
+        mMask = chromData.get("mappableMask")
+        totalMappable += (
+            int(np.count_nonzero(mMask)) if mMask is not None else int(arrVec.size)
+        )
+    useMappable = totalMappable >= 64
+    targetCount = totalMappable if useMappable else totalAll
+    stride = max(1, targetCount // max(int(maxLoci), 1024))
+    pooledPieces: list[np.ndarray] = []
+    for chromData in chromCache.values():
+        arrVec = np.asarray(chromData[scoreKey], dtype=np.float64)
+        mMask = chromData.get("mappableMask")
+        selectedVec = (
+            arrVec[np.asarray(mMask, dtype=bool)]
+            if useMappable and mMask is not None
+            else arrVec
+        )
+        if selectedVec.size > 0:
+            pooledPieces.append(selectedVec[::stride])
+    if not pooledPieces:
+        return np.empty(0, dtype=np.float64)
+    return np.ascontiguousarray(np.concatenate(pooledPieces), dtype=np.float64)
 
 
 def _extractPeakConfig(configOrPeak: RoccoConfig | PeakConfig | Mapping[str, Any]) -> Mapping[str, Any]:
@@ -787,9 +933,14 @@ def _extractPeakConfig(configOrPeak: RoccoConfig | PeakConfig | Mapping[str, Any
 
     return {
         "budget": cfg.budget,
+        "thresholdMode": cfg.thresholdMode,
+        "fdrAlpha": cfg.fdrAlpha,
         "scaleChromBudgets": cfg.scaleChromBudgets,
         "budgetPosteriorQuantile": cfg.budgetPosteriorQuantile,
+        "gamma": cfg.gamma,
+        "gammaMode": cfg.gammaMode,
         "selectionPenalty": cfg.selectionPenalty,
+        "scoreLowerBoundZ": cfg.scoreLowerBoundZ,
         "broadScoreLowerBoundZ": cfg.broadScoreLowerBoundZ,
         "broadMaxGapBP": cfg.broadMaxGapBP,
         "broadMinPeakBP": cfg.broadMinPeakBP,
@@ -801,13 +952,93 @@ def _resolve_budgets(
     peak_config: RoccoConfig | PeakConfig | Mapping[str, Any],
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     cfg = _extractPeakConfig(peak_config)
+    manual_selection_penalty = cfg.get("selectionPenalty") is not None
+    if (
+        cfg.get("thresholdMode") == "gauss_fdr"
+        and not manual_selection_penalty
+        and cfg.get("budget") is None
+    ):
+        # pool mappable z-scores (or direct scores for prescored inputs) for one genome-wide FDR bar
+        hasZScores = all(
+            chrom_data.get("zScores") is not None for chrom_data in chrom_cache.values()
+        )
+        scoreKey = "zScores" if hasZScores else "scores"
+        pooledZVec = _poolMappableScores(
+            chrom_cache,
+            scoreKey=scoreKey,
+            maxLoci=500_000,
+        )
+        scoreLowerZ = float(cfg.get("scoreLowerBoundZ", 0.5)) if hasZScores else 0.0
+        minThreshZ = float(cfg.get("broadScoreLowerBoundZ", 0.25)) if hasZScores else 0.0
+        tauZ, fdrMeta = estimateGaussianEmpiricalNullFdrThreshold(
+            pooledZVec,
+            fdrAlpha=float(cfg.get("fdrAlpha", 0.05)),
+            minThresholdZ=minThreshZ,
+        )
+        resolvedPen = float(tauZ - scoreLowerZ)
+        chrom_budgets: dict[str, dict[str, Any]] = {}
+        for chrom, chrom_data in chrom_cache.items():
+            arr = np.asarray(chrom_data[scoreKey], dtype=np.float64)
+            mMask = chrom_data.get("mappableMask")
+            arrMap = arr[np.asarray(mMask, dtype=bool)] if mMask is not None else arr
+            tailFrac = float(np.mean(arrMap > tauZ)) if arrMap.size > 0 else 0.0
+            validFrac = float(arrMap.size / arr.size) if arr.size > 0 else 1.0
+            budget_metadata = dict(chrom_data["budgetMetadata"])
+            for block in budget_metadata["budgetBlocks"]:
+                block["posteriorMappableBudgetFraction"] = tailFrac
+                block["posteriorBudgetFraction"] = tailFrac * validFrac
+            budget_metadata["posteriorBudgetFraction"] = tailFrac * validFrac
+            budget_metadata["resolvedSelectionPenalty"] = resolvedPen
+            budget_metadata["resolvedThresholdZ"] = float(tauZ)
+            chrom_budgets[chrom] = budget_metadata
+        resolution_metadata = {
+            **fdrMeta,
+            "resolvedSelectionPenalty": resolvedPen,
+            "manualSelectionPenalty": False,
+        }
+        logger.info("Gaussian empirical-null FDR threshold: %s", resolution_metadata)
+        return chrom_budgets, resolution_metadata
+    allBlocks = [
+        block
+        for chrom_data in chrom_cache.values()
+        for block in chrom_data["budgetMetadata"]["budgetBlocks"]
+    ]
+    useSharedTau = len(allBlocks) > 1 and all(
+        "autocorrelationTime" in block
+        and "numValidLoci" in block
+        and "budgetFraction" in block
+        for block in allBlocks
+    )
+    pooledMedianTau = 1.0
+    if useSharedTau:
+        # pool across chromosomes with shared median tau to prevent empty chroms dominating EB prior
+        tauValues = [
+            float(block["autocorrelationTime"])
+            for block in allBlocks
+            if np.isfinite(float(block["autocorrelationTime"]))
+            and float(block["autocorrelationTime"]) > 0.0
+        ]
+        if len(tauValues) > 0:
+            pooledMedianTau = max(float(np.median(tauValues)), 1.0)
+        else:
+            useSharedTau = False
+
     budget_unit_counts: dict[str, float] = {}
     budget_unit_totals: dict[str, float] = {}
     for chrom, chrom_data in chrom_cache.items():
         for block in chrom_data["budgetMetadata"]["budgetBlocks"]:
             unit_key = f"{chrom}:{int(block['blockID'])}"
-            budget_unit_counts[unit_key] = float(block["effectiveCount"])
-            budget_unit_totals[unit_key] = float(block["effectiveTotalCount"])
+            if useSharedTau:
+                sharedTotal = float(
+                    max(float(block["numValidLoci"]) / pooledMedianTau, 1.0)
+                )
+                budget_unit_totals[unit_key] = sharedTotal
+                budget_unit_counts[unit_key] = float(
+                    float(block["budgetFraction"]) * sharedTotal
+                )
+            else:
+                budget_unit_counts[unit_key] = float(block["effectiveCount"])
+                budget_unit_totals[unit_key] = float(block["effectiveTotalCount"])
 
     unit_budgets, resolution_metadata = estimate_empirical_bayes_budgets(
         budget_unit_counts,
@@ -818,11 +1049,22 @@ def _resolve_budgets(
     if (
         not manual_selection_penalty
         and cfg.get("budget") is not None
-        and resolution_metadata["genomeWideBudgetFraction"] > 0
+        and len(unit_budgets) > 0
     ):
-        rescale = (
-            float(cfg["budget"]) / resolution_metadata["genomeWideBudgetFraction"]
+        # rescale posterior quantiles directly so explicit budget matches the weighted posterior mean
+        unitKeys = list(unit_budgets)
+        unitWeightVec = np.asarray(
+            [float(budget_unit_totals[unitKey]) for unitKey in unitKeys],
+            dtype=np.float64,
         )
+        weightArg = unitWeightVec if float(np.sum(unitWeightVec)) > 0.0 else None
+        weightedPost = float(
+            np.average(
+                [float(unit_budgets[unitKey]) for unitKey in unitKeys],
+                weights=weightArg,
+            )
+        )
+        rescale = float(cfg["budget"]) / max(weightedPost, 1.0e-9)
     else:
         rescale = 1.0
     scale_chrom = float(cfg.get("scaleChromBudgets", 1.0))
@@ -875,11 +1117,17 @@ def _solve_cached_chromosomes(
             round(chrom_gamma, 6),
         )
 
+    effectiveSelectionPenalty = peakCfg.selectionPenalty
+    if effectiveSelectionPenalty is None and len(chrom_budgets) > 0:
+        firstBudget = next(iter(chrom_budgets.values()))
+        if "resolvedSelectionPenalty" in firstBudget:
+            effectiveSelectionPenalty = float(firstBudget["resolvedSelectionPenalty"])
+
     global _CHROM_SOLVE_PROCESS_STATE
     _CHROM_SOLVE_PROCESS_STATE = {
         "chrom_cache": chrom_cache,
         "chrom_budgets": chrom_budgets,
-        "selection_penalty": peakCfg.selectionPenalty,
+        "selection_penalty": effectiveSelectionPenalty,
         "min_length_bp": peakCfg.minLengthBP,
         "run_id": run_id,
         "output_dir": output_dir,
@@ -1023,7 +1271,7 @@ def _build_broad_parent_records(
         weak_scores = np.asarray(z_scores, dtype=np.float64) - float(
             cfg["broadScoreLowerBoundZ"]
         )
-        # zeroed unmappable bins have positive shifted z so apply -1e6 floor before broad DP
+        # apply -1e6 floor on unmappable bins before broad DP
         mappable_mask = chrom_data.get("mappableMask")
         if mappable_mask is not None:
             floor_mask = ~np.asarray(mappable_mask, dtype=bool)
@@ -1038,17 +1286,27 @@ def _build_broad_parent_records(
             weak_scores = weak_scores.copy()
             weak_scores[floor_mask] = -1.0e6
 
+        strongPen = float(
+            chrom_data.get("solveMetadata", {}).get("selectionPenalty", 0.0)
+        )
+        if cfg.get("thresholdMode") == "gauss_fdr" and "resolvedThresholdZ" in chrom_budgets.get(chrom_, {}):
+            # place broad threshold halfway between broadScoreLowerBoundZ and strong GaussFDR tauZ
+            tauStrongZ = float(chrom_budgets[chrom_]["resolvedThresholdZ"])
+            weakPenalty = 0.5 * max(tauStrongZ - float(cfg["broadScoreLowerBoundZ"]), 0.0)
+        else:
+            weakPenalty = 0.5 * max(strongPen, 0.0)
         weak_solution, _, weak_meta = solve_chrom_exact(
             weak_scores,
             budget=None,
             gamma=float(chrom_data["gamma"]),
-            selection_penalty=0.0,
+            selection_penalty=weakPenalty,
             return_details=True,
         )
         chrom_data["broadSolution"] = weak_solution.astype(np.uint8, copy=False)
         chrom_data["broadSolveMetadata"] = {
             "budgetMode": str(weak_meta["budget_mode"]),
             "softBudgetPenalty": float(weak_meta["soft_budget_penalty"]),
+            "selectionPenalty": float(weak_meta.get("selection_penalty", weakPenalty)),
             "selectedCount": int(weak_meta["selected_count"]),
             "posteriorBudgetFraction": _budget_value(chrom_budgets[chrom_]),
         }
@@ -1075,27 +1333,33 @@ def _build_broad_parent_records(
 
         interval_bp = int(max(1, chrom_data["intervalBP"]))
         if cfg.get("broadMaxGapBP") is None:
-            max_gap_bp = int(
-                max(
-                    interval_bp,
-                    2
-                    * int(
-                        chrom_data["dependenceDiagnostics"]["workingSpanIntervals"]
-                    )
-                    * interval_bp,
-                )
-            )
+            lengthScale = chrom_data.get("lengthScale", {})
+            rawScaleBP = lengthScale.get("scaleBP")
+            estBp = int(round(float(rawScaleBP if rawScaleBP is not None else 3000.0)))
+            max_gap_bp = int(np.clip(estBp, interval_bp, 5000))
         else:
             max_gap_bp = int(cfg["broadMaxGapBP"])
         merged: list[list[int]] = []
-        for _, _, run_start, run_end in candidate_runs:
-            if len(merged) == 0 or int(run_start) - int(merged[-1][1]) > max_gap_bp:
-                merged.append([int(run_start), int(run_end)])
-            else:
+        for run_start_idx, run_stop_idx, run_start, run_end in candidate_runs:
+            shouldMerge = False
+            if len(merged) > 0 and int(run_start) - int(merged[-1][1]) <= max_gap_bp:
+                prevStopIdx = int(merged[-1][2])
+                if int(run_start_idx) <= prevStopIdx:
+                    shouldMerge = True
+                else:
+                    # merge across gap only when intervening weak scores remain non-negative
+                    gapSliceVec = weak_scores[prevStopIdx : int(run_start_idx)]
+                    shouldMerge = (
+                        gapSliceVec.size == 0 or float(np.mean(gapSliceVec)) >= 0.0
+                    )
+            if shouldMerge:
                 merged[-1][1] = max(int(merged[-1][1]), int(run_end))
+                merged[-1][2] = max(int(merged[-1][2]), int(run_stop_idx))
+            else:
+                merged.append([int(run_start), int(run_end), int(run_stop_idx)])
 
         broad_min_bp = int(cfg["broadMinPeakBP"])
-        for parent_start, parent_end in merged:
+        for parent_start, parent_end, _ in merged:
             if int(parent_end) - int(parent_start) < broad_min_bp:
                 continue
             blocks = []
@@ -1338,11 +1602,13 @@ def run_rocco(
             chrom_budgets,
         )
 
+    lengthScaleMeta = next(iter(chrom_cache.values())).get("lengthScale")
     return {
         "outputFile": final_output,
         **sidecarOutputs,
         "chromosomes": list(chrom_cache.keys()),
         "normalization": normMeta,
+        "lengthScale": lengthScaleMeta,
     }
 
 

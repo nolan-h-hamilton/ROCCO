@@ -24,6 +24,7 @@ ROCCO formulates consensus peak calling as a penalized chain optimization proble
 
 * Empirical-Bayes moderated weighted least squares scores combine replicate signal magnitude and consistency
 * Assembly blacklists (defaulting to `ccounts.assemblyBlacklistRanges` when available) mask artifactual loci from scoring, DP selection, and empirical-null sampling
+* Feature length scale and dependence span are estimated via `ccounts` (`peakParams.lengthScaleOptions`), or overridden directly with `peakParams.lengthScaleBP`
 * Stationary-bootstrap chromosome/block budgets calibrate selection penalties
 * Spatial fragmentation is penalized via total variation ($\gamma \sum_i |x_{i+1} - x_i|$) and solved exactly by dynamic programming
 

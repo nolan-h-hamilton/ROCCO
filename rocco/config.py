@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, fields
 import os
 from pathlib import Path
 from typing import Any
@@ -58,7 +58,12 @@ _SAMPLE_DICT_KEYS: frozenset[str] = frozenset(
 )
 
 _configOverrideMappings: frozenset[str] = frozenset(
-    {"countingParams.cellMetadata"}
+    {"countingParams.cellMetadata", "peakParams.lengthScaleOptions"}
+)
+
+_LENGTH_SCALE_OPTION_KEYS: frozenset[str] = frozenset(
+    f"peakParams.lengthScaleOptions.{field.name}"
+    for field in fields(ccounts.LengthScaleOptions)
 )
 
 _configOverrideKeys: frozenset[str] = (
@@ -100,6 +105,8 @@ _configOverrideKeys: frozenset[str] = (
             "countingParams.threads",
             "countingParams.lowMemory",
             "peakParams.budget",
+            "peakParams.thresholdMode",
+            "peakParams.fdrAlpha",
             "peakParams.budgetBootstrapDraws",
             "peakParams.budgetThresholdZ",
             "peakParams.budgetBootstrapSeed",
@@ -108,21 +115,18 @@ _configOverrideKeys: frozenset[str] = (
             "peakParams.scaleChromBudgets",
             "peakParams.budgetPosteriorQuantile",
             "peakParams.gamma",
+            "peakParams.gammaMode",
             "peakParams.selectionPenalty",
             "peakParams.scoreLowerBoundZ",
             "peakParams.broadScoreLowerBoundZ",
             "peakParams.scorePriorDF",
             "peakParams.scoreMinEffect",
-            "peakParams.scorePrecisionFloorRatio",
             "peakParams.minLengthBP",
             "peakParams.peakMode",
             "peakParams.minPeakScore",
             "peakParams.broadMaxGapBP",
             "peakParams.broadMinPeakBP",
-            "peakParams.windowBP",
-            "peakParams.windowCount",
-            "peakParams.workingQuantile",
-            "peakParams.bootstrapDraws",
+            "peakParams.lengthScaleBP",
             "peakParams.ecdfSamples",
             "peakParams.ecdfSeed",
             "outputParams.outputFile",
@@ -130,6 +134,7 @@ _configOverrideKeys: frozenset[str] = (
         }
     )
     | _configOverrideMappings
+    | _LENGTH_SCALE_OPTION_KEYS
 )
 
 _SCALAR_PATH_KEYS: frozenset[str] = frozenset(
@@ -219,6 +224,8 @@ class PeakConfig:
     """Validated inference, DP segmentation, and empirical-null peak settings."""
 
     budget: float | None
+    thresholdMode: str
+    fdrAlpha: float
     budgetBootstrapDraws: int
     budgetThresholdZ: float
     budgetBootstrapSeed: int
@@ -227,21 +234,19 @@ class PeakConfig:
     scaleChromBudgets: float
     budgetPosteriorQuantile: float
     gamma: float
+    gammaMode: str
     selectionPenalty: float | None
     scoreLowerBoundZ: float
     broadScoreLowerBoundZ: float
     scorePriorDF: float
     scoreMinEffect: float | None
-    scorePrecisionFloorRatio: float
     minLengthBP: int | None
     peakMode: str | None
     minPeakScore: float
     broadMaxGapBP: int | None
     broadMinPeakBP: int
-    windowBP: int
-    windowCount: int
-    workingQuantile: float
-    bootstrapDraws: int
+    lengthScaleBP: int | None
+    lengthScaleOptions: dict[str, Any]
     ecdfSamples: int
     ecdfSeed: int
 
@@ -1467,6 +1472,23 @@ def _parsePeakConfig(
             maxStrict=False,
         )
     )
+    rawThresholdMode = _cfgGet(configMap, "peakParams.thresholdMode", "budget")
+    if not isinstance(rawThresholdMode, str) or rawThresholdMode not in {
+        "budget",
+        "gauss_fdr",
+    }:
+        raise ValueError(
+            "peakParams.thresholdMode must be 'budget' or 'gauss_fdr'"
+        )
+    thresholdMode = str(rawThresholdMode)
+    fdrAlpha = _checkFloat(
+        _cfgGet(configMap, "peakParams.fdrAlpha", 0.05),
+        "peakParams.fdrAlpha",
+        minVal=0.0,
+        minStrict=True,
+        maxVal=1.0,
+        maxStrict=True,
+    )
     budgetBootstrapDraws = _checkInt(
         _cfgGet(configMap, "peakParams.budgetBootstrapDraws", 64),
         "peakParams.budgetBootstrapDraws",
@@ -1505,11 +1527,32 @@ def _parsePeakConfig(
         maxVal=1.0,
         maxStrict=True,
     )
-    gamma = _checkFloat(
-        _cfgGet(configMap, "peakParams.gamma", 1.0),
-        "peakParams.gamma",
-        minVal=0.0,
-    )
+    rawGammaMode = _cfgGet(configMap, "peakParams.gammaMode", None)
+    rawGamma = _cfgGet(configMap, "peakParams.gamma", None)
+    if isinstance(rawGamma, str) and rawGamma.strip().lower() == "auto":
+        if rawGammaMode is not None and (
+            not isinstance(rawGammaMode, str)
+            or rawGammaMode.strip().lower() != "auto"
+        ):
+            raise ValueError(
+                "`peakParams.gamma='auto'` conflicts with `peakParams.gammaMode`"
+            )
+        gammaMode = "auto"
+        gamma = 1.0
+    else:
+        if rawGammaMode is None:
+            gammaMode = "fixed"
+        elif isinstance(rawGammaMode, str) and rawGammaMode.strip().lower() in {
+            "fixed",
+            "auto",
+        }:
+            gammaMode = rawGammaMode.strip().lower()
+        else:
+            raise ValueError("`peakParams.gammaMode` must be 'fixed' or 'auto'")
+        if rawGamma is None:
+            gamma = 1.0 if gammaMode == "auto" else 0.5
+        else:
+            gamma = _checkFloat(rawGamma, "peakParams.gamma", minVal=0.0)
     rawSelectionPenalty = _cfgGet(configMap, "peakParams.selectionPenalty", None)
     selectionPenalty = (
         None
@@ -1517,12 +1560,12 @@ def _parsePeakConfig(
         else _checkFloat(rawSelectionPenalty, "peakParams.selectionPenalty")
     )
     scoreLowerBoundZ = _checkFloat(
-        _cfgGet(configMap, "peakParams.scoreLowerBoundZ", 2.0),
+        _cfgGet(configMap, "peakParams.scoreLowerBoundZ", 0.5),
         "peakParams.scoreLowerBoundZ",
         minVal=0.0,
     )
     broadScoreLowerBoundZ = _checkFloat(
-        _cfgGet(configMap, "peakParams.broadScoreLowerBoundZ", 1.0),
+        _cfgGet(configMap, "peakParams.broadScoreLowerBoundZ", 0.25),
         "peakParams.broadScoreLowerBoundZ",
         minVal=0.0,
     )
@@ -1541,12 +1584,6 @@ def _parsePeakConfig(
             "peakParams.scoreMinEffect",
             minVal=0.0,
         )
-    )
-    scorePrecisionFloorRatio = _checkFloat(
-        _cfgGet(configMap, "peakParams.scorePrecisionFloorRatio", 0.01),
-        "peakParams.scorePrecisionFloorRatio",
-        minVal=0.0,
-        minStrict=True,
     )
     rawMinLengthBP = _cfgGet(configMap, "peakParams.minLengthBP", None)
     minLengthBP = (
@@ -1593,29 +1630,37 @@ def _parsePeakConfig(
         "peakParams.broadMinPeakBP",
         minVal=1,
     )
-    windowBP = _checkInt(
-        _cfgGet(configMap, "peakParams.windowBP", 50000),
-        "peakParams.windowBP",
-        minVal=1,
+    rawLengthScaleBP = _cfgGet(configMap, "peakParams.lengthScaleBP", None)
+    lengthScaleBP = (
+        None
+        if rawLengthScaleBP is None
+        else _checkInt(rawLengthScaleBP, "peakParams.lengthScaleBP", minVal=1)
     )
-    windowCount = _checkInt(
-        _cfgGet(configMap, "peakParams.windowCount", 256),
-        "peakParams.windowCount",
-        minVal=20,
-    )
-    workingQuantile = _checkFloat(
-        _cfgGet(configMap, "peakParams.workingQuantile", 0.95),
-        "peakParams.workingQuantile",
-        minVal=0.5,
-        minStrict=True,
-        maxVal=1.0,
-        maxStrict=True,
-    )
-    bootstrapDraws = _checkInt(
-        _cfgGet(configMap, "peakParams.bootstrapDraws", 500),
-        "peakParams.bootstrapDraws",
-        minVal=20,
-    )
+    rawLengthScaleOptions = _cfgGet(configMap, "peakParams.lengthScaleOptions", {})
+    if rawLengthScaleOptions is None:
+        lengthScaleOptionValues: dict[str, Any] = {}
+    elif isinstance(rawLengthScaleOptions, Mapping):
+        lengthScaleOptionValues = dict(rawLengthScaleOptions)
+    else:
+        raise ValueError("`peakParams.lengthScaleOptions` must be a mapping or null")
+    validOptionNames = {field.name for field in fields(ccounts.LengthScaleOptions)}
+    unknownOptionKeys = sorted(set(lengthScaleOptionValues) - validOptionNames)
+    if unknownOptionKeys:
+        raise ValueError(
+            f"Unknown `peakParams.lengthScaleOptions` keys: {unknownOptionKeys}"
+        )
+    for optionName in validOptionNames:
+        dottedKey = f"peakParams.lengthScaleOptions.{optionName}"
+        if _cfgHas(configMap, dottedKey):
+            lengthScaleOptionValues[optionName] = _cfgGet(configMap, dottedKey)
+    rawLengthScaleBinSize = lengthScaleOptionValues.get("binSizeBP")
+    if rawLengthScaleBinSize is not None:
+        lengthScaleOptionValues["binSizeBP"] = _checkInt(
+            rawLengthScaleBinSize,
+            "peakParams.lengthScaleOptions.binSizeBP",
+            minVal=1,
+        )
+    lengthScaleOptions = asdict(ccounts.LengthScaleOptions(**lengthScaleOptionValues))
     ecdfSamples = _checkInt(
         _cfgGet(configMap, "peakParams.ecdfSamples", 2000),
         "peakParams.ecdfSamples",
@@ -1629,6 +1674,8 @@ def _parsePeakConfig(
 
     return PeakConfig(
         budget=budget,
+        thresholdMode=thresholdMode,
+        fdrAlpha=fdrAlpha,
         budgetBootstrapDraws=budgetBootstrapDraws,
         budgetThresholdZ=budgetThresholdZ,
         budgetBootstrapSeed=budgetBootstrapSeed,
@@ -1637,21 +1684,19 @@ def _parsePeakConfig(
         scaleChromBudgets=scaleChromBudgets,
         budgetPosteriorQuantile=budgetPosteriorQuantile,
         gamma=gamma,
+        gammaMode=gammaMode,
         selectionPenalty=selectionPenalty,
         scoreLowerBoundZ=scoreLowerBoundZ,
         broadScoreLowerBoundZ=broadScoreLowerBoundZ,
         scorePriorDF=scorePriorDF,
         scoreMinEffect=scoreMinEffect,
-        scorePrecisionFloorRatio=scorePrecisionFloorRatio,
         minLengthBP=minLengthBP,
         peakMode=peakMode,
         minPeakScore=minPeakScore,
         broadMaxGapBP=broadMaxGapBP,
         broadMinPeakBP=broadMinPeakBP,
-        windowBP=windowBP,
-        windowCount=windowCount,
-        workingQuantile=workingQuantile,
-        bootstrapDraws=bootstrapDraws,
+        lengthScaleBP=lengthScaleBP,
+        lengthScaleOptions=lengthScaleOptions,
         ecdfSamples=ecdfSamples,
         ecdfSeed=ecdfSeed,
     )

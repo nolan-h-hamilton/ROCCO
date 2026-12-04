@@ -12,10 +12,6 @@ from .constants import (
     resolveEffectiveGenomeSizeBP,
     resolveGenomeSizes,
 )
-from .dependence import (
-    choose_dependence_span,
-    estimate_dependence_radius_for_window,
-)
 from .dp import (
     build_switch_costs,
     objective_value,
@@ -24,6 +20,8 @@ from .dp import (
 )
 from .inference import (
     candidate_mask_from_wls,
+    estimateGaussianEmpiricalNull,
+    estimateGaussianEmpiricalNullFdrThreshold,
     estimateStationaryBootstrapBudget,
     estimate_empirical_bayes_budgets,
     fit_beta_prior_mle,
@@ -32,6 +30,8 @@ from .inference import (
 from .readtracks import (
     buildNormalization,
     buildSourceSpecs,
+    estimateLengthScale,
+    estimateLengthScaleFromTracks,
     openCcountsReader,
     readChromosomeTrack,
 )
@@ -53,7 +53,6 @@ _ROCCO_EXPORTS = {
 _SUBMODULES = {
     "config",
     "constants",
-    "dependence",
     "dp",
     "inference",
     "readtracks",
@@ -70,12 +69,14 @@ __all__ = [
     "buildSourceSpecs",
     "build_switch_costs",
     "candidate_mask_from_wls",
-    "choose_dependence_span",
     "chrom_solution_to_bed",
     "combine_chrom_results",
     "cscores_quantiles",
+    "estimateGaussianEmpiricalNull",
+    "estimateGaussianEmpiricalNullFdrThreshold",
+    "estimateLengthScale",
+    "estimateLengthScaleFromTracks",
     "estimateStationaryBootstrapBudget",
-    "estimate_dependence_radius_for_window",
     "estimate_empirical_bayes_budgets",
     "fit_beta_prior_mle",
     "loadConfig",

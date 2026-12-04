@@ -287,18 +287,16 @@ def test_score_loci_wls_log_scales_input():
     scores, details = score_loci_wls(
         np.array([[1.0, 3.0, 15.0]]),
         interval_bp=50,
-        lower_bound_z=0.0,
+        lower_bound_z=0.5,
         return_details=True,
     )
     assert details["input_scale"] == "log2p1"
-    assert "sample_intercepts" not in details
-    assert "sample_baselines" not in details
     assert np.allclose(details["mean"], np.array([-4.0 / 3.0, -1.0 / 3.0, 5.0 / 3.0]))
     assert details["centeringWindowBP"] == 1_250_000
     assert details["centeringWindowBins"] == 3
-    expected = (details["mean"] + 1.0) / (details["standard_error"] + 1.0)
-    assert np.allclose(details["z_scores"], expected)
-    assert np.allclose(scores, expected + 1.0)
+    expectedZ = details["mean"] / (details["standard_error"] + 1.0)
+    assert np.allclose(details["z_scores"], expectedZ)
+    assert np.allclose(scores, expectedZ - 0.5)
 
 
 @pytest.mark.correctness
@@ -306,43 +304,57 @@ def test_score_loci_wls_explicit_min_effect_shrinks_standardized_score():
     scores, details = score_loci_wls(
         np.array([[1.0, 3.0, 15.0]]),
         interval_bp=50,
+        lower_bound_z=0.5,
         min_effect=0.5,
         return_details=True,
     )
     assert np.isclose(details["min_effect"], 0.5)
-    expected = (details["mean"] - 0.5 + 1.0) / (details["standard_error"] + 1.0)
-    assert np.allclose(scores, expected + 1.0)
+    expectedZ = (details["mean"] - 0.5) / (details["standard_error"] + 1.0)
+    assert np.allclose(details["z_scores"], expectedZ)
+    assert np.allclose(scores, expectedZ - 0.5)
+    broadScores = details["z_scores"] - 0.25
+    assert np.all(broadScores >= scores)
 
 
 @pytest.mark.correctness
-def test_score_loci_wls_precision_floor_raises_standard_error():
-    centered = np.array(
-        [
-            [0.05, 1.0, 1.0, 0.05],
-            [0.04, 1.0, 1.0, 0.04],
-            [0.06, 1.0, 1.0, 0.06],
-        ],
-        dtype=np.float64,
+def test_gls_quasi_reml_downweights_noisy_and_dead_replicates():
+    rng = np.random.default_rng(123)
+    n = 8000
+    signalVec = np.zeros(n, dtype=np.float64)
+    for start in range(400, 7600, 400):
+        signalVec[start : start + 40] = 4.0
+    peakMask = signalVec > 2.0
+
+    # noisy fourth replicate should receive tiny weight while peaks stay near true height
+    noisyMat = np.vstack(
+        [signalVec + rng.normal(0.0, 0.25, size=n) for _ in range(3)]
+        + [signalVec + rng.normal(0.0, 1.5, size=n)]
     )
-    low_floor_scores, low_floor_details = ROCCO_INFERENCE._score_centered_wls_matrix(
-        centered,
-        prior_df=6.0,
-        precision_floor_ratio=0.0,
+    _, noisyDetails = ROCCO_INFERENCE._score_centered_wls_matrix(
+        noisyMat,
+        lower_bound_z=0.5,
     )
-    high_floor_scores, high_floor_details = ROCCO_INFERENCE._score_centered_wls_matrix(
-        centered,
-        prior_df=6.0,
-        precision_floor_ratio=0.25,
+    assert not np.any(noisyDetails["dead_replicates"])
+    assert noisyDetails["sample_weights"][3] < 0.05
+    assert np.mean(noisyDetails["sample_weights"][:3]) > 0.30
+    assert abs(float(np.mean(noisyDetails["mean"][peakMask])) - 4.0) < 0.15
+
+    # flat all-zero replicate must be flagged dead rather than hijacking quasi-REML
+    deadMat = np.vstack(
+        [signalVec + rng.normal(0.0, 0.25, size=n) for _ in range(3)]
+        + [np.zeros(n, dtype=np.float64)]
     )
-    assert np.isclose(high_floor_details["precision_floor_ratio"], 0.25)
-    assert np.all(
-        high_floor_details["standard_error"] >= low_floor_details["standard_error"]
+    _, deadDetails = ROCCO_INFERENCE._score_centered_wls_matrix(
+        deadMat,
+        lower_bound_z=0.5,
     )
-    assert np.all(high_floor_scores <= low_floor_scores)
+    assert bool(deadDetails["dead_replicates"][3])
+    assert deadDetails["sample_weights"][3] == 0.0
+    assert abs(float(np.mean(deadDetails["mean"][peakMask])) - 4.0) < 0.15
 
 
 @pytest.mark.correctness
-def test_score_loci_wls_returns_centered_matrix_for_dependence_estimation():
+def test_score_loci_wls_returns_centered_matrix():
     scores, details = score_loci_wls(
         np.array([[1.0, 3.0, 7.0], [1.2, 2.8, 6.5]]),
         interval_bp=50,
@@ -354,47 +366,73 @@ def test_score_loci_wls_returns_centered_matrix_for_dependence_estimation():
 
 
 @pytest.mark.correctness
-def test_native_wls_scores_tied_large_matrix():
-    centered = np.zeros((3, 250000), dtype=np.float64)
-    scores, details = ROCCO_INFERENCE._score_centered_wls_matrix(
-        centered,
-        lower_bound_z=1.0,
-        prior_df=5.0,
+def test_gls_disjoint_pair_shrinkage_concordance_se_and_tied_matrix():
+    rng = np.random.default_rng(77)
+    n = 12000
+    baseVec = rng.normal(0.0, 0.2, size=n)
+    homMat = baseVec[None, :] + rng.normal(0.0, 0.5, size=(6, n))
+    _, homDetails = ROCCO_INFERENCE._score_centered_wls_matrix(homMat, lower_bound_z=0.5)
+    assert float(np.mean(homDetails["shrinkage_weights"])) < 0.10
+
+    thetaVec = np.exp(rng.normal(0.0, 0.9, size=n))
+    hetMat = baseVec[None, :] + rng.normal(0.0, 0.5, size=(6, n)) * np.sqrt(thetaVec)[None, :]
+    _, hetDetails = ROCCO_INFERENCE._score_centered_wls_matrix(hetMat, lower_bound_z=0.5)
+    assert float(np.mean(hetDetails["shrinkage_weights"])) > 0.35
+
+    # discordant locus (+6,+6,0,0) must have larger SE and lower score than concordant (+3,+3,+3,+3)
+    discMat = rng.normal(0.0, 0.2, size=(4, 4000))
+    discMat[:, 2000:2500] += rng.normal(0.0, 1.0, size=(4, 500))
+    discMat[:, 1000:1010] = 3.0
+    discMat[:2, 1100:1110] = 6.0
+    discMat[2:, 1100:1110] = 0.0
+    discScores, discDetails = ROCCO_INFERENCE._score_centered_wls_matrix(
+        discMat,
+        lower_bound_z=0.5,
     )
-    assert scores.shape == (250000,)
-    assert np.allclose(details["mean"], 0.0)
-    expected = (details["mean"] + 1.0) / (details["standard_error"] + 1.0)
-    assert np.allclose(details["z_scores"], expected)
-    assert np.allclose(scores, expected)
-    assert np.all(details["standard_error"] > 0.0)
+    assert discDetails["standard_error"][1105] > discDetails["standard_error"][1005] * 3.0
+    assert discScores[1005] > discScores[1105]
+
+    # tied all-zero large matrix stays finite with positive SE and exact z relation
+    tiedMat = np.zeros((3, 250000), dtype=np.float64)
+    tiedScores, tiedDetails = ROCCO_INFERENCE._score_centered_wls_matrix(
+        tiedMat,
+        lower_bound_z=0.5,
+        prior_df=10.0,
+    )
+    assert tiedScores.shape == (250000,)
+    assert np.allclose(tiedDetails["mean"], 0.0)
+    assert np.all(tiedDetails["standard_error"] > 0.0)
+    assert np.allclose(tiedDetails["z_scores"], 0.0)
+    assert np.allclose(tiedScores, -0.5)
 
 
 @pytest.mark.correctness
-def test_native_wls_downweights_noisy_track_locally():
-    x = np.linspace(-4.0, 4.0, 513, dtype=np.float64)
-    smooth = 0.9 * np.sin(x) + 0.15 * np.cos(2.0 * x)
-    noisy = smooth.copy()
-    noisy_region = slice(180, 333)
-    noisy[noisy_region] += 0.75 * np.where(
-        (np.arange(noisy_region.stop - noisy_region.start) % 2) == 0,
-        1.0,
-        -1.0,
+def test_masked_baseline_gap_invariance_and_bounded_beta_prior():
+    sigMat = np.ones((2, 1000), dtype=np.float64)
+    validMask = np.ones(1000, dtype=bool)
+    validMask[400:600] = False
+    sigMat[:, 400:600] = 0.0
+    maskedBaseline = ROCCO_INFERENCE._savgol_order_zero_baseline(
+        sigMat,
+        window_bins=101,
+        valid_mask=validMask,
     )
-    centered = np.vstack([smooth, noisy])
-    _, details = ROCCO_INFERENCE._score_centered_wls_matrix(
-        centered,
-        lower_bound_z=0.0,
-        prior_df=6.0,
-        spatial_window=31,
-    )
-    simple_mean = centered.mean(axis=0)
-    quiet_region = slice(40, 140)
-    assert np.mean(
-        np.abs(details["mean"][noisy_region] - smooth[noisy_region])
-    ) < np.mean(np.abs(simple_mean[noisy_region] - smooth[noisy_region]))
-    assert np.mean(details["standard_error"][noisy_region]) > np.mean(
-        details["standard_error"][quiet_region]
-    )
+    assert np.allclose(maskedBaseline, 1.0, atol=1.0e-12)
+
+    # near-zero dispersion across chromosomes must not overflow beta MLE or beta ppf
+    import warnings
+    from scipy import stats
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        alphaHat, betaHat = ROCCO_INFERENCE.fit_beta_prior_mle(
+            np.array([75.0, 75.0, 75.0, 75.0, 75.0]),
+            np.array([1000.0, 1000.0, 1000.0, 1000.0, 1000.0]),
+        )
+        qVal = float(stats.beta.ppf(0.5, 75.0 + alphaHat, 925.0 + betaHat))
+    assert np.isfinite(alphaHat) and np.isfinite(betaHat)
+    assert 0.0 < qVal < 1.0
+    assert len(caught) == 0
 
 
 @pytest.mark.correctness
@@ -612,7 +650,7 @@ def test_stationary_bootstrap_native_contract():
 
 
 @pytest.mark.correctness
-def test_stationary_budget_estimator_contract(monkeypatch):
+def test_stationary_budget_estimator_contract():
     negative = -np.linspace(0.1, 10.0, 1_000)
     positive = np.linspace(0.05, 25.0, 1_000)
     positive[::100] = 5.0
@@ -635,45 +673,68 @@ def test_stationary_budget_estimator_contract(monkeypatch):
     np.testing.assert_allclose(template, expected)
     assert set(meta) == {"templateLowerSize", "templateClipLower", "templateClipUpper"}
     assert (meta["templateClipLower"], meta["templateClipUpper"]) == pytest.approx(caps)
-    counts = np.arange(1, 9)
-    draw_index = [0]
-    radius_calls = []
 
-    def fake_draw(template, block_length, rng, radius):
-        radius_calls.append(radius)
-        draw = np.full(8, -2.0)
-        draw[-counts[draw_index[0]] :] = 2.0
-        draw_index[0] += 1
-        return draw
-
-    with monkeypatch.context() as patch:
-        patch.setattr(ROCCO_INFERENCE, "_estimateStationaryNull", lambda _: (0.0, 1.0))
-        patch.setattr(
-            ROCCO_INFERENCE,
-            "_prepareStationaryNullTemplate",
-            lambda *_: (np.array([-2, -1, 0, 0, 0, 0, 1, 2], dtype=float), {}),
-        )
-        patch.setattr(ROCCO_INFERENCE._wls, "stationaryNullBootstrapDraw", fake_draw)
-        budget, strict_meta = estimateStationaryBootstrapBudget(
-            np.array([-5, -4, -3, -2, 0, 0, 0, 1], dtype=float),
-            3,
-            thresholdZ=0.0,
-            numBootstrap=8,
-            returnDetails=True,
-        )
-    null_occupancies = counts / 8.0
-    null_sd = np.std(null_occupancies, ddof=1)
-    assert strict_meta["trackTailOccupancy"] == 1.0 / 8.0
-    assert strict_meta["nullTailOccupancy"] == pytest.approx(np.mean(null_occupancies))
-    assert strict_meta["nullTailOccupancySD"] == pytest.approx(null_sd)
-    assert strict_meta["nullTailMCSE"] == pytest.approx(null_sd / np.sqrt(8.0))
-    assert (
-        budget
-        == strict_meta["budgetFraction"]
-        == max(strict_meta["signedTailExcess"], 0.0)
+    # pre-fitted Gaussian empirical null uses exact normal right-tail occupancy
+    budget, strictMeta = estimateStationaryBootstrapBudget(
+        np.array([-5, -4, -3, -2, 0, 0, 0, 1], dtype=float),
+        3,
+        thresholdZ=0.0,
+        numBootstrap=8,
+        randomSeed=17,
+        nullCenter=0.0,
+        nullScale=1.0,
+        returnDetails=True,
     )
-    assert strict_meta["localRadiusIntervals"] == 5 and radius_calls == [20_000] * 8
+    budgetAlt, strictMetaAlt = estimateStationaryBootstrapBudget(
+        np.array([-5, -4, -3, -2, 0, 0, 0, 1], dtype=float),
+        3,
+        thresholdZ=0.0,
+        numBootstrap=8,
+        randomSeed=99,
+        nullCenter=0.0,
+        nullScale=1.0,
+        returnDetails=True,
+    )
+    assert strictMeta["bootstrapMethod"] == "gaussian_empirical_null"
+    assert strictMeta["nullSource"] == "provided"
+    assert strictMeta["trackTailOccupancy"] == 1.0 / 8.0
+    assert strictMeta["nullTailOccupancy"] == pytest.approx(0.5)
+    assert strictMeta["nullTailOccupancySD"] == 0.0
+    assert strictMeta["nullTailMCSE"] == 0.0
+    assert strictMeta["signedTailExcess"] == pytest.approx(-3.0 / 8.0)
+    assert budget == budgetAlt == strictMeta["budgetFraction"] == 0.0
+    assert strictMetaAlt["nullTailOccupancy"] == strictMeta["nullTailOccupancy"]
+    assert strictMeta["localRadiusIntervals"] == 5
+
+    # sig75 guards against mode zero-wall collapse without blowing up on discrete left-floor ties
     rng = np.random.default_rng(20260831)
+    zeroWallVec = rng.normal(-0.5, 0.4, size=10_000)
+    zeroWallVec[:4_000] = -0.5 + rng.normal(0.0, 0.02, size=4_000)
+    _, wallScale, wallMeta = estimateGaussianEmpiricalNull(zeroWallVec)
+    assert wallScale > 1.8 * wallMeta["nullScaleMedian"]
+    assert wallScale == pytest.approx(wallMeta["nullScaleQ75"])
+
+    cpmFloorVec = np.concatenate(
+        [
+            np.full(360, -4.0, dtype=np.float64),
+            rng.normal(-0.65, 0.20, size=1_140),
+            rng.uniform(0.5, 4.0, size=500),
+        ]
+    )
+    _, cpmScale, cpmMeta = estimateGaussianEmpiricalNull(cpmFloorVec)
+    assert cpmScale < 0.60
+    assert cpmMeta["nullScaleQ75"] < 0.60
+
+    # constant zero track falls back cleanly with zero excess budget
+    zeroBud, zeroMeta = estimateStationaryBootstrapBudget(
+        np.zeros(256, dtype=np.float64),
+        16,
+        minThreshold=0.0,
+        returnDetails=True,
+    )
+    assert zeroBud == 0.0
+    assert zeroMeta["trackTailOccupancy"] == 0.0
+
     size, rho = 8_192, 0.75
     null_tracks = (
         rng.normal(size=size),
@@ -713,6 +774,15 @@ def test_stationary_budget_estimator_contract(monkeypatch):
     for call in invalid_calls:
         with pytest.raises(ValueError):
             estimateStationaryBootstrapBudget(*call)
+    for badNullKwargs in (
+        {"nullCenter": 0.0},
+        {"nullScale": 1.0},
+        {"nullCenter": 0.0, "nullScale": 0.0},
+        {"nullCenter": 0.0, "nullScale": -0.5},
+        {"nullCenter": np.nan, "nullScale": 1.0},
+    ):
+        with pytest.raises(ValueError):
+            estimateStationaryBootstrapBudget(scores, 16, **badNullKwargs)
 
 
 @pytest.mark.correctness
@@ -1058,21 +1128,26 @@ def test_broad_parent_merging_uses_working_span_and_masks_blacklist(monkeypatch)
     intervals = 50 * np.arange(8, dtype=np.int64)
     weak_solution = np.array([1, 1, 0, 0, 0, 0, 1, 1], dtype=np.uint8)
     captured_weak_scores = []
+    captured_penalties = []
 
     def fake_solve_chrom_exact(scores, *args, **kwargs):
         captured_weak_scores.append(np.asarray(scores, dtype=np.float64).copy())
+        captured_penalties.append(kwargs.get("selection_penalty"))
         return (
             weak_solution,
             0.0,
             {
-                "budget_mode": "unpenalized",
-                "soft_budget_penalty": 0.0,
+                "budget_mode": "manual_selection_penalty",
+                "soft_budget_penalty": float(kwargs.get("selection_penalty") or 0.0),
+                "selection_penalty": float(kwargs.get("selection_penalty") or 0.0),
                 "selected_count": 4,
             },
         )
 
     monkeypatch.setattr(ROCCO_IMPL, "solve_chrom_exact", fake_solve_chrom_exact)
-    chrom_cache = {
+
+    # blacklisted bin in the gap floors weak_scores to -1e6 and blocks merging
+    chrom_cache_bl = {
         "chr1": {
             "solution": np.array([1, 0, 0, 0, 0, 0, 1, 0], dtype=np.uint8),
             "intervals": intervals,
@@ -1082,22 +1157,188 @@ def test_broad_parent_merging_uses_working_span_and_masks_blacklist(monkeypatch)
             ),
             "gamma": 1.0,
             "intervalBP": 50,
-            "dependenceDiagnostics": {"workingSpanIntervals": 3},
+            "solveMetadata": {"selectionPenalty": 2.4},
+            "lengthScale": {"workingSpanIntervals": 3, "scaleBP": 300.0},
         }
     }
-    records, block_map = ROCCO_IMPL._build_broad_parent_records(
-        chrom_cache,
+    records_bl, block_map_bl = ROCCO_IMPL._build_broad_parent_records(
+        chrom_cache_bl,
         {"chr1": {"posteriorBudgetFraction": 0.05}},
         {
-            "broadScoreLowerBoundZ": 0.0,
+            "broadScoreLowerBoundZ": 0.25,
             "broadMaxGapBP": None,
             "broadMinPeakBP": 1,
         },
     )
-
-    assert records == [("chr1", 0, 400)]
-    assert block_map[("chr1", 0, 400)] == [(0, 50), (300, 350)]
     assert captured_weak_scores[0][2] == pytest.approx(-1.0e6)
+    assert captured_penalties[0] == pytest.approx(1.2)
+    assert records_bl == [("chr1", 0, 100), ("chr1", 300, 400)]
+    assert block_map_bl[("chr1", 0, 100)] == [(0, 50)]
+    assert block_map_bl[("chr1", 300, 400)] == [(300, 350)]
+
+    # unenriched negative gap blocks merging while weakly positive gap within cap merges
+    chrom_cache_neg = {
+        "chr1": {
+            "solution": np.array([1, 0, 0, 0, 0, 0, 1, 0], dtype=np.uint8),
+            "intervals": intervals,
+            "zScores": np.array([2.0, 1.5, -0.5, -0.4, -0.4, -0.5, 2.0, 1.5]),
+            "gamma": 1.0,
+            "intervalBP": 50,
+            "solveMetadata": {"selectionPenalty": 1.0},
+            "lengthScale": {"scaleBP": 400.0},
+        }
+    }
+    records_neg, _ = ROCCO_IMPL._build_broad_parent_records(
+        chrom_cache_neg,
+        {"chr1": {"posteriorBudgetFraction": 0.05}},
+        {"broadScoreLowerBoundZ": 0.25, "broadMaxGapBP": None, "broadMinPeakBP": 1},
+    )
+    assert records_neg == [("chr1", 0, 100), ("chr1", 300, 400)]
+
+    chrom_cache_pos = {
+        "chr1": {
+            "solution": np.array([1, 0, 0, 0, 0, 0, 1, 0], dtype=np.uint8),
+            "intervals": intervals,
+            "zScores": np.array([2.0, 1.5, 0.5, 0.4, 0.4, 0.5, 2.0, 1.5]),
+            "gamma": 1.0,
+            "intervalBP": 50,
+            "solveMetadata": {"selectionPenalty": 1.0},
+            "lengthScale": {"scaleBP": 400.0},
+        }
+    }
+    records_pos, block_map_pos = ROCCO_IMPL._build_broad_parent_records(
+        chrom_cache_pos,
+        {"chr1": {"posteriorBudgetFraction": 0.05}},
+        {"broadScoreLowerBoundZ": 0.25, "broadMaxGapBP": None, "broadMinPeakBP": 1},
+    )
+    assert records_pos == [("chr1", 0, 400)]
+    assert block_map_pos[("chr1", 0, 400)] == [(0, 50), (300, 350)]
+
+    # auto broadMaxGapBP caps at 5000 bp even when scaleBP is much larger
+    wide_intervals = 1000 * np.arange(10, dtype=np.int64)
+    wide_weak = np.array([1, 1, 0, 0, 0, 0, 0, 0, 1, 1], dtype=np.uint8)
+    monkeypatch.setattr(
+        ROCCO_IMPL,
+        "solve_chrom_exact",
+        lambda scores, *a, **kw: (
+            wide_weak,
+            0.0,
+            {
+                "budget_mode": "manual_selection_penalty",
+                "soft_budget_penalty": 0.0,
+                "selection_penalty": 0.0,
+                "selected_count": 4,
+            },
+        ),
+    )
+    chrom_cache_cap = {
+        "chr1": {
+            "solution": np.array([1, 0, 0, 0, 0, 0, 0, 0, 1, 0], dtype=np.uint8),
+            "intervals": wide_intervals,
+            "zScores": np.full(10, 1.0),
+            "gamma": 1.0,
+            "intervalBP": 1000,
+            "solveMetadata": {"selectionPenalty": 0.0},
+            "lengthScale": {"scaleBP": 15000.0},
+        }
+    }
+    records_cap, _ = ROCCO_IMPL._build_broad_parent_records(
+        chrom_cache_cap,
+        {"chr1": {"posteriorBudgetFraction": 0.05}},
+        {"broadScoreLowerBoundZ": 0.25, "broadMaxGapBP": None, "broadMinPeakBP": 1},
+    )
+    assert records_cap == [("chr1", 0, 2000), ("chr1", 8000, 10000)]
+
+
+@pytest.mark.correctness
+def test_h4_explicit_budget_and_h3_shared_tau_eb_pooling():
+    # H4: explicit budget rescales posterior quantiles directly rather than prior mean
+    chromCacheH4 = {
+        chrom: {
+            "budgetMetadata": {
+                "budgetBlocks": [
+                    {
+                        "blockID": 0,
+                        "numLoci": 2000,
+                        "numValidLoci": 2000,
+                        "validFraction": 1.0,
+                        "budgetFraction": frac,
+                        "autocorrelationTime": 5.0,
+                        "effectiveCount": frac * 400.0,
+                        "effectiveTotalCount": 400.0,
+                    }
+                ]
+            }
+        }
+        for chrom, frac in {
+            "chr1": 0.015,
+            "chr2": 0.025,
+            "chr3": 0.045,
+            "chr4": 0.065,
+        }.items()
+    }
+    targetBudget = 0.04
+    budgetsH4, metaH4 = ROCCO_IMPL._resolve_budgets(
+        chromCacheH4,
+        {
+            "budget": targetBudget,
+            "scaleChromBudgets": 1.0,
+            "budgetPosteriorQuantile": 0.05,
+            "selectionPenalty": None,
+        },
+    )
+    weightedMeanBudget = float(
+        np.mean([budgetsH4[c]["posteriorBudgetFraction"] for c in chromCacheH4])
+    )
+    assert weightedMeanBudget == pytest.approx(targetBudget, rel=1.0e-5)
+    assert metaH4["budgetRescale"] > targetBudget / metaH4["genomeWideBudgetFraction"]
+
+    # H3: shared median tau prevents an empty low-tau block from dominating EB prior
+    chromCacheH3 = {
+        "chrEmpty": {
+            "budgetMetadata": {
+                "budgetBlocks": [
+                    {
+                        "blockID": 0,
+                        "numLoci": 10000,
+                        "numValidLoci": 10000,
+                        "validFraction": 1.0,
+                        "budgetFraction": 0.0,
+                        "autocorrelationTime": 1.0,
+                        "effectiveCount": 0.0,
+                        "effectiveTotalCount": 10000.0,
+                    }
+                ]
+            }
+        },
+        "chrSignal": {
+            "budgetMetadata": {
+                "budgetBlocks": [
+                    {
+                        "blockID": 0,
+                        "numLoci": 10000,
+                        "numValidLoci": 10000,
+                        "validFraction": 1.0,
+                        "budgetFraction": 0.06,
+                        "autocorrelationTime": 15.0,
+                        "effectiveCount": 0.06 * (10000.0 / 15.0),
+                        "effectiveTotalCount": 10000.0 / 15.0,
+                    }
+                ]
+            }
+        },
+    }
+    _, metaH3 = ROCCO_IMPL._resolve_budgets(
+        chromCacheH3,
+        {
+            "budget": None,
+            "scaleChromBudgets": 1.0,
+            "budgetPosteriorQuantile": 0.05,
+            "selectionPenalty": None,
+        },
+    )
+    # equal mappable length with shared tau yields genome-wide mean near 0.03 rather than 0.004
+    assert metaH3["genomeWideBudgetFraction"] == pytest.approx(0.03, abs=0.005)
 
 
 # ---------------------------------------------------------------------------
@@ -1213,7 +1454,6 @@ def test_config_yaml_overrides_path_resolution_and_validation(tmp_path, monkeypa
     assert cfg.outputParams.outputFile == str((cwd_dir / "cli_out.bed").resolve())
     assert cfg.countingParams.extendFrom5pBP == (150, 180)
     assert cfg.peakParams.scorePriorDF == pytest.approx(10.0)
-    assert cfg.peakParams.scorePrecisionFloorRatio == pytest.approx(0.01)
 
     # unknown keys, whole-section replacement, list indexing, bool numerics, unknown contigs
     with pytest.raises(ValueError, match="Unknown"):
@@ -1449,8 +1689,7 @@ def test_h2_blacklist_masking_post_budget_guard_override_and_opt_out(tmp_path):
         "peakParams": {
             "peakMode": "narrow",
             "budgetBootstrapDraws": 16,
-            "bootstrapDraws": 50,
-            "windowCount": 32,
+            "lengthScaleOptions": {"blockCount": 64},
             "ecdfSamples": 200,
             "numNullBlocks": 2,
         },
@@ -1654,8 +1893,7 @@ def test_c4_zero_summit_phase_shift_at_50bp_and_100bp(tmp_path):
                 "peakParams": {
                     "peakMode": "narrow",
                     "budgetBootstrapDraws": 64,
-                    "bootstrapDraws": 50,
-                    "windowCount": 32,
+                    "lengthScaleOptions": {"blockCount": 64},
                     "ecdfSamples": 200,
                     "numNullBlocks": 1,
                 },
@@ -1692,10 +1930,11 @@ def test_pipeline_bam_linear_input_defaults_both_sidecars_and_low_memory(
         for pos in range(0, chrom_len - 200, 200):
             for _ in range(int(rng.poisson(1.5))):
                 frags.append((pos + int(rng.integers(0, 150)), 150, 60, 0))
-        # two 2500 bp enriched domains (one per block) for both narrowPeak and gappedPeak
-        for domain_start in (35_000, 115_000):
-            for _ in range(500):
-                s = int(rng.integers(domain_start, domain_start + 2_500))
+        # two enriched domains per block for both narrowPeak and gappedPeak
+        for domain_center in (30_000, 55_000, 105_000, 130_000):
+            for _ in range(400):
+                s = int(domain_center + rng.normal(0.0, 550.0)) - 75
+                s = max(0, min(chrom_len - 151, s))
                 frags.append((s, 150, 60, 0))
         bam_path = tmp_path / f"pipe_{rep}.bam"
         _write_paired_bam(bam_path, chrom_sizes, {"chr1": frags})
@@ -1728,8 +1967,7 @@ def test_pipeline_bam_linear_input_defaults_both_sidecars_and_low_memory(
                 "peakParams": {
                     "peakMode": "both",
                     "budgetBootstrapDraws": 16,
-                    "bootstrapDraws": 50,
-                    "windowCount": 32,
+                    "lengthScaleOptions": {"blockCount": 64},
                     "ecdfSamples": 200,
                     "numNullBlocks": 2,
                     "broadMinPeakBP": 500,
@@ -1748,12 +1986,12 @@ def test_pipeline_bam_linear_input_defaults_both_sidecars_and_low_memory(
         assert len(gp_rows) >= 1
         assert all(row.split("\t")[14] != "-1" for row in gp_rows)
 
-    # verify linear non-negative matrix (max >> log2(1 + max)) and v1 WLS defaults
+    # verify linear non-negative matrix (max >> log2(1 + max)) and mappable mask passed to GLS
     mat0, kw0 = captured_wls[0]
     assert np.min(mat0) >= 0.0
     assert float(np.max(mat0)) > 8.0
-    assert kw0["prior_df"] == pytest.approx(10.0)
-    assert kw0["precision_floor_ratio"] == pytest.approx(0.01)
+    assert kw0["valid_mask"] is not None
+    assert kw0["valid_mask"].shape == (mat0.shape[1],)
 
 
 @pytest.mark.correctness
@@ -1798,8 +2036,7 @@ def test_fragments_format_read_support_rpgc_and_cpm(tmp_path):
                 "peakParams": {
                     "peakMode": "narrow",
                     "budgetBootstrapDraws": 64,
-                    "bootstrapDraws": 50,
-                    "windowCount": 32,
+                    "lengthScaleOptions": {"blockCount": 64},
                     "ecdfSamples": 200,
                     "numNullBlocks": 1,
                 },
@@ -1857,8 +2094,7 @@ def test_bedgraph_direct_scoring_blacklist_and_unindexed_bgz_guard(tmp_path):
             "peakParams": {
                 "peakMode": None,
                 "budgetBootstrapDraws": 16,
-                "bootstrapDraws": 50,
-                "windowCount": 32,
+                "lengthScaleOptions": {"blockCount": 64},
                 "numNullBlocks": 1,
             },
             "outputParams": {"outputFile": str(out_bed)},
@@ -1949,9 +2185,9 @@ def test_h5ad_cells_selectgroups_pseudobulks_and_missing_contig_guard(tmp_path):
             },
             "peakParams": {
                 "peakMode": "narrow",
+                "minLengthBP": 300,
                 "budgetBootstrapDraws": 16,
-                "bootstrapDraws": 50,
-                "windowCount": 32,
+                "lengthScaleOptions": {"blockCount": 64},
                 "ecdfSamples": 200,
                 "numNullBlocks": 1,
             },
@@ -1983,9 +2219,9 @@ def test_h5ad_cells_selectgroups_pseudobulks_and_missing_contig_guard(tmp_path):
             "countingParams": {"intervalSizeBP": bin_size, "normMethod": "CPM"},
             "peakParams": {
                 "peakMode": "narrow",
+                "minLengthBP": 300,
                 "budgetBootstrapDraws": 16,
-                "bootstrapDraws": 50,
-                "windowCount": 32,
+                "lengthScaleOptions": {"blockCount": 64},
                 "ecdfSamples": 200,
                 "numNullBlocks": 1,
             },
@@ -2083,8 +2319,7 @@ def test_strict_cli_flags_exit_codes_and_end_to_end_run(tmp_path):
                 "countingParams": {"intervalSizeBP": 100, "normMethod": "NONE"},
                 "peakParams": {
                     "budgetBootstrapDraws": 16,
-                    "bootstrapDraws": 50,
-                    "windowCount": 32,
+                    "lengthScaleOptions": {"blockCount": 64},
                     "numNullBlocks": 1,
                 },
                 "outputParams": {"outputFile": "unused.bed"},
@@ -2423,8 +2658,7 @@ def test_single_end_infer_fragment_length_and_per_sample_extensions(tmp_path):
             "peakParams": {
                 "peakMode": "narrow",
                 "budgetBootstrapDraws": 32,
-                "bootstrapDraws": 50,
-                "windowCount": 32,
+                "lengthScaleOptions": {"blockCount": 64},
                 "numNullBlocks": 1,
                 "ecdfSamples": 200,
             },
@@ -2532,8 +2766,7 @@ def test_single_cell_external_metadata_allowlist_groupmap_and_zero_cell_error(tm
             "peakParams": {
                 "peakMode": "narrow",
                 "budgetBootstrapDraws": 32,
-                "bootstrapDraws": 50,
-                "windowCount": 32,
+                "lengthScaleOptions": {"blockCount": 64},
                 "numNullBlocks": 1,
                 "ecdfSamples": 200,
             },
@@ -2584,8 +2817,7 @@ def test_single_cell_external_metadata_allowlist_groupmap_and_zero_cell_error(tm
             },
             "peakParams": {
                 "budgetBootstrapDraws": 32,
-                "bootstrapDraws": 50,
-                "windowCount": 32,
+                "lengthScaleOptions": {"blockCount": 64},
                 "numNullBlocks": 1,
             },
             "outputParams": {"outputFile": str(tmp_path / "sc_gmap.bed")},
@@ -2674,8 +2906,7 @@ def test_mixed_bam_and_fragments_pipeline(tmp_path):
             "peakParams": {
                 "peakMode": "narrow",
                 "budgetBootstrapDraws": 32,
-                "bootstrapDraws": 50,
-                "windowCount": 32,
+                "lengthScaleOptions": {"blockCount": 64},
                 "numNullBlocks": 1,
                 "ecdfSamples": 200,
             },
@@ -2710,7 +2941,7 @@ def test_all_blacklisted_chrom_skip_single_bin_width_and_blank_slurm_env(
                 c2_frags.append((pos + int(rng.integers(0, 140)), 150, 60, 0))
         for center in c2_centers:
             for _ in range(300):
-                s = int(center + rng.normal(0.0, 100.0)) - 75
+                s = int(center + rng.normal(0.0, 140.0)) - 75
                 c2_frags.append((s, 150, 60, 0))
         bp = tmp_path / f"blskip_{rep}.bam"
         _write_paired_bam(bp, chrom_sizes, {"chr1": c1_frags, "chr2": c2_frags})
@@ -2728,8 +2959,7 @@ def test_all_blacklisted_chrom_skip_single_bin_width_and_blank_slurm_env(
             "peakParams": {
                 "peakMode": "narrow",
                 "budgetBootstrapDraws": 32,
-                "bootstrapDraws": 50,
-                "windowCount": 32,
+                "lengthScaleOptions": {"blockCount": 64},
                 "numNullBlocks": 1,
                 "ecdfSamples": 200,
             },
@@ -2892,8 +3122,7 @@ def test_low_memory_spool_cleanup_on_exception(tmp_path, monkeypatch):
                 "peakParams": {
                     "peakMode": "narrow",
                     "budgetBootstrapDraws": 16,
-                    "bootstrapDraws": 50,
-                    "windowCount": 32,
+                    "lengthScaleOptions": {"blockCount": 64},
                     "numNullBlocks": 1,
                 },
                 "outputParams": {"outputFile": str(tmp_path / "lm_err.bed")},
@@ -3052,8 +3281,7 @@ def test_c2_gamma_scales_inversely_with_interval_size_bp(tmp_path):
                 "peakParams": {
                     "gamma": 1.0,
                     "budgetBootstrapDraws": 16,
-                    "bootstrapDraws": 50,
-                    "windowCount": 32,
+                    "lengthScaleOptions": {"blockCount": 64},
                 },
                 "outputParams": {"outputFile": str(tmp_path / f"peaks_{step_bp}.bed")},
             }
@@ -3069,3 +3297,551 @@ def test_c2_gamma_scales_inversely_with_interval_size_bp(tmp_path):
 
     assert peaks_by_step[50] == peaks_by_step[100] == len(centers)
     assert abs(widths_by_step[50] - widths_by_step[100]) <= 200.0
+
+
+@pytest.mark.correctness
+def test_gauss_fdr_threshold_mode_null_safety_and_peak_recovery(tmp_path):
+    from rocco.inference import estimateGaussianEmpiricalNullFdrThreshold
+
+    rng = np.random.default_rng(20261204)
+    # pure Gaussian null must trigger noCalls so DP emits zero false peaks
+    pureNullVec = rng.normal(-0.02, 0.22, size=40_000)
+    tauNull, metaNull = estimateGaussianEmpiricalNullFdrThreshold(
+        pureNullVec,
+        fdrAlpha=0.05,
+        minThresholdZ=0.25,
+    )
+    assert metaNull["noCalls"] is True
+    assert tauNull > float(np.max(pureNullVec))
+
+    # peaked track recovers a finite threshold well above null center and below peak signal
+    peakedVec = pureNullVec.copy()
+    peakedVec[:1_600] = rng.normal(1.25, 0.25, size=1_600)
+    tauPeak, metaPeak = estimateGaussianEmpiricalNullFdrThreshold(
+        peakedVec,
+        fdrAlpha=0.05,
+        minThresholdZ=0.25,
+    )
+    assert metaPeak["noCalls"] is False
+    assert 0.35 <= tauPeak <= 0.85
+    assert metaPeak["estimatedFdp"] <= 0.05
+
+    # end-to-end pipeline run with thresholdMode='gauss_fdr' on planted peaks
+    chromLen = 80_000
+    sizesFile = tmp_path / "gf.sizes"
+    sizesFile.write_text(f"chr1\t{chromLen}\n", encoding="utf-8")
+    bgPath = tmp_path / "gf.bedgraph"
+    centers = (18_000, 40_000, 62_000)
+    bgLines = []
+    for start in range(0, chromLen, 100):
+        mid = start + 50
+        val = float(rng.normal(0.0, 0.18))
+        for center in centers:
+            val += 7.0 * float(np.exp(-0.5 * ((mid - center) / 350.0) ** 2))
+        bgLines.append(f"chr1\t{start}\t{start + 100}\t{val:.4f}\n")
+    bgPath.write_text("".join(bgLines), encoding="utf-8")
+
+    cfg = resolveConfig(
+        {
+            "genomeParams": {"chromSizesFile": str(sizesFile), "useBlacklist": False},
+            "inputParams": {"files": [str(bgPath)]},
+            "countingParams": {"intervalSizeBP": 100, "normMethod": "NONE"},
+            "peakParams": {
+                "thresholdMode": "gauss_fdr",
+                "fdrAlpha": 0.05,
+                "lengthScaleOptions": {"blockCount": 64},
+            },
+            "outputParams": {"outputFile": str(tmp_path / "gf_peaks.bed")},
+        }
+    )
+    out = run_rocco(cfg)
+    records = _load_bed_records(Path(out["outputFile"]))
+    assert len(records) == len(centers)
+
+
+@pytest.mark.correctness
+def test_pooled_gaussian_null_prevents_sparse_chrom_budget_collapse(tmp_path):
+    rng = np.random.default_rng(20261205)
+    stepBP = 100
+    nBins = 4_000
+    chromLen = nBins * stepBP
+    sizesFile = tmp_path / "pooled_null.sizes"
+    sizesFile.write_text(
+        f"chrSparse\t{chromLen}\nchrDense1\t{chromLen}\nchrDense2\t{chromLen}\n",
+        encoding="utf-8",
+    )
+
+    # sparse chr21-like track has a tight zero-wall plus 3 peaks
+    sparseVec = rng.normal(-0.52, 0.32, size=nBins)
+    wallMaskVec = rng.random(nBins) < 0.60
+    sparseVec[wallMaskVec] = -0.74 + rng.normal(0.0, 0.025, size=int(np.count_nonzero(wallMaskVec)))
+    sparseCenters = (800, 2_000, 3_200)
+    idxVec = np.arange(nBins, dtype=np.float64)
+    for center in sparseCenters:
+        sparseVec += 5.5 * np.exp(-0.5 * ((idxVec - center) / 4.5) ** 2)
+
+    # denser chr22-like tracks have normal background spread and 10 peaks
+    denseCenters = tuple(range(300, 3_900, 360))
+    denseVecs = {}
+    for chrom in ("chrDense1", "chrDense2"):
+        vec = rng.normal(-0.55, 0.45, size=nBins)
+        for center in denseCenters:
+            vec += 5.5 * np.exp(-0.5 * ((idxVec - center) / 4.5) ** 2)
+        denseVecs[chrom] = vec
+
+    # standalone median lower scale collapses on chrSparse before genome-wide pooling
+    _, collapsedScale = ROCCO_INFERENCE._estimateStationaryNull(sparseVec)
+    assert collapsedScale < 0.15
+
+    bgPath = tmp_path / "pooled_null.bedgraph"
+    with bgPath.open("w", encoding="utf-8") as handle:
+        for chrom, trackVec in (
+            ("chrSparse", sparseVec),
+            ("chrDense1", denseVecs["chrDense1"]),
+            ("chrDense2", denseVecs["chrDense2"]),
+        ):
+            for idx in range(nBins):
+                start = idx * stepBP
+                handle.write(f"{chrom}\t{start}\t{start + stepBP}\t{trackVec[idx]:.4f}\n")
+
+    cfg = resolveConfig(
+        {
+            "genomeParams": {
+                "chromSizesFile": str(sizesFile),
+                "useBlacklist": False,
+            },
+            "inputParams": {"files": [str(bgPath)]},
+            "countingParams": {"intervalSizeBP": stepBP, "normMethod": "NONE"},
+            "peakParams": {
+                "gamma": 1.0,
+                "numNullBlocks": 2,
+                "budgetBootstrapDraws": 16,
+                "lengthScaleOptions": {"blockCount": 64},
+            },
+            "outputParams": {"outputFile": str(tmp_path / "pooled_null.bed")},
+        }
+    )
+
+    chromCache, _ = ROCCO_IMPL._build_chrom_cache(cfg)
+    chromBudgets, _ = ROCCO_IMPL._resolve_budgets(chromCache, cfg)
+
+    allBlocks = [
+        block
+        for data in chromCache.values()
+        for block in data["budgetMetadata"]["budgetBlocks"]
+    ]
+    pooledCenters = {block["nullCenter"] for block in allBlocks}
+    pooledScales = {block["nullScale"] for block in allBlocks}
+    assert len(pooledCenters) == 1
+    assert len(pooledScales) == 1
+    pooledScale = next(iter(pooledScales))
+    assert pooledScale > 0.22
+    assert pooledScale > 2.5 * collapsedScale
+    assert all(block["bootstrapMethod"] == "gaussian_empirical_null" for block in allBlocks)
+    assert all(block["nullSource"] == "provided" for block in allBlocks)
+
+    sparseBudget = chromBudgets["chrSparse"]["posteriorBudgetFraction"]
+    denseBudget1 = chromBudgets["chrDense1"]["posteriorBudgetFraction"]
+    denseBudget2 = chromBudgets["chrDense2"]["posteriorBudgetFraction"]
+    assert sparseBudget < denseBudget1
+    assert sparseBudget < denseBudget2
+
+    out = run_rocco(cfg)
+    records = _load_bed_records(Path(out["outputFile"]))
+    sparseBp = sum(e - s for c, s, e in records if c == "chrSparse")
+    denseBp1 = sum(e - s for c, s, e in records if c == "chrDense1")
+    denseBp2 = sum(e - s for c, s, e in records if c == "chrDense2")
+    assert 0 < sparseBp < denseBp1
+    assert sparseBp < denseBp2
+    assert sum(any(c == "chrSparse" and s <= ctr * stepBP < e for c, s, e in records) for ctr in sparseCenters) == len(sparseCenters)
+    assert sum(any(c == "chrDense1" and s <= ctr * stepBP < e for c, s, e in records) for ctr in denseCenters) >= len(denseCenters) - 1
+
+    # all-zero track completes cleanly with zero calls
+    zeroSizes = tmp_path / "zero.sizes"
+    zeroSizes.write_text("chr1\t40000\n", encoding="utf-8")
+    zeroBg = tmp_path / "zero.bedgraph"
+    zeroBg.write_text(
+        "".join(f"chr1\t{start}\t{start + stepBP}\t0.0\n" for start in range(0, 40_000, stepBP)),
+        encoding="utf-8",
+    )
+    zeroCfg = resolveConfig(
+        {
+            "genomeParams": {"chromSizesFile": str(zeroSizes), "useBlacklist": False},
+            "inputParams": {"files": [str(zeroBg)]},
+            "countingParams": {"intervalSizeBP": stepBP, "normMethod": "NONE"},
+            "peakParams": {"lengthScaleOptions": {"blockCount": 64}},
+            "outputParams": {"outputFile": str(tmp_path / "zero_out.bed")},
+        }
+    )
+    zeroOut = run_rocco(zeroCfg)
+    assert _load_bed_records(Path(zeroOut["outputFile"])) == []
+
+
+@pytest.mark.correctness
+def test_auto_gamma_scales_with_empirical_null_scale(tmp_path):
+    chromLen = 80_000
+    stepBP = 50
+    sizesFile = tmp_path / "auto_gamma.sizes"
+    sizesFile.write_text(f"chr1\t{chromLen}\n", encoding="utf-8")
+
+    rng = np.random.default_rng(7711)
+    nBins = chromLen // stepBP
+    idxVec = np.arange(nBins, dtype=np.float64)
+    scoreVec = rng.normal(-0.5, 0.32, size=nBins)
+    for center in (250, 750, 1250):
+        scoreVec += 3.5 * np.exp(-0.5 * ((idxVec - center) / 8.0) ** 2)
+    bgPath = tmp_path / "auto_gamma.bedgraph"
+    bgPath.write_text(
+        "".join(
+            f"chr1\t{idx * stepBP}\t{(idx + 1) * stepBP}\t{scoreVec[idx]:.4f}\n"
+            for idx in range(nBins)
+        ),
+        encoding="utf-8",
+    )
+
+    _, expectedSig0, _ = ROCCO_INFERENCE.estimateGaussianEmpiricalNull(
+        np.round(scoreVec, 4)
+    )
+
+    # gamma="auto" shorthand scales as (100 / intervalBP) * sig0 in both budget and gauss_fdr modes
+    for mode in ("budget", "gauss_fdr"):
+        cfg = resolveConfig(
+            {
+                "genomeParams": {"chromSizesFile": str(sizesFile), "useBlacklist": False},
+                "inputParams": {"files": [str(bgPath)]},
+                "countingParams": {"intervalSizeBP": stepBP, "normMethod": "NONE"},
+                "peakParams": {
+                    "thresholdMode": mode,
+                    "gamma": "auto",
+                    "lengthScaleOptions": {"blockCount": 64},
+                },
+                "outputParams": {"outputFile": str(tmp_path / f"auto_{mode}.bed")},
+            }
+        )
+        cache, _ = ROCCO_IMPL._build_chrom_cache(cfg)
+        assert cache["chr1"]["gammaMode"] == "auto"
+        assert cache["chr1"]["gammaNullScale"] == pytest.approx(expectedSig0, rel=1e-4)
+        assert cache["chr1"]["gamma"] == pytest.approx(
+            1.0 * (100.0 / stepBP) * expectedSig0, rel=1e-4
+        )
+        out = run_rocco(cfg)
+        assert len(_load_bed_records(Path(out["outputFile"]))) == 3
+
+    # explicit gamma multiplier paired with gammaMode="auto" scales proportionally
+    scaledCfg = resolveConfig(
+        {
+            "genomeParams": {"chromSizesFile": str(sizesFile), "useBlacklist": False},
+            "inputParams": {"files": [str(bgPath)]},
+            "countingParams": {"intervalSizeBP": 100, "normMethod": "NONE"},
+            "peakParams": {
+                "gamma": 0.75,
+                "gammaMode": "auto",
+                "lengthScaleOptions": {"blockCount": 64},
+            },
+            "outputParams": {"outputFile": str(tmp_path / "auto_scaled.bed")},
+        }
+    )
+    scaledCache, _ = ROCCO_IMPL._build_chrom_cache(scaledCfg)
+    _, sig100, _ = ROCCO_INFERENCE.estimateGaussianEmpiricalNull(scaledCache["chr1"]["scores"])
+    assert scaledCache["chr1"]["gamma"] == pytest.approx(0.75 * 1.0 * sig100, rel=1e-4)
+
+    # conflicting gamma="auto" and gammaMode="fixed" is rejected
+    with pytest.raises(ValueError, match="conflicts"):
+        resolveConfig(
+            {
+                "genomeParams": {"chromSizesFile": str(sizesFile), "useBlacklist": False},
+                "inputParams": {"files": [str(bgPath)]},
+                "peakParams": {"gamma": "auto", "gammaMode": "fixed"},
+                "outputParams": {"outputFile": str(tmp_path / "bad.bed")},
+            }
+        )
+
+
+@pytest.mark.correctness
+def test_ccounts_length_scale_tracks_narrow_vs_broad_features_and_override(
+    tmp_path, monkeypatch
+):
+    chromLen = 300_000
+    sizesFile = tmp_path / "ls.sizes"
+    sizesFile.write_text(f"chr1\t{chromLen}\n", encoding="utf-8")
+    rng = np.random.default_rng(20261204)
+
+    def _makeBams(prefix: str, peakSigmaBP: float) -> list[str]:
+        bamPaths = []
+        for rep in range(2):
+            frags = []
+            for pos in range(0, chromLen - 200, 200):
+                for _ in range(int(rng.poisson(1.0))):
+                    frags.append((pos + int(rng.integers(0, 150)), 150, 60, 0))
+            for center in range(25_000, chromLen - 25_000, 30_000):
+                for _ in range(360):
+                    start = int(
+                        np.clip(
+                            center + rng.normal(0.0, peakSigmaBP) - 75.0,
+                            0,
+                            chromLen - 160,
+                        )
+                    )
+                    frags.append((start, 150, 60, 0))
+            bamPath = tmp_path / f"{prefix}_{rep}.bam"
+            _write_paired_bam(bamPath, {"chr1": chromLen}, {"chr1": frags})
+            bamPaths.append(str(bamPath))
+        return bamPaths
+
+    narrowBams = _makeBams("narrow", 140.0)
+    broadBams = _makeBams("broad", 2600.0)
+
+    def _baseConfig(bamPaths: list[str], outName: str, peakExtra: dict) -> dict:
+        return {
+            "genomeParams": {
+                "chromSizesFile": str(sizesFile),
+                "useBlacklist": False,
+                "excludeForNorm": [],
+            },
+            "inputParams": {"bamFiles": bamPaths},
+            "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC"},
+            "peakParams": {"peakMode": "both", "ecdfSamples": 150, **peakExtra},
+            "outputParams": {"outputFile": str(tmp_path / outName)},
+        }
+
+    narrowRes = run_rocco(
+        _baseConfig(narrowBams, "narrow.bed", {"lengthScaleOptions": {"blockCount": 64}})
+    )
+    broadRes = run_rocco(
+        _baseConfig(broadBams, "broad.bed", {"lengthScaleOptions": {"blockCount": 64}})
+    )
+    narrowLS = narrowRes["lengthScale"]
+    broadLS = broadRes["lengthScale"]
+    assert narrowLS["status"] == "estimated" and not narrowLS["usedFallback"]
+    assert broadLS["status"] == "estimated" and not broadLS["usedFallback"]
+    assert narrowLS["method"] == "dob"
+    assert broadLS["scaleBP"] > 2.5 * narrowLS["scaleBP"]
+    assert broadLS["workingSpanIntervals"] > narrowLS["workingSpanIntervals"]
+    if narrowLS["CIStatus"] == "ok":
+        assert narrowLS["CILowerBP"] <= narrowLS["scaleBP"] <= narrowLS["CIUpperBP"]
+
+    # music method is forwarded through lengthScaleOptions via --set overrides
+    musicCfg = resolveConfig(
+        _baseConfig(narrowBams, "music.bed", {}),
+        overrides=[
+            "peakParams.lengthScaleOptions.method=music",
+            "peakParams.lengthScaleOptions.blockCount=24",
+        ],
+    )
+    musicRes = run_rocco(musicCfg)
+    assert musicRes["lengthScale"]["method"] == "music"
+    assert musicRes["lengthScale"]["status"] == "estimated"
+
+    # explicit lengthScaleBP bypasses ccounts estimation and feeds budget workingSpan
+    seenBlockLengths = []
+    realBudget = ROCCO_IMPL.estimateStationaryBootstrapBudget
+
+    def spyBudget(scoreTrack, blockLength, *args, **kwargs):
+        seenBlockLengths.append(int(blockLength))
+        return realBudget(scoreTrack, blockLength, *args, **kwargs)
+
+    def failEstimate(*args, **kwargs):
+        raise AssertionError("Reader.estimateLengthScale should not run when lengthScaleBP is set")
+
+    monkeypatch.setattr(ROCCO_IMPL, "estimateStationaryBootstrapBudget", spyBudget)
+    monkeypatch.setattr(ccounts.Reader, "estimateLengthScale", failEstimate)
+
+    overrideCfg = resolveConfig(
+        _baseConfig(narrowBams, "override.bed", {}),
+        overrides=["peakParams.lengthScaleBP=2450"],
+    )
+    overrideRes = run_rocco(overrideCfg)
+    overrideLS = overrideRes["lengthScale"]
+    assert overrideLS["status"] == "provided"
+    assert overrideLS["method"] == "provided"
+    assert overrideLS["scaleBP"] == pytest.approx(2450.0)
+    assert overrideLS["workingSpanIntervals"] == 25
+    assert seenBlockLengths == [25]
+
+    # reject invalid lengthScaleBP values and unknown lengthScaleOptions fields
+    for badVal in (0, -500, True, "wide"):
+        with pytest.raises(ValueError):
+            resolveConfig(_baseConfig(narrowBams, "bad_ls.bed", {"lengthScaleBP": badVal}))
+    with pytest.raises(ValueError):
+        resolveConfig(
+            _baseConfig(narrowBams, "bad_opt.bed", {"lengthScaleOptions": {"unknownOpt": 1}})
+        )
+
+
+@pytest.mark.correctness
+def test_prescored_bedgraph_length_scale_affine_invariance_override_and_fallback(
+    tmp_path, monkeypatch
+):
+    chromLen = 200_000
+    stepBP = 100
+    nBins = chromLen // stepBP
+    sizesFile = tmp_path / "bg_ls.sizes"
+    sizesFile.write_text(f"chr1\t{chromLen}\n", encoding="utf-8")
+    dummyBg = tmp_path / "dummy.bedgraph"
+    dummyBg.write_text("chr1\t0\t100\t0.0\n", encoding="utf-8")
+
+    rng = np.random.default_rng(9191)
+    idxVec = np.arange(nBins, dtype=np.float64)
+    narrowMat = rng.normal(-0.8, 0.25, size=(2, nBins))
+    broadMat = rng.normal(-0.8, 0.25, size=(2, nBins))
+    for center in range(150, nBins - 150, 220):
+        narrowMat += 6.0 * np.exp(-0.5 * ((idxVec - center) / 2.5) ** 2)
+        broadMat += 6.0 * np.exp(-0.5 * ((idxVec - center) / 30.0) ** 2)
+    blMaskVec = np.zeros(nBins, dtype=bool)
+
+    cfg = resolveConfig(
+        {
+            "genomeParams": {"chromSizesFile": str(sizesFile), "useBlacklist": False},
+            "inputParams": {"files": [str(dummyBg), str(dummyBg)]},
+            "countingParams": {"intervalSizeBP": stepBP, "normMethod": "NONE"},
+            "peakParams": {"lengthScaleOptions": {"blockCount": 64}},
+            "outputParams": {"outputFile": str(tmp_path / "bg_ls.bed")},
+        }
+    )
+
+    narrowMeta = ROCCO_READTRACKS.estimateLengthScaleFromTracks(
+        {"chr1": (narrowMat, blMaskVec)},
+        binSizeBP=stepBP,
+        sampleIDs=("s1", "s2"),
+        config=cfg,
+    )
+    rescaledMeta = ROCCO_READTRACKS.estimateLengthScaleFromTracks(
+        {"chr1": (3.7 * narrowMat - 4.2, blMaskVec)},
+        binSizeBP=stepBP,
+        sampleIDs=("s1", "s2"),
+        config=cfg,
+    )
+    broadMeta = ROCCO_READTRACKS.estimateLengthScaleFromTracks(
+        {"chr1": (broadMat, blMaskVec)},
+        binSizeBP=stepBP,
+        sampleIDs=("s1", "s2"),
+        config=cfg,
+    )
+
+    assert narrowMeta["status"] == "estimated" and not narrowMeta["usedFallback"]
+    assert broadMeta["status"] == "estimated" and not broadMeta["usedFallback"]
+    assert broadMeta["scaleBP"] > 2.5 * narrowMeta["scaleBP"]
+    assert rescaledMeta["scaleBP"] == pytest.approx(narrowMeta["scaleBP"], rel=1e-4)
+    assert rescaledMeta["workingSpanBP"] == pytest.approx(
+        narrowMeta["workingSpanBP"], rel=1e-4
+    )
+
+    # all-zero and tiny unmasked tracks fall back without failing
+    zeroMeta = ROCCO_READTRACKS.estimateLengthScaleFromTracks(
+        {"chr1": (np.zeros((2, nBins), dtype=np.float64), blMaskVec)},
+        binSizeBP=stepBP,
+        sampleIDs=("s1", "s2"),
+        config=cfg,
+    )
+    tinyMeta = ROCCO_READTRACKS.estimateLengthScaleFromTracks(
+        {"chr1": (np.ones((2, 6), dtype=np.float64), np.zeros(6, dtype=bool))},
+        binSizeBP=stepBP,
+        sampleIDs=("s1", "s2"),
+        config=cfg,
+    )
+    for fallbackMeta in (zeroMeta, tinyMeta):
+        assert fallbackMeta["usedFallback"] is True
+        assert fallbackMeta["scaleBP"] > 0.0
+        assert fallbackMeta["workingSpanIntervals"] >= 1
+
+    # explicit lengthScaleBP skips ccounts count-block estimation on prescored tracks
+    def failCounts(*args, **kwargs):
+        raise AssertionError("ccounts.estimateLengthScaleCounts should not run when lengthScaleBP is set")
+
+    monkeypatch.setattr(ccounts, "estimateLengthScaleCounts", failCounts)
+    overrideCfg = resolveConfig(
+        {
+            "genomeParams": {"chromSizesFile": str(sizesFile), "useBlacklist": False},
+            "inputParams": {"files": [str(dummyBg)]},
+            "countingParams": {"intervalSizeBP": stepBP, "normMethod": "NONE"},
+            "peakParams": {"lengthScaleBP": 1800},
+            "outputParams": {"outputFile": str(tmp_path / "bg_override.bed")},
+        }
+    )
+    overrideMeta = ROCCO_READTRACKS.estimateLengthScaleFromTracks(
+        {"chr1": (narrowMat[:1], blMaskVec)},
+        binSizeBP=stepBP,
+        sampleIDs=("s1",),
+        config=overrideCfg,
+    )
+    assert overrideMeta["status"] == "provided"
+    assert overrideMeta["scaleBP"] == pytest.approx(1800.0)
+    assert overrideMeta["workingSpanIntervals"] == 18
+
+
+@pytest.mark.correctness
+def test_ccounts_length_scale_h5ad_bin_guard_and_hg38_targeted_bam(tmp_path):
+    # h5ad inputs ignore incompatible binSizeBP overrides and keep the reader grid width
+    chromLen = 120_000
+    stepBP = 100
+    nBins = chromLen // stepBP
+    sizesFile = tmp_path / "h5_ls.sizes"
+    sizesFile.write_text(f"chr1\t{chromLen}\nchr2\t{chromLen}\n", encoding="utf-8")
+
+    rng = np.random.default_rng(7070)
+    idxVec = np.arange(nBins, dtype=np.float64)
+    mat = rng.poisson(0.3, size=(4, nBins)).astype(np.int32)
+    for center in (200, 450, 750, 1000):
+        bumpVec = np.rint(50.0 * np.exp(-0.5 * ((idxVec - center) / 3.5) ** 2)).astype(
+            np.int32
+        )
+        mat += bumpVec[None, :]
+    h5Path = tmp_path / "cells.h5ad"
+    _write_h5ad_file(
+        h5Path,
+        {"chr1": chromLen, "chr2": chromLen},
+        stepBP,
+        {"chr1": mat},
+        pd.DataFrame(index=[f"cell_{i}" for i in range(4)]),
+    )
+
+    h5Cfg = resolveConfig(
+        {
+            "genomeParams": {"chromSizesFile": str(sizesFile), "useBlacklist": False},
+            "inputParams": {"samples": [{"name": "s1", "path": str(h5Path)}]},
+            "countingParams": {"intervalSizeBP": stepBP, "normMethod": "CPM"},
+            "peakParams": {
+                "lengthScaleOptions": {"binSizeBP": 250, "blockCount": 32},
+            },
+            "outputParams": {"outputFile": str(tmp_path / "h5_ls.bed")},
+        }
+    )
+    h5Res = run_rocco(h5Cfg)
+    assert h5Res["lengthScale"]["status"] == "estimated"
+    assert not h5Res["lengthScale"]["usedFallback"]
+    assert h5Res["lengthScale"]["binSizeBP"] == stepBP
+    assert h5Res["lengthScale"]["scaleBP"] > 0.0
+
+    # targeted hg38 chr21-only BAM estimates length scale without touching absent contigs
+    chr21Len = int(ccounts.assemblyChromosomeSizes["hg38"]["chr21"])
+    blStart, blEnd = ccounts.assemblyBlacklistRanges["hg38"]["chr21"][0]
+    regionStart = max(0, (blStart - 100_000) // 100 * 100)
+    regionEnd = min(chr21Len, (blEnd + 400_000) // 100 * 100)
+    peakCenter = ((blEnd + 150_000) // 100) * 100
+    frags = []
+    for pos in range(regionStart, regionEnd - 200, 200):
+        for _ in range(int(rng.poisson(2.0))):
+            frags.append((pos + int(rng.integers(0, 150)), 150, 60, 0))
+    for _ in range(240):
+        frags.append((int(peakCenter + rng.normal(0.0, 140.0)) - 75, 150, 60, 0))
+    bamPath = tmp_path / "chr21_only.bam"
+    _write_paired_bam(bamPath, {"chr21": chr21Len}, {"chr21": frags})
+
+    hg38Cfg = resolveConfig(
+        {
+            "genomeParams": {
+                "name": "hg38",
+                "chromosomes": ["chr21"],
+                "effectiveGenomeSizeBP": regionEnd - regionStart,
+            },
+            "inputParams": {"bamFiles": [str(bamPath)]},
+            "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC"},
+            "peakParams": {"lengthScaleOptions": {"blockCount": 48}},
+            "outputParams": {"outputFile": str(tmp_path / "hg38_ls.bed")},
+        }
+    )
+    hg38Res = run_rocco(hg38Cfg)
+    assert hg38Res["lengthScale"]["status"] == "estimated"
+    assert not hg38Res["lengthScale"]["usedFallback"]
+    assert hg38Res["lengthScale"]["scaleBP"] > 0.0
+    assert hg38Res["lengthScale"]["workingSpanIntervals"] >= 1

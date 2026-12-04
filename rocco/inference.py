@@ -13,7 +13,7 @@ from typing import Any, Dict, Tuple
 import numpy as np
 from scipy import optimize, special, stats
 
-from . import _wls
+from . import _gls, _wls
 
 logger = logging.getLogger(__name__)
 _CENTERING_WINDOW_BP = 1_250_000
@@ -47,6 +47,7 @@ def _resolve_centering_window_bins(n_loci: int, interval_bp: int) -> int:
 def _savgol_order_zero_baseline(
     values: np.ndarray,
     window_bins: int,
+    valid_mask: np.ndarray | None = None,
 ) -> np.ndarray:
     matrix = np.asarray(values, dtype=np.float64)
     if matrix.ndim != 2:
@@ -56,12 +57,35 @@ def _savgol_order_zero_baseline(
     if window_bins_ <= 0 or window_bins_ > n_loci or (window_bins_ % 2) == 0:
         raise ValueError("`window_bins` must be an odd value within the track length")
 
-    prefix_sums = np.empty((matrix.shape[0], n_loci + 1), dtype=np.float64)
-    prefix_sums[:, 0] = 0.0
-    np.cumsum(matrix, axis=1, out=prefix_sums[:, 1:])
-    rolling_means = (
-        prefix_sums[:, window_bins_:] - prefix_sums[:, : n_loci - window_bins_ + 1]
-    ) / float(window_bins_)
+    if valid_mask is None:
+        prefix_sums = np.empty((matrix.shape[0], n_loci + 1), dtype=np.float64)
+        prefix_sums[:, 0] = 0.0
+        np.cumsum(matrix, axis=1, out=prefix_sums[:, 1:])
+        rolling_means = (
+            prefix_sums[:, window_bins_:] - prefix_sums[:, : n_loci - window_bins_ + 1]
+        ) / float(window_bins_)
+    else:
+        mask_vec = np.asarray(valid_mask, dtype=bool)
+        if mask_vec.shape != (n_loci,):
+            raise ValueError("`valid_mask` must have length matching locus count")
+        if not np.any(mask_vec):
+            return np.zeros_like(matrix, dtype=np.float64)
+        valid_f = mask_vec.astype(np.float64)
+        prefix_sums = np.empty((matrix.shape[0], n_loci + 1), dtype=np.float64)
+        prefix_sums[:, 0] = 0.0
+        np.cumsum(matrix * valid_f[None, :], axis=1, out=prefix_sums[:, 1:])
+        count_prefix = np.empty(n_loci + 1, dtype=np.float64)
+        count_prefix[0] = 0.0
+        np.cumsum(valid_f, out=count_prefix[1:])
+        win_sum = prefix_sums[:, window_bins_:] - prefix_sums[:, : n_loci - window_bins_ + 1]
+        win_cnt = count_prefix[window_bins_:] - count_prefix[: n_loci - window_bins_ + 1]
+        global_mean = np.mean(matrix[:, mask_vec], axis=1, keepdims=True)
+        rolling_means = np.where(
+            win_cnt[None, :] >= 1.0,
+            win_sum / np.maximum(win_cnt[None, :], 1.0),
+            global_mean,
+        )
+
     half_window = window_bins_ // 2
     baseline = np.empty_like(matrix, dtype=np.float64)
     baseline[:, half_window : n_loci - half_window] = rolling_means
@@ -73,84 +97,67 @@ def _savgol_order_zero_baseline(
 
 def _score_centered_wls_matrix(
     centered_matrix: np.ndarray,
-    lower_bound_z: float = 1.0,
-    prior_df: float = 5.0,
+    lower_bound_z: float = 0.5,
+    prior_df: float = 10.0,
     min_effect: float | None = None,
-    spatial_window: int | None = None,
-    precision_floor_ratio: float = 0.01,
+    valid_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, Dict[str, np.ndarray | float]]:
     centered = np.asarray(centered_matrix, dtype=np.float64)
     if centered.ndim != 2:
         raise ValueError("`centered_matrix` must be two-dimensional")
     if centered.shape[0] == 0 or centered.shape[1] == 0:
         raise ValueError("`centered_matrix` must be non-empty")
-    precision_floor_ratio_ = float(max(precision_floor_ratio, 0.0))
-    # run EB munc + WLS to get per-locus scores and details for the constrained optimization (DP)
-    result_native = _wls.score_centered_wls(
-        centered,
-        lower_bound_z=float(lower_bound_z),
-        prior_df=float(prior_df),
-        min_effect=min_effect,
-        spatial_window=31 if spatial_window is None else int(spatial_window),
-        precision_floor_ratio=precision_floor_ratio_,
-    )
-    (
-        scores_arr,
-        mean_arr,
-        raw_var_arr,
-        prior_var_arr,
-        moderated_var_arr,
-        se_arr,
-        total_df,
-        resolved_window,
-    ) = result_native
-    se = np.asarray(se_arr, dtype=np.float64)
-    mean = np.asarray(mean_arr, dtype=np.float64)
-    shifted_z_scores = (mean + 1.0) / (se + 1.0)
-    result = (
-        np.asarray(scores_arr, dtype=np.float64),
-        {
-            "mean": mean,
-            "raw_variance": np.asarray(raw_var_arr, dtype=np.float64),
-            "prior_variance": np.asarray(prior_var_arr, dtype=np.float64),
-            "moderated_variance": np.asarray(moderated_var_arr, dtype=np.float64),
-            "standard_error": se,
-            "z_scores": shifted_z_scores,
-            "min_effect": float(0.0 if min_effect is None else max(min_effect, 0.0)),
-            "precision_floor_ratio": float(precision_floor_ratio_),
-            "degrees_of_freedom": np.full(
-                centered.shape[1],
-                float(total_df),
-                dtype=np.float64,
-            ),
-            "prior_spatial_window": float(resolved_window),
-        },
-    )
+    min_effect_val = float(0.0 if min_effect is None else max(min_effect, 0.0))
 
-    scores, details = result
+    # single-group (X = 1) quasi-REML + intensity-stratified + disjoint-pair GLS in Cython
+    core = _gls.scoreCenteredGls(
+        centered,
+        validMaskVec=valid_mask,
+        lowerBoundZ=float(lower_bound_z),
+        priorDf=float(prior_df),
+        minEffect=min_effect_val,
+    )
+    scores = np.asarray(core["scores"], dtype=np.float64)
+    mean = np.asarray(core["mean"], dtype=np.float64)
+    se = np.asarray(core["standard_error"], dtype=np.float64)
+    prior_var = np.asarray(core["prior_variance"], dtype=np.float64)
+    mod_var = np.asarray(core["moderated_variance"], dtype=np.float64)
+    z_scores = np.asarray(core["z_scores"], dtype=np.float64)
+    details: Dict[str, np.ndarray | float] = {
+        "mean": mean,
+        "prior_variance": prior_var,
+        "moderated_variance": mod_var,
+        "standard_error": se,
+        "z_scores": z_scores,
+        "min_effect": min_effect_val,
+        "sample_scales": np.asarray(core["sample_scales"], dtype=np.float64),
+        "sample_weights": np.asarray(core["sample_weights"], dtype=np.float64),
+        "shrinkage_weights": np.asarray(core["shrinkage_weights"], dtype=np.float64),
+        "dead_replicates": np.asarray(core["dead_replicates"], dtype=bool),
+    }
+
     if (
         not np.all(np.isfinite(scores))
-        or not np.all(np.isfinite(details["mean"]))
-        or not np.all(np.isfinite(details["raw_variance"]))
-        or not np.all(np.isfinite(details["prior_variance"]))
-        or not np.all(np.isfinite(details["moderated_variance"]))
-        or not np.all(np.isfinite(details["standard_error"]))
-        or not np.all(np.isfinite(details["z_scores"]))
+        or not np.all(np.isfinite(mean))
+        or not np.all(np.isfinite(prior_var))
+        or not np.all(np.isfinite(mod_var))
+        or not np.all(np.isfinite(se))
+        or not np.all(np.isfinite(z_scores))
     ):
-        raise ValueError("EB scoring produced non-finite values")
+        raise ValueError("GLS scoring produced non-finite values")
     return scores, details
 
 
 def score_loci_wls(
     chrom_matrix: np.ndarray,
     interval_bp: int,
-    lower_bound_z: float = 1.0,
-    prior_df: float = 5.0,
+    lower_bound_z: float = 0.5,
+    prior_df: float = 10.0,
     min_effect: float | None = None,
-    precision_floor_ratio: float = 0.01,
+    valid_mask: np.ndarray | None = None,
     return_details: bool = False,
 ) -> np.ndarray | Tuple[np.ndarray, Dict[str, Any]]:
-    r"""Score loci with an EB-moderated summary on baseline-corrected log signal."""
+    r"""Score loci with single-group moderated GLS on baseline-corrected log2 signal."""
     matrix = np.asarray(chrom_matrix, dtype=np.float64)
     if matrix.ndim != 2:
         raise ValueError("`chrom_matrix` must be two-dimensional")
@@ -164,6 +171,7 @@ def score_loci_wls(
     baselines = _savgol_order_zero_baseline(
         matrix,
         window_bins=window_bins,
+        valid_mask=valid_mask,
     )
     centered = matrix - baselines
     del matrix
@@ -173,7 +181,7 @@ def score_loci_wls(
         lower_bound_z=lower_bound_z,
         prior_df=prior_df,
         min_effect=min_effect,
-        precision_floor_ratio=precision_floor_ratio,
+        valid_mask=valid_mask,
     )
     if not return_details:
         return scores.astype(np.float64)
@@ -184,7 +192,6 @@ def score_loci_wls(
         "centeringWindowBP": int(_CENTERING_WINDOW_BP),
         "centeringWindowBins": int(window_bins),
         "mean": np.asarray(core_details["mean"], dtype=np.float64),
-        "raw_variance": np.asarray(core_details["raw_variance"], dtype=np.float64),
         "prior_variance": np.asarray(core_details["prior_variance"], dtype=np.float64),
         "moderated_variance": np.asarray(
             core_details["moderated_variance"], dtype=np.float64
@@ -192,11 +199,12 @@ def score_loci_wls(
         "standard_error": np.asarray(core_details["standard_error"], dtype=np.float64),
         "z_scores": np.asarray(core_details["z_scores"], dtype=np.float64),
         "min_effect": float(core_details["min_effect"]),
-        "precision_floor_ratio": float(core_details["precision_floor_ratio"]),
-        "prior_spatial_window": int(core_details["prior_spatial_window"]),
-        "degrees_of_freedom": np.asarray(
-            core_details["degrees_of_freedom"], dtype=np.float64
+        "sample_scales": np.asarray(core_details["sample_scales"], dtype=np.float64),
+        "sample_weights": np.asarray(core_details["sample_weights"], dtype=np.float64),
+        "shrinkage_weights": np.asarray(
+            core_details["shrinkage_weights"], dtype=np.float64
         ),
+        "dead_replicates": np.asarray(core_details["dead_replicates"], dtype=bool),
         "centered_matrix": centered,
     }
     return scores.astype(np.float64), details
@@ -430,6 +438,178 @@ def _prepareStationaryNullTemplate(
     return np.ascontiguousarray(template, dtype=np.float64), metadata
 
 
+def estimateGaussianEmpiricalNull(
+    scoreTrack: np.ndarray,
+    *,
+    maxFitLoci: int | None = 500_000,
+) -> tuple[float, float, dict[str, Any]]:
+    """Estimate central-bulk Gaussian empirical null location, scale, and null fraction.
+
+    Used by genome-wide budget calibration and Gaussian-FDR thresholding to fit a
+    common empirical null around the lower mode of a score track, guarding against
+    zero-wall tie collapse with a 75th-percentile lower-residual scale bound.
+    """
+    scoreVec = np.asarray(scoreTrack, dtype=np.float64)
+    if scoreVec.ndim != 1 or scoreVec.size == 0:
+        raise ValueError("`scoreTrack` must be a non-empty one-dimensional array")
+    finiteVec = scoreVec[np.isfinite(scoreVec)]
+    if finiteVec.size == 0:
+        raise ValueError("`scoreTrack` must contain at least one finite value")
+
+    if maxFitLoci is not None:
+        if (
+            isinstance(maxFitLoci, (bool, np.bool_))
+            or not isinstance(maxFitLoci, (int, np.integer))
+            or int(maxFitLoci) <= 0
+        ):
+            raise ValueError("`maxFitLoci` must be a positive integer")
+        stride = max(1, int(finiteVec.size // max(int(maxFitLoci), 1024)))
+        fitVec = np.ascontiguousarray(finiteVec[::stride], dtype=np.float64)
+    else:
+        fitVec = np.ascontiguousarray(finiteVec, dtype=np.float64)
+    nFit = int(fitVec.size)
+
+    try:
+        nullCenter, nullScaleMed = _estimateStationaryNull(fitVec)
+        lowerMaskVec = fitVec < nullCenter
+        # exclude discrete left-boundary floor ties and detached far-left spikes from q75 scale
+        minVal = float(np.min(fitVec))
+        if float(np.mean(fitVec <= minVal + 1.0e-9)) >= 0.05:
+            lowerMaskVec = lowerMaskVec & (fitVec > minVal + 1.0e-9)
+        lowerMagVec = nullCenter - fitVec[lowerMaskVec]
+        coreLowerVec = lowerMagVec[lowerMagVec <= 6.0 * max(nullScaleMed, 1.0e-6)]
+        if coreLowerVec.size >= 8:
+            lowerMagVec = coreLowerVec
+        # guard against zero-wall ties collapsing median lower scale while staying outlier-resistant
+        sig75 = (
+            float(np.quantile(lowerMagVec, 0.75) / stats.norm.ppf(0.875))
+            if lowerMagVec.size >= 8
+            else float(nullScaleMed)
+        )
+        nullScale = float(max(nullScaleMed, sig75, _TINY))
+    except ValueError:
+        # fallback for constant or hard-floor tracks with fewer than eight lower residuals
+        bulkCutoff = float(
+            np.quantile(fitVec, 0.60, method="interpolated_inverted_cdf")
+        )
+        lowerBulkVec = np.sort(fitVec[fitVec <= bulkCutoff])
+        nullCenter = (
+            float(_halfSampleMode(lowerBulkVec))
+            if lowerBulkVec.size > 0
+            else float(np.median(fitVec))
+        )
+        lowerMagVec = nullCenter - fitVec[fitVec < nullCenter]
+        if lowerMagVec.size > 0:
+            nullScaleMed = float(
+                max(np.median(lowerMagVec) / stats.norm.ppf(0.75), 1.0e-6)
+            )
+            sig75 = float(
+                max(np.quantile(lowerMagVec, 0.75) / stats.norm.ppf(0.875), 1.0e-6)
+            )
+        else:
+            nullScaleMed = 1.0e-6
+            sig75 = 1.0e-6
+        nullScale = float(max(nullScaleMed, sig75, 1.0e-6))
+
+    pi0 = float(np.clip(2.0 * float(np.mean(fitVec <= nullCenter)), 0.25, 1.0))
+    details: dict[str, Any] = {
+        "nullCenter": float(nullCenter),
+        "nullScale": float(nullScale),
+        "nullScaleMedian": float(nullScaleMed),
+        "nullScaleQ75": float(sig75),
+        "pi0": float(pi0),
+        "numFitLoci": int(nFit),
+    }
+    return float(nullCenter), float(nullScale), details
+
+
+def estimateGaussianEmpiricalNullFdrThreshold(
+    zScoresVec: np.ndarray,
+    *,
+    fdrAlpha: float = 0.05,
+    minThresholdZ: float = 0.25,
+    maxGridPoints: int = 512,
+    maxFitLoci: int = 500_000,
+) -> tuple[float, dict[str, Any]]:
+    """Estimate a direct right-tail Z-score threshold via central-bulk Gaussian empirical null and Storey-BH FDR.
+
+    Fits the null center and spread from the central bulk around the lower mode,
+    computes the conservative null proportion pi0 and right-tail Gaussian FDP on a
+    threshold grid, and returns the smallest threshold >= minThresholdZ meeting fdrAlpha.
+    """
+    zVec = np.asarray(zScoresVec, dtype=np.float64)
+    if zVec.ndim != 1 or zVec.size == 0:
+        raise ValueError("`zScoresVec` must be a non-empty one-dimensional array")
+    finiteVec = zVec[np.isfinite(zVec)]
+    if finiteVec.size < 64:
+        raise ValueError("`zScoresVec` requires at least 64 finite values")
+    alphaVal = float(fdrAlpha)
+    if not np.isfinite(alphaVal) or not (0.0 < alphaVal < 1.0):
+        raise ValueError("`fdrAlpha` must lie strictly between 0 and 1")
+    minZVal = float(minThresholdZ)
+    if not np.isfinite(minZVal):
+        raise ValueError("`minThresholdZ` must be finite")
+
+    stride = max(1, int(finiteVec.size // max(int(maxFitLoci), 1024)))
+    fitVec = np.ascontiguousarray(finiteVec[::stride], dtype=np.float64)
+    nFit = int(fitVec.size)
+
+    nullCenter, nullScale, nullMeta = estimateGaussianEmpiricalNull(
+        fitVec,
+        maxFitLoci=None,
+    )
+    nullScaleMed = float(nullMeta["nullScaleMedian"])
+    sig75 = float(nullMeta["nullScaleQ75"])
+    pi0 = float(nullMeta["pi0"])
+
+    sortedVec = np.sort(fitVec)
+    hiVal = float(np.quantile(sortedVec, 0.9999))
+    lowVal = float(max(minZVal, nullCenter + nullScale))
+    minSupport = float(max(1.0e-4, 5.0 / float(nFit)))
+
+    noCalls = False
+    estTail = 0.0
+    estFdp = 1.0
+    if hiVal <= lowVal:
+        thresholdZ = float(sortedVec[-1] + 1.0)
+        noCalls = True
+    else:
+        gridVec = np.linspace(lowVal, hiVal, max(64, int(maxGridPoints)))
+        obsTailVec = (float(nFit) - np.searchsorted(sortedVec, gridVec, side="right")) / float(nFit)
+        nullTailVec = pi0 * stats.norm.sf((gridVec - nullCenter) / nullScale)
+        fdpVec = np.where(
+            obsTailVec > 0.0,
+            nullTailVec / np.maximum(obsTailVec, 1.0e-12),
+            1.0,
+        )
+        okIdxVec = np.flatnonzero((fdpVec <= alphaVal) & (obsTailVec >= minSupport))
+        if okIdxVec.size == 0:
+            thresholdZ = float(sortedVec[-1] + 1.0)
+            noCalls = True
+        else:
+            bestIdx = int(okIdxVec[0])
+            thresholdZ = float(gridVec[bestIdx])
+            estTail = float(obsTailVec[bestIdx])
+            estFdp = float(fdpVec[bestIdx])
+
+    details: dict[str, Any] = {
+        "thresholdMethod": "gauss_fdr",
+        "nullCenter": float(nullCenter),
+        "nullScale": float(nullScale),
+        "nullScaleMedian": float(nullScaleMed),
+        "nullScaleQ75": float(sig75),
+        "pi0": float(pi0),
+        "fdrAlpha": float(alphaVal),
+        "minThresholdZ": float(minZVal),
+        "thresholdZ": float(thresholdZ),
+        "estimatedTailFraction": float(estTail),
+        "estimatedFdp": float(estFdp),
+        "noCalls": bool(noCalls),
+        "numFitLoci": int(nFit),
+    }
+    return thresholdZ, details
+
+
 def estimateStationaryBootstrapBudget(
     scoreTrack: np.ndarray,
     bootstrapBlockLength: int,
@@ -441,14 +621,22 @@ def estimateStationaryBootstrapBudget(
     useLocalBootstrapRadius: bool = True,
     validMask: np.ndarray | None = None,
     minThreshold: float | None = None,
+    nullCenter: float | None = None,
+    nullScale: float | None = None,
     returnDetails: bool = False,
 ) -> float | tuple[float, dict[str, Any]]:
-    scores = np.asarray(scoreTrack, dtype=np.float64)
-    if scores.ndim != 1:
+    """Estimate excess right-tail locus budget against a central-bulk Gaussian empirical null.
+
+    Uses optional pre-fitted genome-wide `(nullCenter, nullScale)` when provided or fits
+    them on the valid loci of `scoreTrack`, subtracts the exact Gaussian right-tail null
+    occupancy from the observed exceedance rate, and scales counts by the tail ESS.
+    """
+    scoresVec = np.asarray(scoreTrack, dtype=np.float64)
+    if scoresVec.ndim != 1:
         raise ValueError("`scoreTrack` must be one-dimensional")
-    if scores.size == 0:
+    if scoresVec.size == 0:
         raise ValueError("`scoreTrack` must be non-empty")
-    if np.any(~np.isfinite(scores)):
+    if np.any(~np.isfinite(scoresVec)):
         raise ValueError("`scoreTrack` values must be finite")
     if isinstance(bootstrapBlockLength, (bool, np.bool_)) or not isinstance(
         bootstrapBlockLength,
@@ -503,41 +691,61 @@ def estimateStationaryBootstrapBudget(
         if not np.isfinite(minThresholdValue):
             raise ValueError("`minThreshold` must be finite")
 
+    if (nullCenter is None) != (nullScale is None):
+        raise ValueError(
+            "`nullCenter` and `nullScale` must both be provided or both omitted"
+        )
+    providedCenter: float | None = None
+    providedScale: float | None = None
+    if nullCenter is not None and nullScale is not None:
+        if isinstance(nullCenter, (bool, np.bool_)) or not isinstance(
+            nullCenter,
+            (int, float, np.integer, np.floating),
+        ):
+            raise ValueError("`nullCenter` must be a finite number")
+        providedCenter = float(nullCenter)
+        if not np.isfinite(providedCenter):
+            raise ValueError("`nullCenter` must be finite")
+        if isinstance(nullScale, (bool, np.bool_)) or not isinstance(
+            nullScale,
+            (int, float, np.integer, np.floating),
+        ):
+            raise ValueError("`nullScale` must be a positive finite number")
+        providedScale = float(nullScale)
+        if not np.isfinite(providedScale) or providedScale <= 0.0:
+            raise ValueError("`nullScale` must be a positive finite number")
+
     validMaskVec: np.ndarray | None = None
     if validMask is not None:
         validMaskVec = np.asarray(validMask, dtype=bool)
-        if validMaskVec.shape != scores.shape:
+        if validMaskVec.shape != scoresVec.shape:
             raise ValueError("`validMask` must have the same shape as `scoreTrack`")
 
-    nTotal = int(scores.size)
+    nTotal = int(scoresVec.size)
     nValid = int(np.count_nonzero(validMaskVec)) if validMaskVec is not None else nTotal
     useValidMask = validMaskVec is not None and nValid >= 64
-    fitScoresVec = scores[validMaskVec] if useValidMask else scores
+    fitScoresVec = scoresVec[validMaskVec] if useValidMask else scoresVec
     validFraction = float(nValid / nTotal) if useValidMask else 1.0
 
-    nullCenter, nullScale = _estimateStationaryNull(fitScoresVec)
-    template, templateMetadata = _prepareStationaryNullTemplate(
-        fitScoresVec,
-        nullCenter,
-    )
-    tailAlpha = float(stats.norm.sf(thresholdZValue))
-    thresholdQuantile = float(stats.norm.cdf(thresholdZValue))
-    thresholdOffset = float(
-        max(
-            np.quantile(
-                template,
-                thresholdQuantile,
-                method="interpolated_inverted_cdf",
-            ),
-            0.0,
+    nullMeta: dict[str, Any] | None = None
+    if providedCenter is not None and providedScale is not None:
+        resolvedNullCenter = providedCenter
+        resolvedNullScale = providedScale
+        nullSource = "provided"
+    else:
+        resolvedNullCenter, resolvedNullScale, nullMeta = estimateGaussianEmpiricalNull(
+            fitScoresVec
         )
-    )
-    threshold = float(nullCenter + thresholdOffset)
+        nullSource = "local"
+
+    tailAlpha = float(stats.norm.sf(thresholdZValue))
+    thresholdOffset = float(thresholdZValue * resolvedNullScale)
+    threshold = float(resolvedNullCenter + thresholdOffset)
     if minThresholdValue is not None and threshold < minThresholdValue:
         threshold = float(minThresholdValue)
-    effectiveOffset = float(threshold - nullCenter)
-    tailTrack = fitScoresVec > threshold
-    trackTailOccupancy = float(np.mean(tailTrack))
+    effectiveOffset = float(threshold - resolvedNullCenter)
+    tailTrackVec = fitScoresVec > threshold
+    trackTailOccupancy = float(np.mean(tailTrackVec))
 
     useLocalRadius = bool(useLocalBootstrapRadius)
     maxLocalRadiusIntervals = int(1_000_000 // stepBPValue) if useLocalRadius else -1
@@ -558,30 +766,17 @@ def estimateStationaryBootstrapBudget(
     else:
         localRadiusIntervals = None
 
-    rng = np.random.default_rng(randomSeedValue)
-    nullOccupancies = np.empty(numBootstrapValue, dtype=np.float64)
-    for drawIndex in range(numBootstrapValue):
-        draw = np.asarray(
-            _wls.stationaryNullBootstrapDraw(
-                template,
-                blockLength,
-                rng,
-                maxLocalRadiusIntervals,
-            ),
-            dtype=np.float64,
-        )
-        nullOccupancies[drawIndex] = float(np.mean(draw > effectiveOffset))
-
-    nullTailOccupancy = float(np.mean(nullOccupancies))
-    nullTailOccupancySD = float(np.std(nullOccupancies, ddof=1))
-    nullTailMCSE = float(nullTailOccupancySD / np.sqrt(float(numBootstrapValue)))
+    # exact Gaussian right-tail occupancy with pi0=1 stays unbiased on autocorrelated null tracks
+    nullTailOccupancy = float(stats.norm.sf(effectiveOffset / resolvedNullScale))
+    nullTailOccupancySD = 0.0
+    nullTailMCSE = 0.0
     signedTailExcess = float(trackTailOccupancy - nullTailOccupancy)
     budgetFraction = float(max(signedTailExcess, 0.0))
 
     essMaxLag = int(min(fitScoresVec.size - 1, blockLength))
     effectiveTotalCount, autocorrelationTime, essLagsUsed = (
         _estimate_effective_sample_size(
-            tailTrack.astype(np.float64),
+            tailTrackVec.astype(np.float64),
             max_lag=essMaxLag,
         )
     )
@@ -591,7 +786,8 @@ def estimateStationaryBootstrapBudget(
         return budgetFraction
 
     details: dict[str, Any] = {
-        "bootstrapMethod": "stationary_bootstrap",
+        "bootstrapMethod": "gaussian_empirical_null",
+        "nullSource": nullSource,
         "bootstrapBlockLength": int(blockLength),
         "numBootstrap": int(numBootstrapValue),
         "randomSeed": int(randomSeedValue),
@@ -600,9 +796,8 @@ def estimateStationaryBootstrapBudget(
         "localRadiusLimitBP": 1_000_000,
         "maxLocalRadiusIntervals": int(maxLocalRadiusIntervals),
         "localRadiusIntervals": localRadiusIntervals,
-        "nullCenter": float(nullCenter),
-        "nullScale": float(nullScale),
-        **templateMetadata,
+        "nullCenter": float(resolvedNullCenter),
+        "nullScale": float(resolvedNullScale),
         "thresholdZ": float(thresholdZValue),
         "tailAlpha": float(tailAlpha),
         "thresholdOffset": float(thresholdOffset),
@@ -623,6 +818,10 @@ def estimateStationaryBootstrapBudget(
         "numLoci": int(nTotal),
         "numValidLoci": int(fitScoresVec.size),
     }
+    if nullMeta is not None:
+        details["nullScaleMedian"] = float(nullMeta["nullScaleMedian"])
+        details["nullScaleQ75"] = float(nullMeta["nullScaleQ75"])
+        details["nullPi0"] = float(nullMeta["pi0"])
     return budgetFraction, details
 
 
@@ -660,7 +859,7 @@ def fit_beta_prior_mle(
         pooled_rate * (1.0 - pooled_rate) * np.mean(1.0 / np.maximum(totals_, 1.0))
     )
     if observed_raw_rate_var <= theoretical_min_raw_rate_var + 1.0e-12:
-        boundary_strength = float(max(1.0e12, 100.0 * np.max(totals_)))
+        boundary_strength = float(min(max(1.0e5, 100.0 * np.max(totals_)), 1.0e6))
         return (
             pooled_rate * boundary_strength,
             (1.0 - pooled_rate) * boundary_strength,
@@ -688,6 +887,7 @@ def fit_beta_prior_mle(
         objective,
         init,
         method="L-BFGS-B",
+        bounds=[(-12.0, 12.0), (-12.0, 12.0)],
     )
     if not result.success:
         logger.warning(
