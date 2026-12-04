@@ -1,66 +1,67 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-r"""
-==========================================================================
-ROCCO: [R]obust [O]pen [C]hromatin Detection via [C]onvex [O]ptimization
-==========================================================================
-
-Run ROCCO on BAM or bigWig files.
-"""
+"""ROCCO consensus peak calling pipeline and YAML-driven CLI."""
 
 from __future__ import annotations
 
 import argparse
-import copy
-import json
+from collections.abc import Iterator, Mapping, Sequence
 import logging
-import multiprocessing as mp
 import os
+from pathlib import Path
+from pprint import pformat
 import sys
 import tempfile
+from typing import Any
 import uuid
-from collections.abc import Iterator, Mapping
-from pprint import pformat
 
 import numpy as np
 import scipy.stats as stats
 
-from rocco.constants import GENOME_DICT
+from rocco._version import __version__
+from rocco.config import (
+    PeakConfig,
+    RoccoConfig,
+    applyConfigOverrides,
+    loadConfig,
+    resolveConfig,
+)
+from rocco.dependence import choose_dependence_span
 from rocco.dp import solve_chrom_exact
 from rocco.inference import (
     estimateStationaryBootstrapBudget,
     estimate_empirical_bayes_budgets,
     score_loci_wls,
 )
-from rocco.dependence import choose_dependence_span
-from rocco._version import __version__
 from rocco.readtracks import (
-    generate_chrom_matrix,
-    get_chroms_and_sizes,
-    get_track_type,
+    buildNormalization,
+    openCcountsReader,
+    readChromosomeTrack,
 )
 import rocco.scores as posthoc_scores
 
+
 logger = logging.getLogger(__name__)
-_CHROM_SOLVE_PROCESS_STATE: dict | None = None
+_CHROM_SOLVE_PROCESS_STATE: dict[str, Any] | None = None
+_CLI_HELP_HINT = "Run `rocco --help` for usage."
 
 
 class _SpoolMatrixMapping(Mapping[str, np.ndarray]):
-    def __init__(self, matrix_paths: dict[str, str]):
-        self._matrix_paths = dict(matrix_paths)
+    def __init__(self, matrixPaths: dict[str, str]):
+        self._matrixPaths = dict(matrixPaths)
 
     def __getitem__(self, chromosome: str) -> np.ndarray:
         return np.load(
-            self._matrix_paths[chromosome],
+            self._matrixPaths[chromosome],
             mmap_mode="r",
             allow_pickle=False,
         )
 
     def __iter__(self) -> Iterator[str]:
-        return iter(self._matrix_paths)
+        return iter(self._matrixPaths)
 
     def __len__(self) -> int:
-        return len(self._matrix_paths)
+        return len(self._matrixPaths)
 
 
 def _read_bed_records(
@@ -100,12 +101,11 @@ def _merge_bed_records(
             prev[2] = max(int(prev[2]), int(end))
             continue
         merged.append([chrom, int(start), int(end)])
-    merged_records = [
+    return [
         (str(chrom), int(start), int(end))
         for chrom, start, end in merged
         if min_length_bp is None or (int(end) - int(start)) >= int(min_length_bp)
     ]
-    return merged_records
 
 
 def _write_bed_records(
@@ -113,6 +113,7 @@ def _write_bed_records(
     output_file: str,
     name_features: bool = False,
 ) -> str:
+    Path(output_file).parent.mkdir(parents=True, exist_ok=True)
     with open(output_file, "w", encoding="utf-8") as handle:
         for chrom, start, end in records:
             if name_features:
@@ -124,31 +125,17 @@ def _write_bed_records(
 
 
 def chrom_solution_to_bed(
-    chromosome,
-    intervals,
-    solution,
-    ID=None,
-    check_gaps_intervals=True,
-    min_length_bp=None,
+    chromosome: str,
+    intervals: np.ndarray,
+    solution: np.ndarray,
+    ID: str | None = None,
+    check_gaps_intervals: bool = True,
+    min_length_bp: int | None = None,
+    output_dir: str | Path | None = None,
+    chrom_end_bp: int | None = None,
+    step_bp: int | None = None,
 ) -> str:
-    r"""Convert the ROCCO-generated vector of decision variables for a given chromosome to a BED file
-
-    :param chromosome: Chromosome name
-    :type chromosome: str
-    :param intervals: Intervals for the chromosome
-    :type intervals: np.ndarray
-    :param solution: Solution vector for the chromosome
-    :type solution: np.ndarray
-    :param ID: Unique identifier for the solution
-    :type ID: str
-    :param check_gaps_intervals: Check if intervals are contiguous and fixed width
-    :type check_gaps_intervals: bool
-    :param min_length_bp: Minimum length of a region to be included in the output BED file
-    :type min_length_bp: int
-    :return: Output BED file
-    :rtype: str
-
-    """
+    """Convert a per-chromosome binary DP solution vector into a merged BED file."""
     if len(intervals) != len(solution):
         raise ValueError(
             f"Intervals and solution must have the same length at the pre-merge stage: {len(intervals)} != {len(solution)}"
@@ -156,21 +143,29 @@ def chrom_solution_to_bed(
 
     if check_gaps_intervals:
         if len(set(np.diff(intervals))) > 1:
-            raise ValueError(f"Intervals must be contiguous: {set(np.diff(intervals))}")
-    step_ = int(intervals[1] - intervals[0]) if len(intervals) > 1 else 1
-    if ID is None:
-        output_file = f"rocco_{chromosome}.bed"
+            raise ValueError(
+                f"Intervals must be contiguous: {set(np.diff(intervals))}"
+            )
+    if step_bp is not None:
+        step_ = int(step_bp)
     else:
-        output_file = f"rocco_{ID}_{chromosome}.bed"
+        step_ = int(intervals[1] - intervals[0]) if len(intervals) > 1 else 1
+    filename = (
+        f"rocco_{chromosome}.bed" if ID is None else f"rocco_{ID}_{chromosome}.bed"
+    )
+    output_file = (
+        str(Path(output_dir) / filename) if output_dir is not None else filename
+    )
 
     selected_records: list[tuple[str, int, int]] = []
     for i in range(len(intervals)):
-        # At this point, solutions should be binary. Keep a 0.50 cutoff
-        # here so tied or float-valued solutions still behave sensibly.
         if solution[i] > 0.50:
-            selected_records.append(
-                (str(chromosome), int(intervals[i]), int(intervals[i] + step_))
-            )
+            start_bp = int(intervals[i])
+            end_bp = start_bp + step_
+            if chrom_end_bp is not None:
+                end_bp = min(end_bp, int(chrom_end_bp))
+            if end_bp > start_bp:
+                selected_records.append((str(chromosome), start_bp, end_bp))
     merged_records = _merge_bed_records(
         selected_records,
         min_length_bp=min_length_bp,
@@ -179,43 +174,27 @@ def chrom_solution_to_bed(
 
 
 def combine_chrom_results(
-    chrom_bed_files: list,
+    chrom_bed_files: list[str],
     output_file: str,
     name_features: bool = False,
 ) -> str:
-    r"""Combine the results from individual chromosome solutions into a single BED file after running
-    ROCCO on each chromosome
-
-    :param chrom_bed_files: List of BED files for each chromosome
-    :type chrom_bed_files: list
-    :param output_file: Output BED file
-    :type output_file: str
-    :param name_features: Name the features in the output BED file
-    :type name_features: bool
-    :return: Output BED file
-    :rtype: str
-
-    """
+    """Merge individual chromosome BED outputs into a single sorted BED file."""
     printed_colct_msg = False
 
     if os.path.exists(output_file):
-        logger.info(f"Removing existing output file: {output_file}")
+        logger.info("Removing existing output file: %s", output_file)
         try:
             os.remove(output_file)
-        except:
-            logger.info(f"Could not remove existing output file: {output_file}.")
+        except OSError:
+            logger.info("Could not remove existing output file: %s", output_file)
     combined_records: list[tuple[str, int, int]] = []
     for chrom_bed_file in chrom_bed_files:
         if not os.path.exists(chrom_bed_file):
             raise FileNotFoundError(f"File does not exist: {chrom_bed_file}")
-        try:
-            chrom_records, saw_extra_columns = _read_bed_records(chrom_bed_file)
-        except Exception as e:
-            logger.info(f"Could not read BED file: {chrom_bed_file}\n{e}\n")
-            raise
+        chrom_records, saw_extra_columns = _read_bed_records(chrom_bed_file)
         if saw_extra_columns and not printed_colct_msg:
             logger.info(
-                "More than 3 columns detected in the input BED files. Extra columns will be ignored."
+                "More than 3 columns detected in the input BED files; extra columns will be ignored"
             )
             printed_colct_msg = True
         combined_records.extend(chrom_records)
@@ -228,666 +207,92 @@ def combine_chrom_results(
 
 
 def score_central_tendency_chrom(
-    chrom_matrix,
-    method="quantile",
-    quantile=0.50,
-    tprop=0.05,
-    power=1.0,
+    chrom_matrix: np.ndarray,
+    method: str = "quantile",
+    quantile: float = 0.50,
+    tprop: float = 0.05,
+    power: float = 1.0,
 ) -> np.ndarray:
-    r"""Return a column-wise location summary across samples."""
-    chrom_matrix = np.asarray(chrom_matrix, dtype=float)
-    if chrom_matrix.ndim != 2:
+    """Compute a column-wise location summary across pre-scored tracks."""
+    chromMat = np.asarray(chrom_matrix, dtype=float)
+    if chromMat.ndim != 2:
         raise ValueError("`chrom_matrix` must be a 2D array.")
-    if chrom_matrix.shape[0] == 1:
-        return np.power(chrom_matrix[0, :], power)
+    if chromMat.shape[0] == 1:
+        return np.power(chromMat[0, :], power)
 
-    central_tendency = None
-
+    centralVec = None
     if method == "quantile":
         if not 0.0 <= quantile <= 1.0:
-            logger.warning("`quantile` must be in [0, 1]. Using the median instead.")
+            logger.warning("`quantile` must be in [0, 1]; using median instead")
             quantile = 0.50
         if quantile == 0.50:
-            central_tendency = np.nanmedian(chrom_matrix, axis=0)
+            centralVec = np.nanmedian(chromMat, axis=0)
         else:
-            central_tendency = np.nanquantile(
-                chrom_matrix,
+            centralVec = np.nanquantile(
+                chromMat,
                 quantile,
                 axis=0,
                 method="nearest",
             )
     elif method == "tmean":
-        # Trim each column to :math:`[q_{\alpha}, q_{1-\alpha}]` before averaging.
-        lower_limit = np.quantile(
-            chrom_matrix,
-            tprop,
-            axis=0,
-            method="nearest",
-        )
-        upper_limit = np.quantile(
-            chrom_matrix,
-            1.0 - tprop,
-            axis=0,
-            method="nearest",
-        )
-        central_tendency = np.array(
+        lowerVec = np.quantile(chromMat, tprop, axis=0, method="nearest")
+        upperVec = np.quantile(chromMat, 1.0 - tprop, axis=0, method="nearest")
+        centralVec = np.array(
             [
                 stats.tmean(
-                    chrom_matrix[:, idx],
-                    limits=(lower_limit[idx], upper_limit[idx]),
+                    chromMat[:, idx],
+                    limits=(lowerVec[idx], upperVec[idx]),
                     inclusive=(True, True),
                 )
-                for idx in range(chrom_matrix.shape[1])
+                for idx in range(chromMat.shape[1])
             ],
             dtype=float,
         )
     elif method == "mean":
-        central_tendency = np.mean(chrom_matrix, axis=0)
+        centralVec = np.mean(chromMat, axis=0)
 
-    if central_tendency is None:
+    if centralVec is None:
         raise ValueError(f"Central tendency method not recognized: {method}")
 
-    return np.power(central_tendency, power)
+    return np.power(centralVec, power)
 
 
 def cscores_quantiles(
     chrom_scores: np.ndarray,
-    quantiles: np.ndarray = None,
-    add_newlines=True,
+    quantiles: np.ndarray | None = None,
+    add_newlines: bool = True,
 ) -> str:
-    """Return a formatted string of quantiles for a locus-score array.
-
-    :param chrom_scores: locus scores (float) for a given chromosome
-    :type chrom_scores: np.ndarray
-    :param quantiles: array of quantiles in [0.0,1.0] to compute.
-    :type quantiles: np.ndarray, optional
-    :return: pformatted string of quantiles
-    :rtype: str
-    """
+    """Return a formatted summary string of locus-score quantiles."""
     if quantiles is None:
         quantiles = np.array(
-            [
-                0.0,
-                0.01,
-                0.05,
-                0.25,
-                0.50,
-                0.75,
-                0.95,
-                0.975,
-                0.99,
-                1.0,
-            ]
+            [0.0, 0.01, 0.05, 0.25, 0.50, 0.75, 0.95, 0.975, 0.99, 1.0]
         )
-    formatted_string = pformat(
+    formatted = pformat(
         {
-            f"Quantile={q}": round(np.quantile(chrom_scores, q=q, method="higher"), 4)
+            f"Quantile={q}": round(
+                float(np.quantile(chrom_scores, q=q, method="higher")), 4
+            )
             for q in quantiles
         }
     )
     if add_newlines:
-        return f"\n{formatted_string}\n"
-    return f"{formatted_string}"
-
-
-def json_config(config_path):
-    with open(config_path, "r") as json_file:
-        return json.load(json_file)
-
-
-def resolve_config(args):
-    """Resolve command-line arguments with a JSON configuration file
-
-    :param args: Command-line arguments obtained with `argparse`
-    :type args: dict
-    :return: Resolved command-line arguments
-    :rtype: dict
-
-    .. note::
-
-        * Modifies/overrides command-line arguments specified explicitly in the JSON file
-        * For boolean arguments, use `true` or `false` in the JSON file rather than `True` or `False`
-
-    **Example JSON config file**
-
-    .. code-block:: json
-
-        {
-            "input_files": ["sample1.bam", "sample2.bam"],
-            "output": "rocco_peaks_output.bed",
-            "genome": "hg38",
-            "chroms": ["chr21", "chr22"],
-            "int_tol": 0.01,
-            "verbose": true
-        }
-
-    Can then run `rocco --config config.json [...]`.
-    """
-
-    args_ = copy.deepcopy(args)
-    if args_["config"] is None or not os.path.exists(args_["config"]):
-        return args_
-
-    for key, value in json_config(args_["config"]).items():
-        if key in args_:
-            args_[key] = value
-            logger.info(f"Setting {key}={value} per {args_['config']}")
-    return args_
-
-
-def _build_parser() -> argparse.ArgumentParser:
-    epilog_cli_help = (
-        "\nGitHub (Homepage): <https://github.com/nolan-h-hamilton/ROCCO/>\n"
-        "Paper: <https://doi.org/10.1093/bioinformatics/btad725>\n"
-    )
-    parser = argparse.ArgumentParser(
-        description="ROCCO Consensus Peak Detection Algorithm for Multisample HTS Datasets",
-        add_help=True,
-        allow_abbrev=False,
-        formatter_class=argparse.RawTextHelpFormatter,
-        epilog=epilog_cli_help,
-    )
-    parser.add_argument(
-        "--input_files",
-        "-i",
-        nargs="+",
-        help="BAM alignment files or pre-scored bigWig tracks corresponding to samples",
-    )
-    parser.add_argument(
-        "--version",
-        action="version",
-        version=f"rocco {__version__}",
-    )
-    parser.add_argument(
-        "--output",
-        "-o",
-        type=str,
-        default=f"rocco_peaks_output_{str(int(uuid.uuid4().hex[:5], base=16))}.bed",
-    )
-    parser.add_argument(
-        "--genome",
-        "-g",
-        default=None,
-        help="Genome assembly. Invoking this argument with a supported assembly (hg38, hg19, mm10, mm39, dm6) will use default `--chrom_sizes_file` and `--effective_genome_size` values specific to that assembly. If this argument is not invoked, you can supply those arguments manually.",
-    )
-    parser.add_argument(
-        "--chrom_sizes_file",
-        "-s",
-        default=None,
-        help="Chromosome sizes file. Required if genome is not specified",
-    )
-    parser.add_argument(
-        "--effective_genome_size",
-        type=int,
-        default=None,
-        help="Effective genome size. Required if genome is not specified and using RPGC normalization",
-    )
-    parser.add_argument(
-        "--chroms",
-        nargs="+",
-        type=str,
-        default=[],
-        help="Chromosomes to process. If not specified, all chromosomes will be processed",
-    )
-    parser.add_argument(
-        "--skip_chroms",
-        nargs="+",
-        type=str,
-        default=[],
-        help="Chromosomes to skip altogether -- peaks in these chromosomes are effectively omitted",
-    )
-    parser.add_argument(
-        "-v",
-        "--verbose",
-        dest="verbose",
-        action="store_true",
-        help="Invoke for verbose output",
-    )
-
-    parser.add_argument(
-        "--budget",
-        type=float,
-        default=None,
-        help="Upper bounds the proportion of the genome that can be selected as open chromatin.",
-    )
-    parser.add_argument(
-        "--budget_bootstrap_draws",
-        type=int,
-        default=64,
-        help="Number of stationary bootstrap draws used for each budget block.",
-    )
-    parser.add_argument(
-        "--budget_threshold_z",
-        type=float,
-        default=2.0,
-        help="One-sided standardized threshold used for budget estimation.",
-    )
-    parser.add_argument(
-        "--budget_bootstrap_seed",
-        type=int,
-        default=42,
-        help="Seed used to derive independent stationary bootstrap streams.",
-    )
-    parser.add_argument(
-        "--no_local_bootstrap_radius",
-        action="store_true",
-        default=False,
-        help="Disable the local radius limit for stationary bootstrap blocks.",
-    )
-    parser.add_argument(
-        "--num_null_blocks",
-        type=int,
-        default=4,
-        help="Number of contiguous blocks used for budget initialization. A value of 1 uses chromosome-wide budgets.",
-    )
-    parser.add_argument(
-        "--scale_chrom_budgets",
-        type=float,
-        default=1.0,
-        help="This constant scales each chromosome-specific budget.",
-    )
-    parser.add_argument(
-        "--budget_posterior_quantile",
-        type=float,
-        default=0.1,
-        help="Lower beta-posterior quantile used to summarize EB chromosome budgets. Smaller values are more conservative.",
-    )
-    parser.add_argument(
-        "--gamma",
-        type=float,
-        default=1.0,
-        help="Boundary penalty used by the exact DP.",
-    )
-    parser.add_argument(
-        "--threads",
-        type=int,
-        default=-1,
-        help="Number of threads to use. Default is -1 (use available cores)",
-    )
-    parser.add_argument(
-        "--low_memory",
-        action="store_true",
-        default=False,
-        help="Use less memory by keeping large temporary matrices in single precision and using fewer processes automatically.",
-    )
-    parser.add_argument(
-        "--selection_penalty",
-        type=float,
-        default=None,
-        help="Direct penalty on selected loci. If supplied, `--budget` is ignored.",
-    )
-
-    parser.add_argument(
-        "--score_lower_bound_z",
-        type=float,
-        default=2.0,
-        help="Direct floor subtracted from the moderated standardized score when `--score_min_effect` is not supplied.",
-    )
-    parser.add_argument(
-        "--broad_score_lower_bound_z",
-        type=float,
-        default=1.0,
-        help="Weaker score floor used to build broad peak parents.",
-    )
-    parser.add_argument(
-        "--score_prior_df",
-        type=float,
-        default=10.0,
-        help="Prior degrees of freedom for EB variance shrinkage.",
-    )
-    parser.add_argument(
-        "--score_min_effect",
-        type=float,
-        default=None,
-        help="Optional minimum effect on the log2(1+x) scale used in the optimization score. If omitted, ROCCO optimizes the moderated standardized score shifted by `--score_lower_bound_z`.",
-    )
-    parser.add_argument(
-        "--score_precision_floor_ratio",
-        type=float,
-        default=0.01,
-        help="Lower bound on moderated variance as a fraction of the prior variance before computing standard errors.",
-    )
-
-    parser.add_argument(
-        "--step",
-        "-w",
-        type=int,
-        default=100,
-        help="Bin width used for BAM inputs. Ignored for bigWig inputs, which use their native binning scheme.",
-    )
-    parser.add_argument(
-        "--norm_method",
-        default="RPGC",
-        choices=["RPGC", "CPM", "RPKM", "BPM"],
-        help="Normalization method for BAM inputs. Default is RPGC (Reads Per Genomic Content), for which the `--effective_genome_size` argument is required (default EGS values supplied automatically for supported genomes).",
-    )
-    parser.add_argument(
-        "--min_mapping_score",
-        type=int,
-        default=20,
-        help="Equivalent to samtools view -q.",
-    )
-    parser.add_argument(
-        "--flag_include",
-        type=int,
-        default=-1,
-        help="Equivalent to samtools view -f.",
-    )
-    parser.add_argument(
-        "--flag_exclude",
-        type=int,
-        default=3844,
-        help="Equivalent to samtools view -F.",
-    )
-    parser.add_argument(
-        "--extend_reads",
-        type=int,
-        default=-1,
-        help="If < 0, reads are not extended. If 0, fragment length is estimated from the alignments. If > 0, reads are extended by that number of base pairs.",
-    )
-    parser.add_argument(
-        "--center_reads",
-        action="store_true",
-        help="Center reads at the midpoint of the fragment length.",
-    )
-    parser.add_argument(
-        "--ignore_for_norm",
-        nargs="*",
-        default=None,
-        help="Chromosomes to ignore for normalization. Invoke without values to ignore none.",
-    )
-    parser.add_argument(
-        "--scale_factor",
-        type=float,
-        default=1.0,
-        help="Scale factor applied after normalization.",
-    )
-    parser.add_argument("--round_digits", type=int, default=5)
-
-    parser.add_argument("--min_length_bp", type=int, default=None)
-    parser.add_argument("--config", type=str, default=None)
-    parser.add_argument(
-        "--peak_mode",
-        choices=["narrow", "broad", "both"],
-        default=None,
-    )
-    parser.add_argument("--min_peak_score", type=float, default=0.1)
-    parser.add_argument("--broad_max_gap_bp", type=int, default=None)
-    parser.add_argument("--broad_min_peak_bp", type=int, default=1000)
-    parser.add_argument("--window_bp", type=int, default=50000)
-    parser.add_argument("--window_count", type=int, default=256)
-    parser.add_argument("--working_quantile", type=float, default=0.95)
-    parser.add_argument("--bootstrap_draws", type=int, default=500)
-    parser.add_argument(
-        "--ecdf_samples",
-        type=int,
-        default=250,
-        help="Number of background regions sampled for each representative length bin in the empirical null.",
-    )
-    parser.add_argument("--ecdf_seed", type=int, default=42)
-    parser.add_argument(
-        "--ecdf_proc",
-        type=int,
-        default=None,
-        dest="ecdf_proc",
-        help="Number of processes used to fit the binned empirical null for peak sidecars.",
-    )
-    return parser
-
-
-def _prepare_args(parser: argparse.ArgumentParser) -> dict:
-    args = vars(parser.parse_args())
-    args = resolve_config(args)
-    if (
-        len(sys.argv) == 1
-        or args["input_files"] is None
-        or len(args["input_files"]) == 0
-    ):
-        parser.print_help(sys.stdout)
-        sys.exit(0)
-
-    if args["norm_method"] not in {"RPGC", "CPM", "RPKM", "BPM"}:
-        raise ValueError(
-            f"`--norm_method` must be one of RPGC, CPM, RPKM, or BPM, not `{args['norm_method']}`"
-        )
-    if args["low_memory"]:
-        if int(args["threads"]) <= 0:
-            total_cores = max(1, os.cpu_count() or 1)
-            args["threads"] = int(min(4, max(1, total_cores // 4)))
-
-    args["budget_bootstrap_draws"] = int(args["budget_bootstrap_draws"])
-    if args["budget_bootstrap_draws"] < 8:
-        raise ValueError("`--budget_bootstrap_draws` must be at least 8")
-    args["budget_threshold_z"] = float(args["budget_threshold_z"])
-    if not np.isfinite(args["budget_threshold_z"]) or args["budget_threshold_z"] < 0.0:
-        raise ValueError("`--budget_threshold_z` must be finite and non-negative")
-    args["budget_bootstrap_seed"] = int(args["budget_bootstrap_seed"])
-    if args["budget_bootstrap_seed"] < 0:
-        raise ValueError("`--budget_bootstrap_seed` must be non-negative")
-    if not isinstance(args["no_local_bootstrap_radius"], bool):
-        raise ValueError("`--no_local_bootstrap_radius` must be boolean")
-
-    args["num_null_blocks"] = int(args["num_null_blocks"])
-    if args["num_null_blocks"] <= 0:
-        raise ValueError("`--num_null_blocks` must be positive")
-
-    if args["genome"] is not None:
-        if args["genome"] not in GENOME_DICT:
-            raise ValueError(
-                f"Genome not found: {args['genome']}. Available genomes: {list(GENOME_DICT.keys())}"
-            )
-        if args["effective_genome_size"] is None:
-            args["effective_genome_size"] = GENOME_DICT[args["genome"]][
-                "effective_genome_size"
-            ]
-        if args["chrom_sizes_file"] is None:
-            args["chrom_sizes_file"] = GENOME_DICT[args["genome"]]["sizes_file"]
-
-    input_types = {get_track_type(file_) for file_ in args["input_files"]}
-    if len(input_types) != 1:
-        raise ValueError("All input files must share the same type.")
-    args["input_track_type"] = next(iter(input_types))
-    if not np.isfinite(float(args["gamma"])) or float(args["gamma"]) < 0.0:
-        raise ValueError("`--gamma` must be finite and non-negative")
-    if (
-        not np.isfinite(float(args["score_lower_bound_z"]))
-        or float(args["score_lower_bound_z"]) < 0.0
-    ):
-        raise ValueError("`--score_lower_bound_z` must be finite and non-negative")
-    if (
-        not np.isfinite(float(args["broad_score_lower_bound_z"]))
-        or float(args["broad_score_lower_bound_z"]) < 0.0
-    ):
-        raise ValueError(
-            "`--broad_score_lower_bound_z` must be finite and non-negative"
-        )
-    if args["peak_mode"] in {"broad", "both"} and float(
-        args["broad_score_lower_bound_z"]
-    ) > float(args["score_lower_bound_z"]):
-        raise ValueError(
-            "`--broad_score_lower_bound_z` cannot exceed `--score_lower_bound_z`"
-        )
-    if args["min_peak_score"] is not None and (
-        not np.isfinite(float(args["min_peak_score"]))
-        or float(args["min_peak_score"]) < 0.0
-    ):
-        raise ValueError("`--min_peak_score` must be finite and non-negative")
-    if args["broad_max_gap_bp"] is not None and int(args["broad_max_gap_bp"]) <= 0:
-        raise ValueError("`--broad_max_gap_bp` must be positive")
-    if int(args["broad_min_peak_bp"]) <= 0:
-        raise ValueError("`--broad_min_peak_bp` must be positive")
-    if int(args["window_bp"]) <= 0:
-        raise ValueError("`--window_bp` must be positive")
-    if int(args["window_count"]) < 20:
-        raise ValueError("`--window_count` must be at least 20")
-    if not 0.5 < float(args["working_quantile"]) < 1.0:
-        raise ValueError("`--working_quantile` must be strictly between 0.5 and one")
-    if int(args["bootstrap_draws"]) < 20:
-        raise ValueError("`--bootstrap_draws` must be at least 20")
-    if args["peak_mode"] is not None and args["input_track_type"] != "bam":
-        raise ValueError("`--peak_mode` sidecars require BAM inputs")
-    if (
-        args["peak_mode"] in {"broad", "both"}
-        and args.get("score_min_effect") is not None
-    ):
-        raise ValueError("Broad peak mode requires z-score optimization")
-
-    if args["chrom_sizes_file"] is None:
-        raise ValueError(
-            "A chromosome sizes file must be supplied with `-s/--chrom_sizes_file` when genome defaults are unavailable."
-        )
-    if (
-        args["input_track_type"] == "bam"
-        and args["effective_genome_size"] is None
-        and args["norm_method"] == "RPGC"
-    ):
-        raise ValueError(
-            "`--effective_genome_size` is required when using `--norm_method RPGC` without genome defaults."
-        )
-    return args
-
-
-def _prepare_inputs(args: dict) -> list:
-    signal_inputs = []
-    expected_input_type = args.get("input_track_type", "")
-    for file_ in args["input_files"]:
-        if not os.path.exists(file_):
-            raise FileNotFoundError(f"File not found: {file_}")
-        input_type = get_track_type(file_)
-        if expected_input_type != "" and input_type != expected_input_type:
-            raise ValueError("All input files must share the same type.")
-        signal_inputs.append(file_)
-
-    if args["ignore_for_norm"] is None:
-        args["ignore_for_norm"] = ["chrX", "chrY", "chrM"]
-
-    return signal_inputs
-
-
-def _resolve_chromosomes(args: dict) -> list:
-    chroms_to_process = list(get_chroms_and_sizes(args["chrom_sizes_file"]).keys())
-    if args["chroms"]:
-        chroms_to_process = [
-            chrom for chrom in chroms_to_process if chrom in args["chroms"]
-        ]
-    if args["skip_chroms"]:
-        chroms_to_process = [
-            chrom for chrom in chroms_to_process if chrom not in args["skip_chroms"]
-        ]
-    return chroms_to_process
-
-
-def _resolve_parallel_process_count(
-    item_count: int,
-    thread_limit: int,
-) -> int:
-    total_cores = (
-        max(1, os.cpu_count() or 1)
-        if int(thread_limit) <= 0
-        else max(1, int(thread_limit))
-    )
-    if int(item_count) <= 1 or int(total_cores) <= 1:
-        return 1
-    if "fork" not in mp.get_all_start_methods():
-        return 1
-    # Keep this conservative. The arrays are bigger than the solve.
-    return int(min(int(item_count), int(total_cores), 4))
-
-
-def _cpy_narrowpeak_summit_track(
-    chrom: str,
-    intervals: np.ndarray,
-    effect_mean: np.ndarray,
-) -> str | None:
-    intervals_ = np.asarray(intervals, dtype=np.int64)
-    effect_mean_ = np.asarray(effect_mean, dtype=np.float32)
-    usable = int(min(max(intervals_.shape[0] - 1, 0), effect_mean_.shape[0]))
-    if usable <= 0:
-        return None
-    starts = intervals_[:usable]
-    centers = (
-        intervals_[:usable].astype(np.int64)
-        + intervals_[1 : usable + 1].astype(np.int64)
-    ) // 2
-    fd, summit_track_file = tempfile.mkstemp(
-        prefix=f"rocco_summit_track_{chrom}_",
-        suffix=".npz",
-    )
-    os.close(fd)
-    np.savez(
-        summit_track_file,
-        starts=starts.astype(np.int64, copy=False),
-        centers=centers.astype(np.int64, copy=False),
-        mean=effect_mean_[:usable].astype(np.float32, copy=False),
-    )
-    return summit_track_file
-
-
-def _write_narrowpeak_summit_offsets(
-    peak_file: str,
-    chrom_cache: dict,
-    output_file: str,
-) -> str:
-    records, _ = _read_bed_records(peak_file)
-    loaded_tracks: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-    with open(output_file, "w", encoding="utf-8") as handle:
-        for chrom, start, end in records:
-            peak_name = f"{chrom}_{start}_{end}"
-            summit_offset = -1
-            chrom_data = chrom_cache.get(chrom, {})
-            summit_track_file = chrom_data.get("summitTrackFile")
-            peak_length = int(end) - int(start)
-            if summit_track_file is not None and peak_length > 0:
-                if chrom not in loaded_tracks:
-                    with np.load(summit_track_file) as summit_track:
-                        loaded_tracks[chrom] = (
-                            np.asarray(summit_track["starts"], dtype=np.int64),
-                            np.asarray(summit_track["centers"], dtype=np.int64),
-                            np.asarray(summit_track["mean"], dtype=np.float64),
-                        )
-                starts, centers, mean_track = loaded_tracks[chrom]
-                left = int(np.searchsorted(starts, int(start), side="left"))
-                right = int(np.searchsorted(starts, int(end), side="left"))
-                if right > left:
-                    local_mean = mean_track[left:right]
-                    if np.any(np.isfinite(local_mean)):
-                        local_idx = int(np.nanargmax(local_mean))
-                        summit_bp = int(centers[left + local_idx])
-                        summit_offset = int(
-                            np.clip(summit_bp - int(start), 0, max(peak_length - 1, 0))
-                        )
-            handle.write(f"{peak_name}\t{summit_offset}\n")
-    return output_file
-
-
-def _cleanup_narrowpeak_tempfiles(chrom_cache: dict):
-    for chrom_data in chrom_cache.values():
-        summit_track_file = chrom_data.pop("summitTrackFile", None)
-        if summit_track_file is None:
-            continue
-        try:
-            os.remove(summit_track_file)
-        except Exception as exc:
-            logger.info(
-                "Could not remove narrowPeak summit temp. file %s\n%s",
-                summit_track_file,
-                exc,
-            )
+        return f"\n{formatted}\n"
+    return formatted
 
 
 def _make_null_blocks(num_loci: int, num_blocks: int) -> list[tuple[int, int]]:
-    num_loci_ = int(num_loci)
-    num_blocks_ = int(num_blocks)
-    if num_loci_ <= 0:
+    numLoci = int(num_loci)
+    numBlocks = int(num_blocks)
+    if numLoci <= 0:
         raise ValueError("`num_loci` must be positive")
-    if num_blocks_ <= 0:
+    if numBlocks <= 0:
         raise ValueError("`num_null_blocks` must be positive")
-    block_count = int(min(num_blocks_, num_loci_))
-    edges = np.linspace(0, num_loci_, block_count + 1, dtype=np.int64)
+    blockCount = int(min(numBlocks, numLoci))
+    edgesVec = np.linspace(0, numLoci, blockCount + 1, dtype=np.int64)
     return [
-        (int(edges[idx]), int(edges[idx + 1]))
-        for idx in range(block_count)
-        if int(edges[idx + 1]) > int(edges[idx])
+        (int(edgesVec[idx]), int(edgesVec[idx + 1]))
+        for idx in range(blockCount)
+        if int(edgesVec[idx + 1]) > int(edgesVec[idx])
     ]
 
 
@@ -897,8 +302,8 @@ def _budget_block_record(
     stopIndex: int,
     chromIntervals: np.ndarray,
     intervalBP: int,
-    budgetMetadata: dict,
-) -> dict:
+    budgetMetadata: dict[str, Any],
+) -> dict[str, Any]:
     return {
         "blockID": int(blockID),
         "startIndex": int(startIndex),
@@ -909,11 +314,11 @@ def _budget_block_record(
     }
 
 
-def _budget_value(chrom_budget) -> float:
+def _budget_value(chrom_budget: Mapping[str, Any]) -> float:
     return float(chrom_budget["posteriorBudgetFraction"])
 
 
-def _solver_budget_blocks(chrom_budget) -> np.ndarray:
+def _solver_budget_blocks(chrom_budget: Mapping[str, Any]) -> np.ndarray:
     return np.asarray(
         [
             (
@@ -927,13 +332,73 @@ def _solver_budget_blocks(chrom_budget) -> np.ndarray:
     )
 
 
+def _compute_narrowpeak_summit_offsets(
+    peaks: str | Path | Sequence[tuple[str, int, int]],
+    chrom_cache: Mapping[str, Mapping[str, Any]],
+) -> dict[str, int]:
+    """Compute narrowPeak summit offsets from WLS effectMean bin centers in memory."""
+    if isinstance(peaks, (str, Path)):
+        records, _ = _read_bed_records(str(peaks))
+    else:
+        records = [(str(c), int(s), int(e)) for c, s, e in peaks]
+
+    loadedMeans: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    offsets: dict[str, int] = {}
+    for chrom, start, end in records:
+        peakName = f"{chrom}_{start}_{end}"
+        summitOffset = -1
+        chromData = chrom_cache.get(chrom, {})
+        peakLength = int(end) - int(start)
+        if peakLength > 0:
+            if chrom not in loadedMeans:
+                effectMean = chromData.get("effectMean")
+                effectMeanPath = chromData.get("effectMeanSpoolPath")
+                intervals = chromData.get("intervals")
+                if effectMean is None and effectMeanPath is not None:
+                    effectMean = np.load(effectMeanPath, mmap_mode="r", allow_pickle=False)
+                if effectMean is not None and intervals is not None:
+                    startsVec = np.asarray(intervals, dtype=np.int64)
+                    meanVec = np.asarray(effectMean, dtype=np.float64)
+                    step = int(
+                        chromData.get(
+                            "intervalBP",
+                            int(startsVec[1] - startsVec[0]) if startsVec.size > 1 else 1,
+                        )
+                    )
+                    endBP = int(
+                        chromData.get(
+                            "endBP",
+                            int(startsVec[-1] + step) if startsVec.size > 0 else 0,
+                        )
+                    )
+                    binEndsVec = np.minimum(startsVec + step, endBP)
+                    centersVec = (startsVec + binEndsVec) // 2
+                    loadedMeans[chrom] = (startsVec, centersVec, meanVec)
+
+            if chrom in loadedMeans:
+                startsVec, centersVec, meanVec = loadedMeans[chrom]
+                left = int(np.searchsorted(startsVec, int(start), side="left"))
+                right = int(np.searchsorted(startsVec, int(end), side="left"))
+                if right > left:
+                    localMeanVec = meanVec[left:right]
+                    if np.any(np.isfinite(localMeanVec)):
+                        localIdx = int(np.nanargmax(localMeanVec))
+                        summitBP = int(centersVec[left + localIdx])
+                        summitOffset = int(
+                            np.clip(summitBP - int(start), 0, max(peakLength - 1, 0))
+                        )
+        offsets[peakName] = summitOffset
+    return offsets
+
+
 def _solve_cached_chromosome(chrom_: str) -> tuple[str, float, dict, np.ndarray, str]:
     state = _CHROM_SOLVE_PROCESS_STATE
     if state is None:
         raise RuntimeError("Chromosome solve state is not initialized")
     chrom_data = state["chrom_cache"][chrom_]
     chrom_gamma = chrom_data["gamma"]
-    if not np.all(np.isfinite(chrom_data["scores"])):
+    raw_scores = np.asarray(chrom_data["scores"], dtype=np.float64)
+    if not np.all(np.isfinite(raw_scores)):
         raise ValueError(f"{chrom_} scores contain non-finite values")
     try:
         chrom_gamma = float(chrom_gamma)
@@ -943,6 +408,14 @@ def _solve_cached_chromosome(chrom_: str) -> tuple[str, float, dict, np.ndarray,
         ) from exc
     if not np.isfinite(chrom_gamma) or chrom_gamma < 0.0:
         raise ValueError(f"{chrom_} gamma must be finite and non-negative")
+
+    # apply post-budget blacklist floor only after estimateStationaryBootstrapBudget
+    solve_scores = raw_scores
+    blacklist_mask = chrom_data.get("blacklistMask")
+    if blacklist_mask is not None and np.any(blacklist_mask):
+        solve_scores = raw_scores.copy()
+        solve_scores[np.asarray(blacklist_mask, dtype=bool)] = -1.0e6
+
     chrom_budget_blocks = None
     if state["selection_penalty"] is None:
         chrom_budget_blocks = _solver_budget_blocks(state["chrom_budgets"][chrom_])
@@ -951,7 +424,7 @@ def _solve_cached_chromosome(chrom_: str) -> tuple[str, float, dict, np.ndarray,
         ):
             raise ValueError(f"{chrom_} block budgets must be finite and non-negative")
     chrom_sol, chrom_obj, chrom_meta = solve_chrom_exact(
-        chrom_data["scores"],
+        solve_scores,
         budget=None,
         budget_blocks=chrom_budget_blocks,
         gamma=chrom_gamma,
@@ -965,272 +438,321 @@ def _solve_cached_chromosome(chrom_: str) -> tuple[str, float, dict, np.ndarray,
         state["run_id"],
         check_gaps_intervals=True,
         min_length_bp=state["min_length_bp"],
+        output_dir=state.get("output_dir"),
+        chrom_end_bp=chrom_data.get("endBP"),
+        step_bp=chrom_data.get("intervalBP"),
     )
     return chrom_, float(chrom_obj), chrom_meta, chrom_sol, chrom_outfile
 
 
 def _build_chrom_cache(
-    chroms_to_process: list,
-    signal_inputs: list,
-    args: dict,
-) -> dict:
-    chrom_cache = {}
-    low_memory = bool(args.get("low_memory", False))
-    with tempfile.TemporaryDirectory(prefix="rocco_dependence_") as spool_dir:
-        for chrom_index, chrom_ in enumerate(chroms_to_process):
-            logger.info("Generating chromosome matrix: %s", chrom_)
-            chrom_intervals, chrom_matrix = generate_chrom_matrix(
-                chrom_,
-                signal_inputs,
-                args["chrom_sizes_file"],
-                args["step"],
-                round_digits=args["round_digits"],
-                effective_genome_size=args["effective_genome_size"],
-                norm_method=args["norm_method"],
-                min_mapping_score=args["min_mapping_score"],
-                flag_include=args["flag_include"],
-                flag_exclude=args["flag_exclude"],
-                extend_reads=args["extend_reads"],
-                center_reads=args["center_reads"],
-                ignore_for_norm=args["ignore_for_norm"],
-                scale_factor=args["scale_factor"],
-                num_processors=args["threads"],
-                low_memory=low_memory,
+    config: RoccoConfig,
+    *,
+    prefixSpoolDir: str | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    genomeCfg = config.genomeParams
+    inputCfg = config.inputParams
+    countingCfg = config.countingParams
+    peakCfg = config.peakParams
+
+    chrom_cache: dict[str, dict[str, Any]] = {}
+    lowMemory = bool(countingCfg.lowMemory)
+    retainRawForPeaks = (
+        inputCfg.trackRole == "counts" and peakCfg.peakMode is not None
+    )
+    retainSummitMean = (
+        inputCfg.trackRole == "counts" and peakCfg.peakMode in {"narrow", "both"}
+    )
+
+    with tempfile.TemporaryDirectory(prefix="rocco_dependence_") as depSpoolDir:
+        with openCcountsReader(config, chromSizes=genomeCfg.chromSizes) as reader:
+            normalization, normMeta = buildNormalization(
+                reader,
+                config,
+                genomeCfg.chromSizes,
+                genomeCfg.blacklistRanges,
+            )
+            logger.info("Normalization: %s", normMeta)
+            readScaleFactor = (
+                float(countingCfg.scaleFactor) if normalization is None else 1.0
             )
 
-            if chrom_intervals is None or chrom_matrix is None:
-                logger.warning("Skipping chromosome %s... no data found.", chrom_)
-                continue
-
-            chrom_intervals = np.asarray(chrom_intervals, dtype=np.int64)
-            chrom_matrix = np.asarray(chrom_matrix)
-            logger.info("Chromosome %s matrix: %s", chrom_, chrom_matrix.shape)
-            if chrom_matrix.ndim != 2 or chrom_matrix.shape[0] != len(signal_inputs):
-                raise ValueError(f"{chrom_} matrix rows must match input tracks")
-            if chrom_matrix.shape[1] != chrom_intervals.size:
-                raise ValueError(f"{chrom_} matrix and coordinates do not align")
-            interval_diffs = np.diff(chrom_intervals)
-            if interval_diffs.size > 0:
-                if np.any(interval_diffs <= 0) or np.unique(interval_diffs).size != 1:
-                    raise ValueError(
-                        f"{chrom_} coordinates must use one fixed bin width"
-                    )
-                interval_bp = int(interval_diffs[0])
-            else:
-                interval_bp = int(args["step"])
-            if interval_bp <= 0:
-                raise ValueError(f"{chrom_} bin width must be positive")
-
-            preparation_meta = {}
-            if args["input_track_type"] == "bigwig":
-                if np.any(np.isinf(chrom_matrix)):
-                    raise ValueError(f"{chrom_} bigWig matrix contains infinite values")
-                if chrom_matrix.shape[0] > 1:
-                    logger.warning(
-                        "Multiple bigWig tracks detected for %s. Region scores use their column median while dependence estimation retains every supplied row.",
-                        chrom_,
-                    )
-                chrom_scores = np.asarray(
-                    score_central_tendency_chrom(
-                        chrom_matrix,
-                        method="quantile",
-                        quantile=0.50,
-                        power=1.0,
-                    ),
-                    dtype=np.float64,
+            for chromIndex, chrom in enumerate(genomeCfg.chromosomes):
+                logger.info("Reading chromosome track: %s", chrom)
+                track = readChromosomeTrack(
+                    reader,
+                    normalization,
+                    chrom,
+                    genomeCfg.chromSizes,
+                    genomeCfg.blacklistRanges,
+                    scaleFactor=readScaleFactor,
+                    lowMemory=lowMemory,
+                    retainRawCounts=retainRawForPeaks,
                 )
-                if not np.all(np.isfinite(chrom_scores)):
-                    raise ValueError(
-                        f"{chrom_} has loci with no supplied bigWig score in any track"
+                if track is None:
+                    logger.warning("Skipping chromosome %s: no data found", chrom)
+                    continue
+
+                chromIntervals = np.asarray(track["intervals"], dtype=np.int64)
+                normMat = np.asarray(track["normMatrix"])
+                blacklistMask = np.asarray(track["blacklistMask"], dtype=bool)
+                intervalBP = int(track["binSizeBP"])
+                endBP = int(track["endBP"])
+                logger.info("Chromosome %s matrix: %s", chrom, normMat.shape)
+
+                if normMat.ndim != 2 or normMat.shape[0] != len(inputCfg.samples):
+                    raise ValueError(f"{chrom} matrix rows must match input tracks")
+                if normMat.shape[1] != chromIntervals.size:
+                    raise ValueError(f"{chrom} matrix and coordinates do not align")
+                if intervalBP <= 0:
+                    raise ValueError(f"{chrom} bin width must be positive")
+
+                if inputCfg.trackRole == "prescored":
+                    if np.any(np.isinf(normMat)):
+                        raise ValueError(f"{chrom} BEDGRAPH matrix contains infinite values")
+                    if normMat.shape[0] > 1:
+                        logger.warning(
+                            "Multiple BEDGRAPH tracks for %s; region scores use column median while dependence estimation retains all rows",
+                            chrom,
+                        )
+                    chromScores = np.asarray(
+                        score_central_tendency_chrom(
+                            normMat,
+                            method="quantile",
+                            quantile=0.50,
+                            power=1.0,
+                        ),
+                        dtype=np.float64,
                     )
-                score_details = {
-                    "mean": chrom_scores.astype(np.float64, copy=False),
-                }
-                dependence_matrix = chrom_matrix
-                preparation_meta = {
-                    "signalPreparation": "asProvided",
-                    "scoringMethod": (
-                        "direct" if chrom_matrix.shape[0] == 1 else "directMedian"
+                    if not np.all(np.isfinite(chromScores)):
+                        raise ValueError(
+                            f"{chrom} has loci with no finite BEDGRAPH score"
+                        )
+                    scoreDetails: dict[str, Any] = {
+                        "mean": chromScores.astype(np.float64, copy=False),
+                    }
+                    dependenceMat = normMat
+                    prepMeta = {
+                        "signalPreparation": "asProvided",
+                        "scoringMethod": (
+                            "direct" if normMat.shape[0] == 1 else "directMedian"
+                        ),
+                    }
+                else:
+                    if not np.all(np.isfinite(normMat)):
+                        raise ValueError(f"{chrom} count matrix contains non-finite values")
+                    # pass linear non-negative normMatrix because score_loci_wls applies log2(1 + x)
+                    linearMat = np.maximum(normMat, 0.0)
+                    chromScores, scoreDetails = score_loci_wls(
+                        linearMat,
+                        interval_bp=intervalBP,
+                        lower_bound_z=peakCfg.scoreLowerBoundZ,
+                        prior_df=peakCfg.scorePriorDF,
+                        min_effect=peakCfg.scoreMinEffect,
+                        precision_floor_ratio=peakCfg.scorePrecisionFloorRatio,
+                        return_details=True,
+                    )
+                    if not np.all(np.isfinite(chromScores)):
+                        raise ValueError(f"{chrom} scores contain non-finite values")
+                    dependenceMat = np.asarray(scoreDetails.pop("centered_matrix"))
+                    if not np.all(np.isfinite(dependenceMat)):
+                        raise ValueError(
+                            f"{chrom} centered matrix contains non-finite values"
+                        )
+                    prepMeta = {
+                        "signalPreparation": "log2p1SavgolOrder0",
+                        "scoringMethod": "WLS",
+                        "centeringMethod": scoreDetails["centeringMethod"],
+                        "centeringWindowBP": int(scoreDetails["centeringWindowBP"]),
+                        "centeringWindowBins": int(scoreDetails["centeringWindowBins"]),
+                    }
+
+                depPath = os.path.join(depSpoolDir, f"matrix_{chromIndex}.npy")
+                np.save(depPath, dependenceMat, allow_pickle=False)
+
+                cacheEntry: dict[str, Any] = {
+                    "intervals": chromIntervals,
+                    "scores": chromScores,
+                    "zScores": scoreDetails.get("z_scores"),
+                    "blacklistMask": blacklistMask,
+                    "gamma": float(peakCfg.gamma),
+                    "intervalBP": int(intervalBP),
+                    "endBP": int(endBP),
+                    "numLoci": int(chromScores.shape[0]),
+                    "sampleMultipliers": np.asarray(
+                        track["sampleMultipliers"], dtype=np.float64
                     ),
-                }
-            else:
-                if not np.all(np.isfinite(chrom_matrix)):
-                    raise ValueError(f"{chrom_} BAM matrix contains non-finite values")
-                chrom_scores, score_details = score_loci_wls(
-                    chrom_matrix,
-                    interval_bp=interval_bp,
-                    lower_bound_z=args["score_lower_bound_z"],
-                    prior_df=args["score_prior_df"],
-                    min_effect=args.get("score_min_effect"),
-                    precision_floor_ratio=args["score_precision_floor_ratio"],
-                    return_details=True,
-                )
-                if not np.all(np.isfinite(chrom_scores)):
-                    raise ValueError(f"{chrom_} scores contain non-finite values")
-                dependence_matrix = np.asarray(score_details.pop("centered_matrix"))
-                if not np.all(np.isfinite(dependence_matrix)):
-                    raise ValueError(
-                        f"{chrom_} centered matrix contains non-finite values"
-                    )
-                preparation_meta = {
-                    "signalPreparation": "log2p1SavgolOrder0",
-                    "scoringMethod": "WLS",
-                    "centeringMethod": score_details["centeringMethod"],
-                    "centeringWindowBP": int(score_details["centeringWindowBP"]),
-                    "centeringWindowBins": int(score_details["centeringWindowBins"]),
+                    "_dependenceMatrixPath": depPath,
+                    **prepMeta,
                 }
 
-            matrix_path = os.path.join(spool_dir, f"matrix_{chrom_index}.npy")
-            np.save(matrix_path, dependence_matrix, allow_pickle=False)
-            chrom_effect_mean = np.asarray(
-                score_details.get("mean", chrom_scores),
-                dtype=np.float64,
-            )
-            chrom_cache[chrom_] = {
-                "intervals": chrom_intervals,
-                "scores": chrom_scores,
-                "effectMean": chrom_effect_mean,
-                "zScores": score_details.get("z_scores"),
-                "gamma": float(args["gamma"]),
-                "intervalBP": int(interval_bp),
-                "numLoci": int(chrom_scores.shape[0]),
-                "_dependenceMatrixPath": matrix_path,
-                **preparation_meta,
-            }
-            score_label = (
-                "direct input scores"
-                if args["input_track_type"] == "bigwig"
-                else "WLS scores"
-            )
-            logger.info(
-                "%s %s:%s", chrom_, score_label, cscores_quantiles(chrom_scores)
-            )
+                if retainSummitMean:
+                    effectMeanVec = np.asarray(
+                        scoreDetails.get("mean", chromScores),
+                        dtype=np.float32,
+                    )
+                    if lowMemory and prefixSpoolDir is not None:
+                        meanPath = os.path.join(
+                            prefixSpoolDir, f"effect_mean_{chromIndex}.npy"
+                        )
+                        np.save(meanPath, effectMeanVec, allow_pickle=False)
+                        cacheEntry["effectMeanSpoolPath"] = meanPath
+                    else:
+                        cacheEntry["effectMean"] = effectMeanVec
+
+                if retainRawForPeaks and track["rawMatrix"] is not None:
+                    prefixMat = posthoc_scores.buildPrefixSum(track["rawMatrix"])
+                    if lowMemory and prefixSpoolDir is not None:
+                        prefixPath = os.path.join(
+                            prefixSpoolDir, f"prefix_{chromIndex}.npy"
+                        )
+                        np.save(prefixPath, prefixMat, allow_pickle=False)
+                        cacheEntry["rawPrefixSpoolPath"] = prefixPath
+                    else:
+                        cacheEntry["prefixMat"] = prefixMat
+
+                chrom_cache[chrom] = cacheEntry
+                scoreLabel = (
+                    "direct input scores"
+                    if inputCfg.trackRole == "prescored"
+                    else "WLS scores"
+                )
+                logger.info(
+                    "%s %s:%s", chrom, scoreLabel, cscores_quantiles(chromScores)
+                )
 
         if len(chrom_cache) == 0:
             raise ValueError("No chromosome matrices were available for inference")
-        interval_bps = {
-            int(chrom_data["intervalBP"]) for chrom_data in chrom_cache.values()
-        }
-        if len(interval_bps) != 1:
+
+        intervalBPs = {int(data["intervalBP"]) for data in chrom_cache.values()}
+        if len(intervalBPs) != 1:
             raise ValueError(
                 "Genome-level dependence estimation requires one bin width across chromosomes"
             )
-        dependence_step_bp = int(next(iter(interval_bps)))
-        chromosome_matrices = _SpoolMatrixMapping(
+        depStepBP = int(next(iter(intervalBPs)))
+        chromMatrices = _SpoolMatrixMapping(
             {
-                chrom_: chrom_data["_dependenceMatrixPath"]
-                for chrom_, chrom_data in chrom_cache.items()
+                chrom: data["_dependenceMatrixPath"]
+                for chrom, data in chrom_cache.items()
             }
         )
-        chromosome_coordinates = {
-            chrom_: chrom_data["intervals"]
-            for chrom_, chrom_data in chrom_cache.items()
+        chromCoords = {
+            chrom: data["intervals"] for chrom, data in chrom_cache.items()
         }
-        (
-            _,
-            _,
-            _,
-            dependenceDiagnostics,
-        ) = choose_dependence_span(
-            chromosome_matrices,
-            chromosome_coordinates,
-            dependence_step_bp,
-            window_bp=int(args.get("window_bp", 50000)),
-            window_count=int(args.get("window_count", 256)),
-            working_quantile=float(args.get("working_quantile", 0.95)),
-            bootstrap_draws=int(args.get("bootstrap_draws", 500)),
+        _, _, _, dependenceDiagnostics = choose_dependence_span(
+            chromMatrices,
+            chromCoords,
+            depStepBP,
+            window_bp=int(peakCfg.windowBP),
+            window_count=int(peakCfg.windowCount),
+            working_quantile=float(peakCfg.workingQuantile),
+            bootstrap_draws=int(peakCfg.bootstrapDraws),
         )
-        del chromosome_matrices
-        for chrom_data in chrom_cache.values():
-            matrix_path = chrom_data.pop("_dependenceMatrixPath")
-            os.remove(matrix_path)
+        del chromMatrices
+        for data in chrom_cache.values():
+            depPath = data.pop("_dependenceMatrixPath")
+            os.remove(depPath)
+
         workingSpan = int(dependenceDiagnostics["workingSpanIntervals"])
         if workingSpan <= 0:
             raise ValueError("Genome-level dependence working span must be positive")
 
-        num_null_blocks = int(args.get("num_null_blocks", 4))
-        if num_null_blocks <= 0:
-            raise ValueError("`--num_null_blocks` must be positive")
-        block_count = sum(
-            len(_make_null_blocks(chrom_data["scores"].shape[0], num_null_blocks))
-            for chrom_data in chrom_cache.values()
+        numNullBlocks = int(peakCfg.numNullBlocks)
+        blockCount = sum(
+            len(_make_null_blocks(data["scores"].shape[0], numNullBlocks))
+            for data in chrom_cache.values()
         )
-        block_seed_sequences = np.random.SeedSequence(
-            args["budget_bootstrap_seed"]
-        ).spawn(block_count)
-        block_seeds = iter(
-            int(seed_sequence.generate_state(1, dtype=np.uint64)[0])
-            for seed_sequence in block_seed_sequences
+        blockSeedSeqs = np.random.SeedSequence(int(peakCfg.budgetBootstrapSeed)).spawn(
+            blockCount
         )
-        for chrom_, chrom_data in chrom_cache.items():
-            chrom_scores = chrom_data["scores"]
-            intervalBP = int(chrom_data["intervalBP"])
-            budgetBlocks = []
-            block_slices = _make_null_blocks(chrom_scores.shape[0], num_null_blocks)
-            chrom_interval_arr = np.asarray(chrom_data["intervals"], dtype=np.int64)
-            for block_id, (start_idx, stop_idx) in enumerate(block_slices):
-                block_scores = chrom_scores[start_idx:stop_idx]
-                _, blockMetadata = estimateStationaryBootstrapBudget(
-                    block_scores,
+        blockSeeds = iter(
+            int(seq.generate_state(1, dtype=np.uint64)[0]) for seq in blockSeedSeqs
+        )
+
+        # estimate budgets on benignly zero-masked scores before any -1e6 DP floor
+        for chrom, data in chrom_cache.items():
+            chromScores = data["scores"]
+            intervalBP = int(data["intervalBP"])
+            budgetBlocks: list[dict[str, Any]] = []
+            blockSlices = _make_null_blocks(chromScores.shape[0], numNullBlocks)
+            chromIntervals = np.asarray(data["intervals"], dtype=np.int64)
+            for blockID, (startIdx, stopIdx) in enumerate(blockSlices):
+                blockScores = chromScores[startIdx:stopIdx]
+                _, blockMeta = estimateStationaryBootstrapBudget(
+                    blockScores,
                     workingSpan,
                     stepBP=intervalBP,
-                    thresholdZ=args["budget_threshold_z"],
-                    numBootstrap=args["budget_bootstrap_draws"],
-                    randomSeed=next(block_seeds),
-                    useLocalBootstrapRadius=not args["no_local_bootstrap_radius"],
+                    thresholdZ=float(peakCfg.budgetThresholdZ),
+                    numBootstrap=int(peakCfg.budgetBootstrapDraws),
+                    randomSeed=next(blockSeeds),
+                    useLocalBootstrapRadius=bool(peakCfg.localBootstrapRadius),
                     returnDetails=True,
                 )
                 budgetBlocks.append(
                     _budget_block_record(
-                        block_id,
-                        start_idx,
-                        stop_idx,
-                        chrom_interval_arr,
+                        blockID,
+                        startIdx,
+                        stopIdx,
+                        chromIntervals,
                         intervalBP,
-                        blockMetadata,
+                        blockMeta,
                     )
                 )
-            effectiveTotalCount = float(
+            effTotal = float(
                 sum(float(block["effectiveTotalCount"]) for block in budgetBlocks)
             )
-            effectiveCount = float(
+            effCount = float(
                 sum(float(block["effectiveCount"]) for block in budgetBlocks)
             )
-            budgetMetadata = {
-                "budgetFraction": effectiveCount / effectiveTotalCount,
-                "effectiveCount": effectiveCount,
-                "effectiveTotalCount": effectiveTotalCount,
-                "requestedBudgetBlockCount": int(num_null_blocks),
+            budgetMeta = {
+                "budgetFraction": effCount / effTotal,
+                "effectiveCount": effCount,
+                "effectiveTotalCount": effTotal,
+                "requestedBudgetBlockCount": int(numNullBlocks),
                 "budgetBlocks": budgetBlocks,
             }
-            logger.info("%s stationary budget estimate: %s", chrom_, budgetMetadata)
-            chrom_data.update(
+            logger.info("%s stationary budget estimate: %s", chrom, budgetMeta)
+            data.update(
                 {
-                    "budgetMetadata": budgetMetadata,
+                    "budgetMetadata": budgetMeta,
                     "dependenceDiagnostics": dependenceDiagnostics,
                 }
             )
 
-    if (
-        args.get("peak_mode") in {"narrow", "both"}
-        and args["input_track_type"] == "bam"
-    ):
-        for chrom_, chrom_data in chrom_cache.items():
-            chrom_data["summitTrackFile"] = _cpy_narrowpeak_summit_track(
-                chrom_,
-                chrom_data["intervals"],
-                chrom_data["effectMean"],
-            )
+    return chrom_cache, normMeta
 
-    for chrom_data in chrom_cache.values():
-        chrom_data.pop("effectMean", None)
-    return chrom_cache
+
+def _extractPeakConfig(configOrPeak: RoccoConfig | PeakConfig | Mapping[str, Any]) -> Mapping[str, Any]:
+    if isinstance(configOrPeak, RoccoConfig):
+        cfg = configOrPeak.peakParams
+    elif isinstance(configOrPeak, PeakConfig):
+        cfg = configOrPeak
+    elif isinstance(configOrPeak, Mapping):
+        if "peakParams" in configOrPeak and isinstance(
+            configOrPeak["peakParams"], PeakConfig
+        ):
+            cfg = configOrPeak["peakParams"]
+        else:
+            return configOrPeak
+    else:
+        raise TypeError("Expected RoccoConfig, PeakConfig, or mapping")
+
+    return {
+        "budget": cfg.budget,
+        "scaleChromBudgets": cfg.scaleChromBudgets,
+        "budgetPosteriorQuantile": cfg.budgetPosteriorQuantile,
+        "selectionPenalty": cfg.selectionPenalty,
+        "broadScoreLowerBoundZ": cfg.broadScoreLowerBoundZ,
+        "broadMaxGapBP": cfg.broadMaxGapBP,
+        "broadMinPeakBP": cfg.broadMinPeakBP,
+    }
 
 
 def _resolve_budgets(
-    chrom_cache: dict,
-    args: dict,
-) -> tuple[dict, dict]:
+    chrom_cache: dict[str, dict[str, Any]],
+    peak_config: RoccoConfig | PeakConfig | Mapping[str, Any],
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    cfg = _extractPeakConfig(peak_config)
     budget_unit_counts: dict[str, float] = {}
     budget_unit_totals: dict[str, float] = {}
     for chrom, chrom_data in chrom_cache.items():
@@ -1242,31 +764,25 @@ def _resolve_budgets(
     unit_budgets, resolution_metadata = estimate_empirical_bayes_budgets(
         budget_unit_counts,
         budget_unit_totals,
-        posterior_quantile=args["budget_posterior_quantile"],
+        posterior_quantile=float(cfg["budgetPosteriorQuantile"]),
     )
-    manual_selection_penalty = args.get("selection_penalty") is not None
+    manual_selection_penalty = cfg.get("selectionPenalty") is not None
     if (
         not manual_selection_penalty
-        and args["budget"] is not None
+        and cfg.get("budget") is not None
         and resolution_metadata["genomeWideBudgetFraction"] > 0
     ):
         rescale = (
-            float(args["budget"])
-            / resolution_metadata["genomeWideBudgetFraction"]
+            float(cfg["budget"]) / resolution_metadata["genomeWideBudgetFraction"]
         )
     else:
         rescale = 1.0
+    scale_chrom = float(cfg.get("scaleChromBudgets", 1.0))
     unit_budgets = {
-        unit_key: min(
-            max(
-                unit_budgets[unit_key] * rescale * float(args["scale_chrom_budgets"]),
-                0.001,
-            ),
-            0.25,
-        )
+        unit_key: min(max(unit_budgets[unit_key] * rescale * scale_chrom, 0.001), 0.25)
         for unit_key in unit_budgets
     }
-    chrom_budgets = {}
+    chrom_budgets: dict[str, dict[str, Any]] = {}
     for chrom, chrom_data in chrom_cache.items():
         budget_metadata = chrom_data["budgetMetadata"]
         blocks = budget_metadata["budgetBlocks"]
@@ -1289,16 +805,15 @@ def _resolve_budgets(
 
 
 def _solve_cached_chromosomes(
-    chrom_cache: dict,
-    chrom_budgets: dict,
-    args: dict,
+    chrom_cache: dict[str, dict[str, Any]],
+    chrom_budgets: dict[str, dict[str, Any]],
+    config: RoccoConfig,
     run_id: str,
-) -> list:
-    tmp_chrom_bed_files = []
-    solve_processes = _resolve_parallel_process_count(
-        len(chrom_cache),
-        int(args["threads"]),
-    )
+    *,
+    output_dir: str | Path | None = None,
+) -> list[str]:
+    peakCfg = config.peakParams
+    tmp_chrom_bed_files: list[str] = []
     for chrom_, chrom_data in chrom_cache.items():
         chrom_budget = chrom_budgets[chrom_]
         chrom_gamma = chrom_data["gamma"]
@@ -1308,33 +823,28 @@ def _solve_cached_chromosomes(
             round(_budget_value(chrom_budget), 6),
             round(chrom_gamma, 6),
         )
+
     global _CHROM_SOLVE_PROCESS_STATE
     _CHROM_SOLVE_PROCESS_STATE = {
         "chrom_cache": chrom_cache,
         "chrom_budgets": chrom_budgets,
-        "selection_penalty": args["selection_penalty"],
-        "min_length_bp": args["min_length_bp"],
+        "selection_penalty": peakCfg.selectionPenalty,
+        "min_length_bp": peakCfg.minLengthBP,
         "run_id": run_id,
+        "output_dir": output_dir,
     }
-
     try:
-        if solve_processes > 1:
-            # Use fork here so the chromosome score arrays do not get copied up front.
-            ctx = mp.get_context("fork")
-            with ctx.Pool(processes=solve_processes) as pool:
-                solve_results = pool.map(_solve_cached_chromosome, list(chrom_cache))
-        else:
-            solve_results = [_solve_cached_chromosome(chrom_) for chrom_ in chrom_cache]
+        solve_results = [_solve_cached_chromosome(chrom_) for chrom_ in chrom_cache]
     finally:
         _CHROM_SOLVE_PROCESS_STATE = None
 
     for chrom_, chrom_obj, chrom_meta, chrom_solution, chrom_outfile in solve_results:
         chrom_cache[chrom_]["solution"] = np.asarray(chrom_solution, dtype=np.uint8)
         chrom_cache[chrom_]["solveMetadata"] = {
-            "peakMode": args.get("peak_mode"),
-            "scoreLowerBoundZ": float(args["score_lower_bound_z"]),
-            "broadScoreLowerBoundZ": float(args["broad_score_lower_bound_z"]),
-            "minimumPeakScore": float(args["min_peak_score"]),
+            "peakMode": peakCfg.peakMode,
+            "scoreLowerBoundZ": float(peakCfg.scoreLowerBoundZ),
+            "broadScoreLowerBoundZ": float(peakCfg.broadScoreLowerBoundZ),
+            "minimumPeakScore": float(peakCfg.minPeakScore),
             "gamma": float(chrom_cache[chrom_]["gamma"]),
             "budgetMode": str(chrom_meta["budget_mode"]),
             "softBudgetPenalty": float(chrom_meta["soft_budget_penalty"]),
@@ -1372,7 +882,7 @@ def _filter_scored_peak_file_by_signal(
     peak_file: str,
     min_peak_score: float,
 ) -> int:
-    kept_lines = []
+    kept_lines: list[str] = []
     with open(peak_file, "r", encoding="utf-8") as handle:
         for line_num, line in enumerate(handle, start=1):
             line_ = line.rstrip("\n")
@@ -1394,20 +904,24 @@ def _filter_scored_peak_file_by_signal(
 def _solution_runs(
     solution: np.ndarray,
     intervals: np.ndarray,
+    chrom_end_bp: int | None = None,
+    step_bp: int | None = None,
 ) -> list[tuple[int, int, int, int]]:
     intervals_ = np.asarray(intervals, dtype=np.int64)
     solution_ = np.asarray(solution)
     usable = int(min(solution_.shape[0], intervals_.shape[0]))
     if usable <= 0:
         return []
-    if usable == 1:
-        step_bp = 1
+    if step_bp is not None:
+        resolved_step_bp = int(step_bp)
+    elif usable == 1:
+        resolved_step_bp = 1
     else:
         interval_diffs = np.diff(intervals_[:usable])
         positive_diffs = interval_diffs[interval_diffs > 0]
         if positive_diffs.size == 0:
             raise ValueError("Intervals must contain increasing bin starts")
-        step_bp = int(np.median(positive_diffs))
+        resolved_step_bp = int(np.median(positive_diffs))
     selected = np.asarray(solution_[:usable] > 0.5, dtype=np.int8)
     if not np.any(selected):
         return []
@@ -1416,31 +930,36 @@ def _solution_runs(
     edges = np.diff(padded)
     starts = np.flatnonzero(edges == 1)
     stops = np.flatnonzero(edges == -1)
-    return [
-        (
-            int(start_idx),
-            int(stop_idx),
-            int(intervals_[start_idx]),
-            int(intervals_[stop_idx - 1] + step_bp),
-        )
-        for start_idx, stop_idx in zip(starts, stops)
-        if int(intervals_[stop_idx - 1] + step_bp) > int(intervals_[start_idx])
-    ]
+    runs: list[tuple[int, int, int, int]] = []
+    for start_idx, stop_idx in zip(starts, stops):
+        run_start = int(intervals_[start_idx])
+        run_end = int(intervals_[stop_idx - 1] + resolved_step_bp)
+        if chrom_end_bp is not None:
+            run_end = min(run_end, int(chrom_end_bp))
+        if run_end > run_start:
+            runs.append((int(start_idx), int(stop_idx), run_start, run_end))
+    return runs
 
 
 def _build_broad_parent_records(
-    chrom_cache: dict,
-    chrom_budgets: dict,
-    args: dict,
+    chrom_cache: dict[str, dict[str, Any]],
+    chrom_budgets: dict[str, dict[str, Any]],
+    peak_config: RoccoConfig | PeakConfig | Mapping[str, Any],
 ) -> tuple[
-    list[tuple[str, int, int]], dict[tuple[str, int, int], list[tuple[int, int]]]
+    list[tuple[str, int, int]],
+    dict[tuple[str, int, int], list[tuple[int, int]]],
 ]:
+    cfg = _extractPeakConfig(peak_config)
     records: list[tuple[str, int, int]] = []
     block_map: dict[tuple[str, int, int], list[tuple[int, int]]] = {}
     for chrom_, chrom_data in chrom_cache.items():
+        chrom_end_bp = chrom_data.get("endBP")
+        chrom_step_bp = chrom_data.get("intervalBP")
         strong_runs = _solution_runs(
             chrom_data["solution"],
             chrom_data["intervals"],
+            chrom_end_bp=chrom_end_bp,
+            step_bp=chrom_step_bp,
         )
         if len(strong_runs) == 0:
             continue
@@ -1448,8 +967,14 @@ def _build_broad_parent_records(
         if z_scores is None:
             raise ValueError("Broad peak mode requires stored z-scores")
         weak_scores = np.asarray(z_scores, dtype=np.float64) - float(
-            args["broad_score_lower_bound_z"]
+            cfg["broadScoreLowerBoundZ"]
         )
+        # zeroed blacklisted bins have positive shifted z so apply -1e6 floor before broad DP
+        blacklist_mask = chrom_data.get("blacklistMask")
+        if blacklist_mask is not None and np.any(blacklist_mask):
+            weak_scores = weak_scores.copy()
+            weak_scores[np.asarray(blacklist_mask, dtype=bool)] = -1.0e6
+
         weak_solution, _, weak_meta = solve_chrom_exact(
             weak_scores,
             budget=None,
@@ -1464,7 +989,12 @@ def _build_broad_parent_records(
             "selectedCount": int(weak_meta["selected_count"]),
             "posteriorBudgetFraction": _budget_value(chrom_budgets[chrom_]),
         }
-        weak_runs = _solution_runs(weak_solution, chrom_data["intervals"])
+        weak_runs = _solution_runs(
+            weak_solution,
+            chrom_data["intervals"],
+            chrom_end_bp=chrom_end_bp,
+            step_bp=chrom_step_bp,
+        )
         if len(weak_runs) == 0:
             continue
 
@@ -1481,7 +1011,7 @@ def _build_broad_parent_records(
             continue
 
         interval_bp = int(max(1, chrom_data["intervalBP"]))
-        if args["broad_max_gap_bp"] is None:
+        if cfg.get("broadMaxGapBP") is None:
             max_gap_bp = int(
                 max(
                     interval_bp,
@@ -1493,7 +1023,7 @@ def _build_broad_parent_records(
                 )
             )
         else:
-            max_gap_bp = int(args["broad_max_gap_bp"])
+            max_gap_bp = int(cfg["broadMaxGapBP"])
         merged: list[list[int]] = []
         for _, _, run_start, run_end in candidate_runs:
             if len(merged) == 0 or int(run_start) - int(merged[-1][1]) > max_gap_bp:
@@ -1501,8 +1031,9 @@ def _build_broad_parent_records(
             else:
                 merged[-1][1] = max(int(merged[-1][1]), int(run_end))
 
+        broad_min_bp = int(cfg["broadMinPeakBP"])
         for parent_start, parent_end in merged:
-            if int(parent_end) - int(parent_start) < int(args["broad_min_peak_bp"]):
+            if int(parent_end) - int(parent_start) < broad_min_bp:
                 continue
             blocks = []
             for _, _, strong_start, strong_end in strong_runs:
@@ -1582,182 +1113,269 @@ def _write_gapped_peak_file(
 
 
 def _generate_peak_mode_outputs(
-    args: dict,
+    config: RoccoConfig,
     final_output: str,
-    chrom_cache: dict,
-    chrom_budgets: dict,
-):
-    peak_mode = args.get("peak_mode")
+    chrom_cache: dict[str, dict[str, Any]],
+    chrom_budgets: dict[str, dict[str, Any]],
+) -> dict[str, str | None]:
+    outputs: dict[str, str | None] = {
+        "narrowPeakFile": None,
+        "gappedPeakFile": None,
+        "countsFile": None,
+        "broadCountsFile": None,
+    }
+    peakCfg = config.peakParams
+    peak_mode = peakCfg.peakMode
     if peak_mode is None:
-        return
-    if args.get("input_track_type") != "bam":
-        raise ValueError("Peak sidecars require BAM inputs")
+        return outputs
+    if config.inputParams.trackRole != "counts":
+        raise ValueError(
+            "Peak sidecars require count inputs (BAM, FRAGMENTS, H5AD), not BEDGRAPH"
+        )
 
-    peak_threads = int(args["threads"])
-    if peak_threads <= 0:
-        peak_threads = None
+    sidecar_root = (
+        config.outputParams.peakSidecarPrefix
+        if config.outputParams.peakSidecarPrefix is not None
+        else _peak_sidecar_root(final_output)
+    )
+    Path(sidecar_root).parent.mkdir(parents=True, exist_ok=True)
 
-    sidecar_root = _peak_sidecar_root(final_output)
+    sampleIDs = [sample.name for sample in config.inputParams.samples]
+    firstTrack = next(iter(chrom_cache.values()))
+    sampleMultipliers = np.asarray(firstTrack["sampleMultipliers"], dtype=np.float64)
+
     if peak_mode in {"narrow", "both"}:
-        summit_offsets_file = None
-        try:
-            fd, summit_offsets_file = tempfile.mkstemp(
-                prefix="rocco_pointsource_",
-                suffix=".tsv",
-            )
-            os.close(fd)
-            _write_narrowpeak_summit_offsets(
-                final_output,
-                chrom_cache,
-                summit_offsets_file,
-            )
-            narrowpeak_filepath = f"{sidecar_root}.narrowPeak"
-            posthoc_scores.score_peaks(
-                args["input_files"],
-                args["chrom_sizes_file"],
-                final_output,
-                count_matrix_file=f"{sidecar_root}.counts.tsv",
-                output_file=narrowpeak_filepath,
-                ecdf_nsamples=args["ecdf_samples"],
-                seed=args["ecdf_seed"],
-                proc=args["ecdf_proc"],
-                threads=peak_threads,
-                summit_offsets_file=summit_offsets_file,
-            )
-            kept_count = _filter_scored_peak_file_by_signal(
-                narrowpeak_filepath,
-                float(args["min_peak_score"]),
-            )
-            logger.info(
-                "Final narrowPeak output: %s (%s peaks)",
-                narrowpeak_filepath,
-                kept_count,
-            )
-        finally:
-            if summit_offsets_file is not None:
-                try:
-                    os.remove(summit_offsets_file)
-                except Exception as exc:
-                    logger.info(
-                        "Could not remove narrowPeak pointSource temp. file %s\n%s",
-                        summit_offsets_file,
-                        exc,
-                    )
+        summitOffsets = _compute_narrowpeak_summit_offsets(final_output, chrom_cache)
+        narrowpeak_filepath = f"{sidecar_root}.narrowPeak"
+        counts_filepath = f"{sidecar_root}.counts.tsv"
+        posthoc_scores.score_peaks_from_tracks(
+            final_output,
+            chrom_cache,
+            sampleIDs,
+            sampleMultipliers,
+            outputFile=narrowpeak_filepath,
+            countMatrixFile=counts_filepath,
+            summitOffsets=summitOffsets,
+            excludeForNorm=config.genomeParams.excludeForNorm,
+            ecdfSamples=int(peakCfg.ecdfSamples),
+            seed=int(peakCfg.ecdfSeed),
+        )
+        kept_count = _filter_scored_peak_file_by_signal(
+            narrowpeak_filepath,
+            float(peakCfg.minPeakScore),
+        )
+        logger.info(
+            "Final narrowPeak output: %s (%s peaks)",
+            narrowpeak_filepath,
+            kept_count,
+        )
+        outputs["narrowPeakFile"] = narrowpeak_filepath
+        outputs["countsFile"] = counts_filepath
 
     if peak_mode in {"broad", "both"}:
         broad_records, block_map = _build_broad_parent_records(
             chrom_cache,
             chrom_budgets,
-            args,
+            peakCfg,
         )
         gappedpeak_filepath = f"{sidecar_root}.gappedPeak"
+        broad_counts_filepath = f"{sidecar_root}.broad.counts.tsv"
         if len(broad_records) == 0:
             open(gappedpeak_filepath, "w", encoding="utf-8").close()
             logger.info("Final gappedPeak output: %s (0 peaks)", gappedpeak_filepath)
-            return
+            outputs["gappedPeakFile"] = gappedpeak_filepath
+            return outputs
 
-        parent_bed_file = None
         scored_parent_file = None
         try:
-            fd, parent_bed_file = tempfile.mkstemp(
-                prefix="rocco_broad_parent_",
-                suffix=".bed",
-            )
-            os.close(fd)
             fd, scored_parent_file = tempfile.mkstemp(
                 prefix="rocco_broad_scored_",
                 suffix=".narrowPeak",
             )
             os.close(fd)
-            _write_bed_records(broad_records, parent_bed_file, name_features=True)
-            posthoc_scores.score_peaks(
-                args["input_files"],
-                args["chrom_sizes_file"],
-                parent_bed_file,
-                count_matrix_file=f"{sidecar_root}.broad.counts.tsv",
-                output_file=scored_parent_file,
-                ecdf_nsamples=args["ecdf_samples"],
-                seed=args["ecdf_seed"],
-                proc=args["ecdf_proc"],
-                threads=peak_threads,
+            posthoc_scores.score_peaks_from_tracks(
+                broad_records,
+                chrom_cache,
+                sampleIDs,
+                sampleMultipliers,
+                outputFile=scored_parent_file,
+                countMatrixFile=broad_counts_filepath,
+                excludeForNorm=config.genomeParams.excludeForNorm,
+                ecdfSamples=int(peakCfg.ecdfSamples),
+                seed=int(peakCfg.ecdfSeed),
             )
             kept_count = _write_gapped_peak_file(
                 scored_parent_file,
                 gappedpeak_filepath,
                 block_map,
-                float(args["min_peak_score"]),
+                float(peakCfg.minPeakScore),
             )
             logger.info(
                 "Final gappedPeak output: %s (%s peaks)",
                 gappedpeak_filepath,
                 kept_count,
             )
+            outputs["gappedPeakFile"] = gappedpeak_filepath
+            outputs["broadCountsFile"] = broad_counts_filepath
         finally:
-            for tmp_file in (parent_bed_file, scored_parent_file):
-                if tmp_file is None:
-                    continue
+            if scored_parent_file is not None and os.path.exists(scored_parent_file):
                 try:
-                    os.remove(tmp_file)
-                except Exception as exc:
+                    os.remove(scored_parent_file)
+                except OSError as exc:
                     logger.info(
-                        "Could not remove peak sidecar temp. file %s\n%s",
-                        tmp_file,
+                        "Could not remove broad sidecar temp file %s: %s",
+                        scored_parent_file,
                         exc,
                     )
 
+    return outputs
 
-def main():
-    parser = _build_parser()
-    args = _prepare_args(parser)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s - %(module)s.%(funcName)s -  %(levelname)s - %(message)s",
-    )
+
+def run_rocco(
+    config: RoccoConfig | str | Path | Mapping[str, Any],
+    overrides: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Execute the full ROCCO consensus peak calling pipeline from a YAML config."""
+    resolvedConfig = resolveConfig(config, overrides=overrides)
     run_id = str(int(uuid.uuid4().hex[:5], base=16))
-    logger.info("\nID: %s", run_id)
-
-    signal_inputs = _prepare_inputs(args)
-    logger.info("Signal inputs: %s", signal_inputs)
-
-    chroms_to_process = _resolve_chromosomes(args)
-    logger.info("Chromosomes: %s", chroms_to_process)
-    chrom_cache = _build_chrom_cache(
-        chroms_to_process,
-        signal_inputs,
-        args,
+    logger.info("ROCCO run ID: %s (%s)", run_id, resolvedConfig.experimentName)
+    logger.info(
+        "Inputs (%s): %s",
+        resolvedConfig.inputParams.trackRole,
+        [sample.path for sample in resolvedConfig.inputParams.samples],
     )
-    chrom_budgets, _ = _resolve_budgets(chrom_cache, args)
-    tmp_chrom_bed_files = _solve_cached_chromosomes(
-        chrom_cache,
-        chrom_budgets,
-        args,
-        run_id,
-    )
+    logger.info("Chromosomes: %s", list(resolvedConfig.genomeParams.chromosomes))
 
-    logger.info("Combining chromosome solutions")
-    final_output = combine_chrom_results(
-        tmp_chrom_bed_files,
-        args["output"],
-        name_features=False,
-    )
-    if os.path.exists(final_output):
-        logger.info("Final BED output: %s", final_output)
+    with tempfile.TemporaryDirectory(prefix="rocco_run_") as runTempDir:
+        chrom_cache, normMeta = _build_chrom_cache(
+            resolvedConfig,
+            prefixSpoolDir=runTempDir,
+        )
+        chrom_budgets, _ = _resolve_budgets(chrom_cache, resolvedConfig)
+        tmp_chrom_bed_files = _solve_cached_chromosomes(
+            chrom_cache,
+            chrom_budgets,
+            resolvedConfig,
+            run_id,
+            output_dir=runTempDir,
+        )
+        logger.info("Combining chromosome solutions")
+        final_output = combine_chrom_results(
+            tmp_chrom_bed_files,
+            resolvedConfig.outputParams.outputFile,
+            name_features=False,
+        )
+        if os.path.exists(final_output):
+            logger.info("Final BED output: %s", final_output)
 
-    logger.info("Cleaning up temporary files")
-    for tmp_file in tmp_chrom_bed_files:
-        try:
-            os.remove(tmp_file)
-        except Exception as exc:
-            logger.info(
-                "Could not remove chromosome-specific temp. file %s\n%s",
-                tmp_file,
-                exc,
-            )
+        sidecarOutputs = _generate_peak_mode_outputs(
+            resolvedConfig,
+            final_output,
+            chrom_cache,
+            chrom_budgets,
+        )
+
+    return {
+        "outputFile": final_output,
+        **sidecarOutputs,
+        "chromosomes": list(chrom_cache.keys()),
+        "normalization": normMeta,
+    }
+
+
+class _CLIArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        super().error(f"{message}\n  * {_CLI_HELP_HINT}")
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = _CLIArgumentParser(
+        prog="rocco",
+        description="ROCCO Consensus Peak Calling CLI",
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "CLI examples:\n"
+            "  rocco --config run.yaml\n"
+            "  rocco --config run.yaml --set countingParams.intervalSizeBP=50\n"
+            "  rocco --config run.yaml --set 'genomeParams.chromosomes=[chr21, chr22]'\n\n"
+            "- Override values use the same YAML syntax as --config: numbers, booleans, strings, lists, mappings, null.\n"
+            "- If a config key is repeated in --set, the rightmost instance is used.\n"
+            "- List indexing and whole-section replacement are unsupported.\n"
+            "- Relative paths in --set resolve from the current working directory."
+        ),
+    )
+    parser.add_argument(
+        "--config",
+        type=str,
+        default=None,
+        dest="config",
+        help="Path to a ROCCO YAML configuration file.",
+    )
+    parser.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        dest="configOverrides",
+        metavar="KEY=VALUE",
+        help="Override a YAML configuration setting. Repeat for multiple settings. Requires --config.",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        default=False,
+        help="Enable verbose debug logging for rocco and ccounts.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"rocco {__version__}",
+    )
+    return parser
+
+
+def _configure_logging(verbose: bool) -> None:
+    level = logging.DEBUG if verbose else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s - %(name)s.%(funcName)s - %(levelname)s - %(message)s",
+        force=True,
+    )
+    logging.getLogger("rocco").setLevel(level)
+    logging.getLogger("ccounts").setLevel(level)
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """Entry point for the `rocco` command-line interface."""
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+
+    if args.configOverrides and not args.config:
+        parser.error("--set requires --config")
+
+    _configure_logging(bool(args.verbose))
+
+    if not args.config:
+        sys.stderr.write(
+            f"No config file provided; run with `--config <path_to_config.yaml>`.\n{_CLI_HELP_HINT}\n"
+        )
+        sys.exit(1)
+
+    if not os.path.isfile(args.config):
+        sys.stderr.write(
+            f"Config file {args.config} does not exist.\n{_CLI_HELP_HINT}\n"
+        )
+        sys.exit(1)
 
     try:
-        _generate_peak_mode_outputs(args, final_output, chrom_cache, chrom_budgets)
-    finally:
-        _cleanup_narrowpeak_tempfiles(chrom_cache)
+        rawConfig = loadConfig(args.config)
+        if args.configOverrides:
+            rawConfig = applyConfigOverrides(rawConfig, args.configOverrides)
+        resolvedConfig = resolveConfig(rawConfig)
+    except (TypeError, ValueError) as exc:
+        parser.error(str(exc))
+
+    run_rocco(resolvedConfig)
 
 
 if __name__ == "__main__":

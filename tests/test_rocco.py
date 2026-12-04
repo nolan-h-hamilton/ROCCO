@@ -1,20 +1,19 @@
-import itertools
+import gzip
 import importlib
-import multiprocessing as mp
+import itertools
 import os
 import subprocess
 import sys
 from pathlib import Path
 
+import anndata
+import ccounts
 import numpy as np
+import pandas as pd
 import pysam
 import pytest
-from scipy import signal
-
-try:
-    import pyBigWig
-except ImportError:  # pragma: no cover - depends on optional extra
-    pyBigWig = None
+from scipy import signal, sparse
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -22,12 +21,13 @@ import rocco as rocco_module
 from rocco import *
 
 TEST_DIR = Path(__file__).resolve().parent
+ROCCO_CONFIG = importlib.import_module("rocco.config")
+ROCCO_CONSTANTS = importlib.import_module("rocco.constants")
 ROCCO_IMPL = importlib.import_module("rocco.rocco")
 ROCCO_INFERENCE = importlib.import_module("rocco.inference")
 ROCCO_READTRACKS = importlib.import_module("rocco.readtracks")
 ROCCO_SCORES = importlib.import_module("rocco.scores")
 ROCCO_VERSION = importlib.import_module("rocco._version").__version__
-BIGWIG_AVAILABLE = pyBigWig is not None
 
 
 @pytest.fixture
@@ -76,100 +76,122 @@ def _bruteforce_penalized(scores, switch_costs, selection_penalty):
     return best_sol, best_val, best_count
 
 
-def _write_toy_bam(bam_path: Path, chrom_size: int = 500):
-    header = {
-        "HD": {"VN": "1.0"},
-        "SQ": [{"SN": "chr1", "LN": int(chrom_size)}],
-    }
-    with pysam.AlignmentFile(bam_path, "wb", header=header) as bam_file:
-        for name, start in [("r1", 100), ("r2", 125), ("r3", 160)]:
-            segment = pysam.AlignedSegment()
-            segment.query_name = name
-            segment.query_sequence = "A" * 50
-            segment.flag = 0
-            segment.reference_id = 0
-            segment.reference_start = int(start)
-            segment.mapping_quality = 60
-            segment.cigar = ((0, 50),)
-            segment.query_qualities = pysam.qualitystring_to_array("I" * 50)
-            bam_file.write(segment)
-    pysam.index(str(bam_path))
-
-
-def _write_single_end_fragment_bam(
+def _write_paired_bam(
     bam_path: Path,
-    fragment_length: int = 80,
-    read_length: int = 30,
-    chrom_size: int = 12000,
+    chrom_sizes: dict[str, int],
+    fragments_by_chrom: dict[str, list[tuple[int, int, int, int]]],
+    *,
+    read_len: int = 50,
+    build_index: bool = True,
 ):
-    header = {
-        "HD": {"VN": "1.0"},
-        "SQ": [{"SN": "chr1", "LN": int(chrom_size)}],
-    }
-    unsorted_path = bam_path.with_name(f"{bam_path.stem}.unsorted.bam")
-    with pysam.AlignmentFile(unsorted_path, "wb", header=header) as bam_file:
-        for block_start in [200, 4200, 8200]:
-            for offset in range(0, 120, 8):
-                fwd = pysam.AlignedSegment()
-                fwd.query_name = f"f{block_start}_{offset}"
-                fwd.query_sequence = "A" * int(read_length)
-                fwd.flag = 0
-                fwd.reference_id = 0
-                fwd.reference_start = int(block_start + offset)
-                fwd.mapping_quality = 60
-                fwd.cigar = ((0, int(read_length)),)
-                fwd.query_qualities = pysam.qualitystring_to_array(
-                    "I" * int(read_length)
-                )
-                bam_file.write(fwd)
+    """Write a coordinate-sorted paired-end BAM matching chrom_sizes.
 
-                rev = pysam.AlignedSegment()
-                rev.query_name = f"r{block_start}_{offset}"
-                rev.query_sequence = "T" * int(read_length)
-                rev.flag = 16
-                rev.reference_id = 0
-                rev.reference_start = int(
-                    block_start + offset + fragment_length - read_length
-                )
-                rev.mapping_quality = 60
-                rev.cigar = ((0, int(read_length)),)
-                rev.query_qualities = pysam.qualitystring_to_array(
-                    "I" * int(read_length)
-                )
-                bam_file.write(rev)
+    Each fragment entry is (start, frag_len, mapq, extra_flag).
+    """
+    header = {
+        "HD": {"VN": "1.0", "SO": "coordinate"},
+        "SQ": [
+            {"SN": str(chrom), "LN": int(length)}
+            for chrom, length in chrom_sizes.items()
+        ],
+    }
+    chrom_to_tid = {chrom: idx for idx, chrom in enumerate(chrom_sizes)}
+    unsorted_path = bam_path.with_name(f"{bam_path.stem}.unsorted.bam")
+    read_idx = 0
+    with pysam.AlignmentFile(unsorted_path, "wb", header=header) as bam_file:
+        for chrom, fragments in fragments_by_chrom.items():
+            tid = chrom_to_tid[chrom]
+            chrom_len = int(chrom_sizes[chrom])
+            for start, frag_len, mapq, extra_flag in fragments:
+                fstart = max(0, int(start))
+                flen = max(read_len, int(frag_len))
+                if fstart + flen > chrom_len:
+                    continue
+                rlen = min(read_len, flen)
+                mate_start = fstart + flen - rlen
+                qname = f"frag_{read_idx}"
+                read_idx += 1
+
+                r1 = pysam.AlignedSegment()
+                r1.query_name = qname
+                r1.query_sequence = "A" * rlen
+                r1.flag = 0x1 | 0x2 | 0x20 | 0x40 | int(extra_flag)
+                r1.reference_id = tid
+                r1.reference_start = fstart
+                r1.mapping_quality = int(mapq)
+                r1.cigar = ((0, rlen),)
+                r1.next_reference_id = tid
+                r1.next_reference_start = mate_start
+                r1.template_length = flen
+                r1.query_qualities = pysam.qualitystring_to_array("I" * rlen)
+                bam_file.write(r1)
+
+                r2 = pysam.AlignedSegment()
+                r2.query_name = qname
+                r2.query_sequence = "T" * rlen
+                r2.flag = 0x1 | 0x2 | 0x10 | 0x80 | int(extra_flag)
+                r2.reference_id = tid
+                r2.reference_start = mate_start
+                r2.mapping_quality = int(mapq)
+                r2.cigar = ((0, rlen),)
+                r2.next_reference_id = tid
+                r2.next_reference_start = fstart
+                r2.template_length = -flen
+                r2.query_qualities = pysam.qualitystring_to_array("I" * rlen)
+                bam_file.write(r2)
+
     pysam.sort("-o", str(bam_path), str(unsorted_path))
     os.remove(unsorted_path)
-    pysam.index(str(bam_path))
+    if build_index:
+        pysam.index(str(bam_path))
 
 
-def _write_toy_bigwig(
-    bigwig_path: Path,
-    chrom_size: int = 500,
-    entries: list[tuple[int, int, float]] | None = None,
+def _write_fragments_file(
+    frag_gz_path: Path,
+    records: list[tuple[str, int, int, str, int]],
+    *,
+    build_index: bool = True,
 ):
-    if pyBigWig is None:
-        raise ImportError("pyBigWig is required for bigWig tests")
-    if entries is None:
-        entries = [
-            (0, 50, 0.0),
-            (50, 100, 1.5),
-            (100, 150, -0.5),
-            (150, 200, 2.0),
-        ]
-    bw = pyBigWig.open(str(bigwig_path), "w")
-    try:
-        bw.addHeader([("chr1", int(chrom_size))])
-        bw.addEntries(
-            ["chr1"] * len(entries),
-            [int(start) for start, _, _ in entries],
-            ends=[int(end) for _, end, _ in entries],
-            values=[float(value) for _, _, value in entries],
-        )
-    finally:
-        bw.close()
+    plain_path = frag_gz_path.with_suffix("")
+    sorted_records = sorted(records, key=lambda r: (r[0], r[1], r[2]))
+    with plain_path.open("w", encoding="utf-8") as handle:
+        for chrom, start, end, barcode, support in sorted_records:
+            handle.write(f"{chrom}\t{int(start)}\t{int(end)}\t{barcode}\t{int(support)}\n")
+    pysam.tabix_compress(str(plain_path), str(frag_gz_path), force=True)
+    plain_path.unlink()
+    if build_index:
+        pysam.tabix_index(str(frag_gz_path), preset="bed", force=True)
 
 
-def _load_bed_records(bed_file: str) -> list[tuple[str, int, int]]:
+def _write_h5ad_file(
+    h5ad_path: Path,
+    chrom_sizes: dict[str, int],
+    bin_size_bp: int,
+    matrix_by_chrom: dict[str, np.ndarray],
+    obs_df: pd.DataFrame,
+    *,
+    use_csr: bool = True,
+):
+    var_rows = []
+    blocks = []
+    for chrom, length in chrom_sizes.items():
+        if chrom not in matrix_by_chrom:
+            continue
+        starts = np.arange(0, int(length), int(bin_size_bp), dtype=np.int64)
+        ends = np.minimum(starts + int(bin_size_bp), int(length))
+        for start, end in zip(starts, ends):
+            var_rows.append({"chrom": chrom, "start": int(start), "end": int(end)})
+        blocks.append(np.asarray(matrix_by_chrom[chrom], dtype=np.int32))
+    full_x = np.concatenate(blocks, axis=1)
+    if use_csr:
+        full_x = sparse.csr_matrix(full_x)
+    var_df = pd.DataFrame(var_rows)
+    var_df.index = [f"bin_{i}" for i in range(len(var_df))]
+    adata = anndata.AnnData(X=full_x, obs=obs_df.copy(), var=var_df)
+    adata.write_h5ad(h5ad_path)
+
+
+def _load_bed_records(bed_file: str | Path) -> list[tuple[str, int, int]]:
     records = []
     with open(bed_file, "r", encoding="utf-8") as handle:
         for line in handle:
@@ -182,12 +204,19 @@ def _load_bed_records(bed_file: str) -> list[tuple[str, int, int]]:
 
 
 def _stationaryBlockMeta(numLoci, blockLength, kwargs):
-    return dict(budgetFraction=0.05, effectiveCount=0.05 * numLoci,
-        effectiveTotalCount=float(numLoci), numLoci=numLoci,
-        bootstrapMethod="stationary_bootstrap", bootstrapBlockLength=blockLength,
-        numBootstrap=kwargs["numBootstrap"], randomSeed=kwargs["randomSeed"],
-        thresholdZ=kwargs["thresholdZ"], useLocalBootstrapRadius=kwargs["useLocalBootstrapRadius"],
-        localRadiusIntervals=min(numLoci - 1, blockLength))
+    return dict(
+        budgetFraction=0.05,
+        effectiveCount=0.05 * numLoci,
+        effectiveTotalCount=float(numLoci),
+        numLoci=numLoci,
+        bootstrapMethod="stationary_bootstrap",
+        bootstrapBlockLength=blockLength,
+        numBootstrap=kwargs["numBootstrap"],
+        randomSeed=kwargs["randomSeed"],
+        thresholdZ=kwargs["thresholdZ"],
+        useLocalBootstrapRadius=kwargs["useLocalBootstrapRadius"],
+        localRadiusIntervals=min(numLoci - 1, blockLength),
+    )
 
 
 def _interval_jaccard(
@@ -228,11 +257,16 @@ def _interval_jaccard(
     return float(overlap_total) / float(union_total)
 
 
+# ---------------------------------------------------------------------------
+# 20 preserved pure DP / WLS / budget / BED / length-bin tests
+# ---------------------------------------------------------------------------
+
+
 @pytest.mark.correctness
-def test_combine_chrom_results_no_names(test_setup):
+def test_combine_chrom_results_no_names(test_setup, tmp_path):
     combined_outfile = combine_chrom_results(
         [str(x) for x in test_setup["chrom_ref_results"].values()],
-        output_file="test_combined.bed",
+        output_file=str(tmp_path / "test_combined.bed"),
     )
     assert os.path.exists(combined_outfile)
     expected_records = []
@@ -246,7 +280,6 @@ def test_combine_chrom_results_no_names(test_setup):
         5,
     )
     assert combined_jaccard > 0.99
-    os.remove(combined_outfile)
 
 
 @pytest.mark.correctness
@@ -318,37 +351,6 @@ def test_score_loci_wls_returns_centered_matrix_for_dependence_estimation():
     assert scores.dtype == np.float64
     assert details["centered_matrix"].dtype == np.float64
     assert np.all(np.isfinite(details["centered_matrix"]))
-
-
-@pytest.mark.correctness
-def test_write_narrowpeak_summit_offsets_uses_wls_mean_centers(tmp_path):
-    peak_file = tmp_path / "peaks.bed"
-    peak_file.write_text(
-        "chr1\t100\t250\nchr1\t150\t250\nchr2\t0\t50\n",
-        encoding="utf-8",
-    )
-    summit_track_file = tmp_path / "chr1_summit_track.npz"
-    np.savez(
-        summit_track_file,
-        starts=np.array([100, 150, 200], dtype=np.int64),
-        centers=np.array([125, 175, 225], dtype=np.int64),
-        mean=np.array([1.0, 5.0, 2.0], dtype=np.float32),
-    )
-    chrom_cache = {
-        "chr1": {"summitTrackFile": str(summit_track_file)},
-        "chr2": {"summitTrackFile": None},
-    }
-    output_file = tmp_path / "pointsource.tsv"
-    ROCCO_IMPL._write_narrowpeak_summit_offsets(
-        str(peak_file),
-        chrom_cache,
-        str(output_file),
-    )
-    assert output_file.read_text(encoding="utf-8").splitlines() == [
-        "chr1_100_250\t75",
-        "chr1_150_250\t25",
-        "chr2_0_50\t-1",
-    ]
 
 
 @pytest.mark.correctness
@@ -596,11 +598,14 @@ def test_stationary_bootstrap_native_contract():
     np.testing.assert_array_equal(np.diff(source[2:9]), np.ones(6))
     np.testing.assert_array_equal(source[18:20], np.array([19.0, 0.0]))
 
-    invalid_calls = ((np.empty(0), 2, np.random.default_rng(0), -1),
+    invalid_calls = (
+        (np.empty(0), 2, np.random.default_rng(0), -1),
         (np.zeros((2, 2)), 2, np.random.default_rng(0), -1),
         (np.array([0.0, np.nan]), 2, np.random.default_rng(0), -1),
         (template, 0, np.random.default_rng(0), -1),
-        (template, 2, np.random.default_rng(0), -2), (template, 2, object(), -1))
+        (template, 2, np.random.default_rng(0), -2),
+        (template, 2, object(), -1),
+    )
     for call in invalid_calls:
         with pytest.raises((TypeError, ValueError)):
             native_draw(*call)
@@ -618,8 +623,10 @@ def test_stationary_budget_estimator_contract(monkeypatch):
     ranks = ROCCO_INFERENCE.stats.rankdata(scores[positive_mask], method="average")
     reflected = scores.copy()
     reflected[positive_mask] = np.quantile(
-        -scores[scores < 0.0], (ranks - 0.5) / ranks.size,
-        method="interpolated_inverted_cdf")
+        -scores[scores < 0.0],
+        (ranks - 0.5) / ranks.size,
+        method="interpolated_inverted_cdf",
+    )
     caps = np.quantile(reflected, (0.001, 0.999), method="interpolated_inverted_cdf")
     expected = np.clip(reflected, *caps)
     expected -= np.mean(expected)
@@ -631,12 +638,14 @@ def test_stationary_budget_estimator_contract(monkeypatch):
     counts = np.arange(1, 9)
     draw_index = [0]
     radius_calls = []
+
     def fake_draw(template, block_length, rng, radius):
         radius_calls.append(radius)
         draw = np.full(8, -2.0)
         draw[-counts[draw_index[0]] :] = 2.0
         draw_index[0] += 1
         return draw
+
     with monkeypatch.context() as patch:
         patch.setattr(ROCCO_INFERENCE, "_estimateStationaryNull", lambda _: (0.0, 1.0))
         patch.setattr(
@@ -658,7 +667,11 @@ def test_stationary_budget_estimator_contract(monkeypatch):
     assert strict_meta["nullTailOccupancy"] == pytest.approx(np.mean(null_occupancies))
     assert strict_meta["nullTailOccupancySD"] == pytest.approx(null_sd)
     assert strict_meta["nullTailMCSE"] == pytest.approx(null_sd / np.sqrt(8.0))
-    assert budget == strict_meta["budgetFraction"] == max(strict_meta["signedTailExcess"], 0.0)
+    assert (
+        budget
+        == strict_meta["budgetFraction"]
+        == max(strict_meta["signedTailExcess"], 0.0)
+    )
     assert strict_meta["localRadiusIntervals"] == 5 and radius_calls == [20_000] * 8
     rng = np.random.default_rng(20260831)
     size, rho = 8_192, 0.75
@@ -674,12 +687,22 @@ def test_stationary_budget_estimator_contract(monkeypatch):
             planted = null_track.copy()
             planted[: int(dose * size)] += 7.0
             values = [
-                estimateStationaryBootstrapBudget(planted, 32, numBootstrap=64,
-                    randomSeed=seed, returnDetails=True)[1]["signedTailExcess"]
+                estimateStationaryBootstrapBudget(
+                    planted,
+                    32,
+                    numBootstrap=64,
+                    randomSeed=seed,
+                    returnDetails=True,
+                )[1]["signedTailExcess"]
                 for seed in (17, 31, 59)
             ]
-            replay = estimateStationaryBootstrapBudget(planted, 32, numBootstrap=64,
-                randomSeed=17, returnDetails=True)[1]["signedTailExcess"]
+            replay = estimateStationaryBootstrapBudget(
+                planted,
+                32,
+                numBootstrap=64,
+                randomSeed=17,
+                returnDetails=True,
+            )[1]["signedTailExcess"]
             assert replay == values[0]
             medians.append(float(np.median(values)))
         assert abs(medians[0]) <= 0.005
@@ -723,28 +746,127 @@ def test_empirical_bayes_budget_lower_quantile_is_more_conservative():
 
 
 @pytest.mark.correctness
+def test_length_bins_do_not_get_finer_than_100bp():
+    lengths = np.arange(50, 275, 25, dtype=np.int64)
+    binned, representatives = ROCCO_SCORES._assign_length_bins(lengths, max_bins=24)
+
+    assert binned.shape == lengths.shape
+    assert representatives.size <= 2
+
+
+@pytest.mark.correctness
+def test_length_binning_reduces_ecdf_count():
+    binned_lengths, representatives = ROCCO_SCORES._assign_length_bins(
+        np.array([50, 52, 55, 90, 95, 400, 420]),
+        max_bins=3,
+    )
+    assert np.unique(binned_lengths).size <= 3
+    assert representatives.size <= 3
+    assert binned_lengths[0] == binned_lengths[1]
+    assert binned_lengths[-1] == binned_lengths[-2]
+
+
+@pytest.mark.correctness
+def test_small_end_to_end_subset(test_setup, tmp_path):
+    chrom = "chr21"
+    scores, details = score_loci_wls(
+        test_setup["matrices"][chrom][:, :5000],
+        interval_bp=50,
+        return_details=True,
+    )
+    assert scores.shape == (5000,)
+    budget_fraction, budget_meta = estimateStationaryBootstrapBudget(
+        scores,
+        101,
+        numBootstrap=8,
+        returnDetails=True,
+    )
+    assert 0.0 <= budget_fraction <= 1.0
+    assert budget_meta["effectiveCount"] >= 0.0
+    assert 1.0 <= budget_meta["effectiveTotalCount"] <= budget_meta["numLoci"]
+    candidate_mask = candidate_mask_from_wls(details["z_scores"], tail_z=2.0)
+    assert candidate_mask.shape == (5000,)
+
+    solution, objective, solve_details = solve_chrom_exact(
+        scores,
+        budget=0.02,
+        gamma=1.0,
+        return_details=True,
+    )
+    assert solve_details["budget_mode"] == "soft_selection_penalty"
+    assert solve_details["budget"] == pytest.approx(0.02)
+    chrom_outfile = chrom_solution_to_bed(
+        chrom,
+        test_setup["intervals"][chrom][:5000],
+        solution,
+        ID="subset",
+        output_dir=tmp_path,
+    )
+    assert os.path.exists(chrom_outfile)
+    assert np.isfinite(objective)
+
+
+# ---------------------------------------------------------------------------
+# updated ROCCO_IMPL-internal tests (YAML schema and in-memory summit offsets)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.correctness
+def test_compute_narrowpeak_summit_offsets_uses_wls_mean_centers(tmp_path):
+    peak_file = tmp_path / "peaks.bed"
+    peak_file.write_text(
+        "chr1\t100\t250\nchr1\t150\t250\nchr2\t0\t50\n",
+        encoding="utf-8",
+    )
+    chrom_cache = {
+        "chr1": {
+            "intervals": np.array([100, 150, 200], dtype=np.int64),
+            "intervalBP": 50,
+            "endBP": 250,
+            "effectMean": np.array([1.0, 5.0, 2.0], dtype=np.float32),
+        },
+        "chr2": {"effectMean": None},
+    }
+    offsets = ROCCO_IMPL._compute_narrowpeak_summit_offsets(
+        str(peak_file),
+        chrom_cache,
+    )
+    assert offsets == {
+        "chr1_100_250": 75,
+        "chr1_150_250": 25,
+        "chr2_0_50": -1,
+    }
+
+
+@pytest.mark.correctness
 def test_resolve_budgets_clips_final_budgets_to_fixed_range():
     chrom_cache = {
         chrom: {
             "budgetMetadata": {
-                "budgetBlocks": [{
-                    "blockID": 0,
-                    "numLoci": 1000,
-                    "budgetFraction": count / 1000.0,
-                    "effectiveCount": count,
-                    "effectiveTotalCount": 1000.0,
-                }]
+                "budgetBlocks": [
+                    {
+                        "blockID": 0,
+                        "numLoci": 1000,
+                        "budgetFraction": count / 1000.0,
+                        "effectiveCount": count,
+                        "effectiveTotalCount": 1000.0,
+                    }
+                ]
             }
         }
-        for chrom, count in {"chr1": 0.0, "chr2": 2.0, "chr3": 120.0,
-                             "chr4": 400.0}.items()
+        for chrom, count in {
+            "chr1": 0.0,
+            "chr2": 2.0,
+            "chr3": 120.0,
+            "chr4": 400.0,
+        }.items()
     }
     budgets, meta = ROCCO_IMPL._resolve_budgets(
         chrom_cache,
         {
-            "budget_posterior_quantile": 0.01,
+            "budgetPosteriorQuantile": 0.01,
             "budget": None,
-            "scale_chrom_budgets": 1.0,
+            "scaleChromBudgets": 1.0,
         },
     )
     assert meta["posteriorSummary"] == "beta_quantile"
@@ -808,9 +930,9 @@ def test_resolve_budgets_pools_chrom_block_units(monkeypatch):
     budgets, meta = ROCCO_IMPL._resolve_budgets(
         chrom_cache,
         {
-            "budget_posterior_quantile": 0.01,
+            "budgetPosteriorQuantile": 0.01,
             "budget": None,
-            "scale_chrom_budgets": 1.0,
+            "scaleChromBudgets": 1.0,
         },
     )
 
@@ -823,8 +945,9 @@ def test_resolve_budgets_pools_chrom_block_units(monkeypatch):
     assert list(captured["candidate_counts"].values()) == [1.0, 2.0, 3.0, 4.0]
     assert list(captured["total_counts"].values()) == [10.0, 10.0, 10.0, 10.0]
     assert budgets["chr1"]["posteriorBudgetFraction"] == pytest.approx(0.015)
-    assert [block["posteriorBudgetFraction"]
-            for block in budgets["chr2"]["budgetBlocks"]] == [0.03, 0.04]
+    assert [
+        block["posteriorBudgetFraction"] for block in budgets["chr2"]["budgetBlocks"]
+    ] == [0.03, 0.04]
     assert np.allclose(
         ROCCO_IMPL._solver_budget_blocks(budgets["chr1"]),
         np.array([[0.0, 5.0, 0.01], [5.0, 10.0, 0.02]]),
@@ -834,7 +957,9 @@ def test_resolve_budgets_pools_chrom_block_units(monkeypatch):
 
 
 @pytest.mark.correctness
-def test_solve_cached_chromosome_passes_block_budgets(monkeypatch, tmp_path):
+def test_solve_cached_chromosome_passes_block_budgets_and_blacklist_floor(
+    monkeypatch, tmp_path
+):
     captured = {}
 
     def fake_solve_chrom_exact(
@@ -872,11 +997,13 @@ def test_solve_cached_chromosome_passes_block_budgets(monkeypatch, tmp_path):
         fake_chrom_solution_to_bed,
     )
 
+    orig_scores = np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float64)
     ROCCO_IMPL._CHROM_SOLVE_PROCESS_STATE = {
         "chrom_cache": {
             "chr1": {
-                "scores": np.array([0.0, 1.0, 2.0, 3.0]),
-                "intervals": np.array([0, 50, 100, 150]),
+                "scores": orig_scores,
+                "intervals": np.array([0, 50, 100, 150], dtype=np.int64),
+                "blacklistMask": np.array([False, True, False, False], dtype=bool),
                 "gamma": 2.0,
             }
         },
@@ -884,16 +1011,23 @@ def test_solve_cached_chromosome_passes_block_budgets(monkeypatch, tmp_path):
             "chr1": {
                 "posteriorBudgetFraction": 0.15,
                 "budgetBlocks": [
-                    {"startIndex": 0, "stopIndex": 2,
-                     "posteriorBudgetFraction": 0.1},
-                    {"startIndex": 2, "stopIndex": 4,
-                     "posteriorBudgetFraction": 0.2},
+                    {
+                        "startIndex": 0,
+                        "stopIndex": 2,
+                        "posteriorBudgetFraction": 0.1,
+                    },
+                    {
+                        "startIndex": 2,
+                        "stopIndex": 4,
+                        "posteriorBudgetFraction": 0.2,
+                    },
                 ],
             }
         },
         "selection_penalty": None,
         "min_length_bp": None,
         "run_id": "test",
+        "output_dir": str(tmp_path),
     }
     try:
         chrom, objective, meta, solution, outfile = ROCCO_IMPL._solve_cached_chromosome(
@@ -907,6 +1041,8 @@ def test_solve_cached_chromosome_passes_block_budgets(monkeypatch, tmp_path):
     assert meta["budget_mode"] == "block_soft_selection_penalty"
     assert np.array_equal(solution, np.array([1, 0, 1, 0], dtype=np.uint8))
     assert outfile == str(tmp_path / "chr1.bed")
+    assert captured["scores"][1] == pytest.approx(-1.0e6)
+    assert orig_scores[1] == pytest.approx(1.0)
     assert captured["budget"] is None
     assert captured["gamma"] == pytest.approx(2.0)
     assert captured["selection_penalty"] is None
@@ -918,264 +1054,13 @@ def test_solve_cached_chromosome_passes_block_budgets(monkeypatch, tmp_path):
 
 
 @pytest.mark.correctness
-def test_length_bins_do_not_get_finer_than_100bp():
-    lengths = np.arange(50, 275, 25, dtype=np.int64)
-    binned, representatives = ROCCO_SCORES._assign_length_bins(lengths, max_bins=24)
-
-    assert binned.shape == lengths.shape
-    assert representatives.size <= 2
-
-
-@pytest.mark.correctness
-def test_build_chrom_cache_bam_uses_one_score_estimator_path(monkeypatch):
-    chrom_lengths = {"chr1": 8, "chr2": 12}
-    score_calls = []
-    dependence_calls = []
-    budget_calls = []
-
-    def fake_generate_chrom_matrix(chrom, *args, **kwargs):
-        n = chrom_lengths[chrom]
-        matrix = np.vstack((np.arange(n), np.arange(n) + 10.0))
-        return 50 * np.arange(n, dtype=int), matrix
-
-    def fake_score_loci_wls(chrom_matrix, **kwargs):
-        score_calls.append(kwargs.copy())
-        n = chrom_matrix.shape[1]
-        scores = np.linspace(0.0, 3.0, n, dtype=float)
-        centered = np.asarray(chrom_matrix, dtype=float) + 100.0
-        return scores, {
-            "centered_matrix": centered,
-            "mean": np.linspace(10.0, 13.0, n, dtype=float),
-            "z_scores": scores + 1.0,
-            "centeringMethod": "savgolOrder0",
-            "centeringWindowBP": 1_250_000,
-            "centeringWindowBins": n if n % 2 else n - 1,
-        }
-
-    def fake_choose_dependence_span(matrices, coordinates, step_bp, **kwargs):
-        dependence_calls.append(
-            {
-                "matrices": {
-                    chromosome: np.asarray(matrix).copy()
-                    for chromosome, matrix in matrices.items()
-                },
-                "coordinates": {
-                    chromosome: np.asarray(values).copy()
-                    for chromosome, values in coordinates.items()
-                },
-                "step_bp": step_bp,
-                "kwargs": kwargs,
-            }
-        )
-        return (
-            3,
-            2,
-            4,
-            {
-                "estimateBP": 150.0,
-                "lowerBP": 100.0,
-                "upperBP": 200.0,
-                "workingSpanBP": 550.0,
-                "workingSpanIntervals": 11,
-            },
-        )
-
-    def fake_budget_estimator(score_track, block_length, **kwargs):
-        scores = np.asarray(score_track, dtype=float)
-        observed_len = int(scores.size)
-        budget_calls.append((scores.copy(), block_length, kwargs.copy()))
-        return 0.05, _stationaryBlockMeta(observed_len, block_length, kwargs)
-
-    monkeypatch.setattr(ROCCO_IMPL, "generate_chrom_matrix", fake_generate_chrom_matrix)
-    monkeypatch.setattr(ROCCO_IMPL, "score_loci_wls", fake_score_loci_wls)
-    monkeypatch.setattr(
-        ROCCO_IMPL, "choose_dependence_span", fake_choose_dependence_span
-    )
-    monkeypatch.setattr(
-        ROCCO_IMPL,
-        "estimateStationaryBootstrapBudget",
-        fake_budget_estimator,
-    )
-
-    args = {
-        "chrom_sizes_file": None,
-        "step": 50,
-        "round_digits": 5,
-        "effective_genome_size": None,
-        "norm_method": "RPKM",
-        "min_mapping_score": 0,
-        "flag_include": None,
-        "flag_exclude": None,
-        "extend_reads": 0,
-        "center_reads": False,
-        "ignore_for_norm": [],
-        "scale_factor": 1.0,
-        "threads": 1,
-        "input_track_type": "bam",
-        "score_lower_bound_z": 1.0,
-        "score_prior_df": 5.0,
-        "score_min_effect": None,
-        "score_precision_floor_ratio": 0.01,
-        "budget_bootstrap_draws": 8,
-        "budget_threshold_z": 2.0,
-        "budget_bootstrap_seed": 42,
-        "no_local_bootstrap_radius": False,
-        "num_null_blocks": 4,
-        "gamma": 2.5,
-        "peak_mode": None,
-        "window_bp": 50000,
-        "window_count": 256,
-        "working_quantile": 0.9,
-        "bootstrap_draws": 500,
-    }
-
-    chrom_cache = ROCCO_IMPL._build_chrom_cache(
-        ["chr1", "chr2"],
-        ["track1.bam", "track2.bam"],
-        args,
-    )
-
-    assert len(dependence_calls) == 1
-    assert dependence_calls[0]["step_bp"] == 50
-    assert [call["interval_bp"] for call in score_calls] == [50, 50]
-    for chromosome, n_loci in chrom_lengths.items():
-        expected_centered = (
-            np.vstack((np.arange(n_loci), np.arange(n_loci) + 10.0)) + 100.0
-        )
-        assert np.array_equal(
-            dependence_calls[0]["matrices"][chromosome], expected_centered
-        )
-        chromosome_budget_calls = budget_calls[:4]
-        budget_calls = budget_calls[4:]
-        assert np.allclose(
-            np.concatenate([call[0] for call in chromosome_budget_calls]),
-            np.linspace(0.0, 3.0, n_loci),
-        )
-        assert [call[1] for call in chromosome_budget_calls] == [11] * 4
-        assert [call[2]["numBootstrap"] for call in chromosome_budget_calls] == [8] * 4
-        diagnostics = chrom_cache[chromosome]["dependenceDiagnostics"]
-        assert diagnostics["estimateBP"] == 150.0
-        assert diagnostics["workingSpanIntervals"] == 11
-        assert diagnostics["workingSpanBP"] == 550.0
-        assert chrom_cache[chromosome]["gamma"] == 2.5
-    all_budget_blocks = [
-        block
-        for chromosome in chrom_cache.values()
-        for block in chromosome["budgetMetadata"]["budgetBlocks"]
-    ]
-    assert [block["bootstrapBlockLength"] for block in all_budget_blocks] == [11] * 8
-    assert all({"blockID", "startIndex", "stopIndex", "startBP", "stopBP",
-                "numLoci", "budgetFraction", "effectiveCount",
-                "effectiveTotalCount"} <= set(block) for block in all_budget_blocks)
-    assert all(not any("_" in key for key in block) for block in all_budget_blocks)
-
-
-@pytest.mark.correctness
-@pytest.mark.parametrize(
-    ("peak_mode", "expected_summit_calls"),
-    [(None, 0), ("narrow", 1), ("broad", 0), ("both", 1)],
-)
-def test_build_chrom_cache_peak_modes(monkeypatch, peak_mode, expected_summit_calls):
-    summit_calls = []
-
-    def fake_generate_chrom_matrix(chrom, *args, **kwargs):
-        return 50 * np.arange(64, dtype=int), np.zeros((1, 64), dtype=float)
-
-    def fake_score_loci_wls(chrom_matrix, **kwargs):
-        scores = np.linspace(-1.0, 2.5, chrom_matrix.shape[1], dtype=float)
-        return scores, {
-            "centered_matrix": np.zeros_like(chrom_matrix, dtype=float),
-            "mean": scores.copy(),
-            "z_scores": scores + 2.0,
-            "centeringMethod": "savgolOrder0",
-            "centeringWindowBP": 1_250_000,
-            "centeringWindowBins": 63,
-        }
-
-    def fake_choose_dependence_span(*args, **kwargs):
-        return (
-            5,
-            4,
-            6,
-            {
-                "estimateBP": 250.0,
-                "lowerBP": 200.0,
-                "upperBP": 300.0,
-                "workingSpanBP": 250.0,
-                "workingSpanIntervals": 5,
-            },
-        )
-
-    def fake_budget_estimator(score_track, block_length, **kwargs):
-        observed_len = int(np.asarray(score_track).size)
-        return 0.05, _stationaryBlockMeta(observed_len, block_length, kwargs)
-
-    def fake_summit_track(chrom, intervals, effect_mean):
-        summit_calls.append((chrom, intervals.copy(), effect_mean.copy()))
-        return None
-
-    monkeypatch.setattr(ROCCO_IMPL, "generate_chrom_matrix", fake_generate_chrom_matrix)
-    monkeypatch.setattr(ROCCO_IMPL, "score_loci_wls", fake_score_loci_wls)
-    monkeypatch.setattr(
-        ROCCO_IMPL, "choose_dependence_span", fake_choose_dependence_span
-    )
-    monkeypatch.setattr(
-        ROCCO_IMPL,
-        "estimateStationaryBootstrapBudget",
-        fake_budget_estimator,
-    )
-    monkeypatch.setattr(ROCCO_IMPL, "_cpy_narrowpeak_summit_track", fake_summit_track)
-
-    args = {
-        "chrom_sizes_file": None,
-        "step": 50,
-        "round_digits": 5,
-        "effective_genome_size": None,
-        "norm_method": "RPKM",
-        "min_mapping_score": 0,
-        "flag_include": None,
-        "flag_exclude": None,
-        "extend_reads": 0,
-        "center_reads": False,
-        "ignore_for_norm": [],
-        "scale_factor": 1.0,
-        "threads": 1,
-        "input_track_type": "bam",
-        "score_lower_bound_z": 1.0,
-        "score_prior_df": 5.0,
-        "score_min_effect": None,
-        "score_precision_floor_ratio": 0.01,
-        "budget_bootstrap_draws": 8,
-        "budget_threshold_z": 2.0,
-        "budget_bootstrap_seed": 42,
-        "no_local_bootstrap_radius": False,
-        "num_null_blocks": 4,
-        "gamma": 0.25,
-        "peak_mode": peak_mode,
-        "window_bp": 50000,
-        "window_count": 256,
-        "working_quantile": 0.9,
-        "bootstrap_draws": 500,
-    }
-
-    chrom_cache = ROCCO_IMPL._build_chrom_cache(
-        ["chr1"],
-        ["track.bam"],
-        args,
-    )
-
-    assert len(summit_calls) == expected_summit_calls
-    assert "effectMean" not in chrom_cache["chr1"]
-    assert chrom_cache["chr1"]["gamma"] == pytest.approx(0.25)
-    assert chrom_cache["chr1"]["dependenceDiagnostics"]["estimateBP"] == 250.0
-
-
-@pytest.mark.correctness
-def test_broad_parent_merging_uses_working_span_not_median_radius(monkeypatch):
+def test_broad_parent_merging_uses_working_span_and_masks_blacklist(monkeypatch):
     intervals = 50 * np.arange(8, dtype=np.int64)
     weak_solution = np.array([1, 1, 0, 0, 0, 0, 1, 1], dtype=np.uint8)
+    captured_weak_scores = []
 
-    def fake_solve_chrom_exact(*args, **kwargs):
+    def fake_solve_chrom_exact(scores, *args, **kwargs):
+        captured_weak_scores.append(np.asarray(scores, dtype=np.float64).copy())
         return (
             weak_solution,
             0.0,
@@ -1192,6 +1077,9 @@ def test_broad_parent_merging_uses_working_span_not_median_radius(monkeypatch):
             "solution": np.array([1, 0, 0, 0, 0, 0, 1, 0], dtype=np.uint8),
             "intervals": intervals,
             "zScores": np.ones(8),
+            "blacklistMask": np.array(
+                [False, False, True, False, False, False, False, False], dtype=bool
+            ),
             "gamma": 1.0,
             "intervalBP": 50,
             "dependenceDiagnostics": {"workingSpanIntervals": 3},
@@ -1201,708 +1089,1816 @@ def test_broad_parent_merging_uses_working_span_not_median_radius(monkeypatch):
         chrom_cache,
         {"chr1": {"posteriorBudgetFraction": 0.05}},
         {
-            "broad_score_lower_bound_z": 0.0,
-            "broad_max_gap_bp": None,
-            "broad_min_peak_bp": 1,
+            "broadScoreLowerBoundZ": 0.0,
+            "broadMaxGapBP": None,
+            "broadMinPeakBP": 1,
         },
     )
 
     assert records == [("chr1", 0, 400)]
     assert block_map[("chr1", 0, 400)] == [(0, 50), (300, 350)]
+    assert captured_weak_scores[0][2] == pytest.approx(-1.0e6)
+
+
+# ---------------------------------------------------------------------------
+# constants, config, exports, ccounts adapter, H1/H2/C3/C4, and CLI
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.correctness
-def test_length_binning_reduces_ecdf_count():
-    binned_lengths, representatives = ROCCO_SCORES._assign_length_bins(
-        np.array([50, 52, 55, 90, 95, 400, 420]),
-        max_bins=3,
-    )
-    assert np.unique(binned_lengths).size <= 3
-    assert representatives.size <= 3
-    assert binned_lengths[0] == binned_lengths[1]
-    assert binned_lengths[-1] == binned_lengths[-2]
+def test_package_all_exports_resolve():
+    assert rocco_module.__version__ == "1.15.0b0"
+    for name in rocco_module.__all__:
+        assert getattr(rocco_module, name) is not None
 
 
 @pytest.mark.correctness
-def test_generate_chrom_matrix_counts_bam_with_native_backend(tmp_path):
-    bam_path = tmp_path / "toy.bam"
-    chrom_sizes_path = tmp_path / "toy.sizes"
-    chrom_sizes_path.write_text("chr1\t500\n", encoding="utf-8")
-    _write_toy_bam(bam_path)
+def test_constants_ccounts_assemblies_and_blacklists(tmp_path):
+    assert set(DEFAULT_EFFECTIVE_GENOME_SIZES) == set(ccounts.assemblyChromosomeSizes)
+    hg38_sizes = resolveGenomeSizes(genomeName="hg38")
+    assert hg38_sizes["chr21"] == 46_709_983
 
-    intervals, count_matrix = generate_chrom_matrix(
-        "chr1",
-        [str(bam_path)],
-        str(chrom_sizes_path),
-        step=50,
-        effective_genome_size=150,
-        norm_method="RPGC",
-        flag_exclude=0,
-        ignore_for_norm=[],
-        round_digits=6,
+    hg38_bl = resolveBlacklistRanges(genomeName="hg38", chromSizes=hg38_sizes)
+    assert "chr21" in hg38_bl and len(hg38_bl["chr21"]) > 0
+
+    # 5 size-only assemblies cleanly return empty blacklist dict
+    for assembly in ("danRer11", "rn6", "rn7", "rn8", "sacCer2"):
+        sizes = resolveGenomeSizes(genomeName=assembly)
+        assert len(sizes) > 0
+        assert resolveBlacklistRanges(genomeName=assembly, chromSizes=sizes) == {}
+
+    # custom gzipped BED3 override clamped to chromSizes and merged
+    bl_gz = tmp_path / "custom.blacklist.bed.gz"
+    with gzip.open(bl_gz, "wt", encoding="utf-8") as handle:
+        handle.write("# comment\n")
+        handle.write("chr1\t100\t250\n")
+        handle.write("chr1\t200\t400\n")
+        handle.write("chr1\t900\t5000\n")
+        handle.write("chrMissing\t0\t100\n")
+    custom_bl = resolveBlacklistRanges(
+        blacklistFile=bl_gz,
+        chromSizes={"chr1": 1000},
     )
-
-    assert intervals.tolist() == [100, 150, 200]
-    assert count_matrix.shape == (1, 3)
-    assert np.allclose(count_matrix[0], np.array([2.0, 2.0, 1.0]))
+    assert custom_bl == {"chr1": ((100, 400), (900, 1000))}
+    assert (
+        resolveBlacklistRanges(
+            genomeName="hg38", useBlacklist=False, chromSizes=hg38_sizes
+        )
+        == {}
+    )
+    assert (
+        resolveEffectiveGenomeSizeBP(
+            chromSizes={"chr1": 1000, "chrX": 500},
+            blacklistRanges=custom_bl,
+            excludeForNorm=("chrX",),
+        )
+        == 600
+    )
 
 
 @pytest.mark.correctness
-def test_generate_chrom_matrix_smooths_each_bam_by_fragment_length(
-    monkeypatch, tmp_path
-):
-    bam_a = tmp_path / "frag75.bam"
-    bam_b = tmp_path / "frag10.bam"
-    chrom_sizes_path = tmp_path / "toy_frag_smooth.sizes"
-    bam_a.write_bytes(b"")
-    bam_b.write_bytes(b"")
-    chrom_sizes_path.write_text("chr1\t125\n", encoding="utf-8")
-    monkeypatch.setattr(ROCCO_READTRACKS, "_BAM_COUNT_METADATA_CACHE", {})
-
-    class FakeNativeCounts:
-        def is_alignment_paired_end(self, *args, **kwargs):
-            return False
-
-        def get_alignment_read_length(self, *args, **kwargs):
-            return 25
-
-        def get_alignment_mapped_read_count(self, *args, **kwargs):
-            return 1000000, 1000000
-
-        def get_alignment_fragment_length(self, bam_file, **kwargs):
-            return 75 if bam_file == str(bam_a) else 10
-
-        def get_alignment_chrom_range(self, *args, **kwargs):
-            return 0, 125
-
-        def count_alignment_region(self, bam_file, *args, **kwargs):
-            if bam_file == str(bam_a):
-                return np.array([0.0, 0.0, 4.0, 8.0, 0.0], dtype=np.float32)
-            return np.array([0.0, 5.0, 0.0, 0.0, 0.0], dtype=np.float32)
-
-    monkeypatch.setattr(ROCCO_READTRACKS, "_hts_counts", FakeNativeCounts())
-
-    intervals, count_matrix = generate_chrom_matrix(
-        "chr1",
-        [str(bam_a), str(bam_b)],
-        str(chrom_sizes_path),
-        step=25,
-        norm_method="CPM",
-        flag_exclude=0,
-        ignore_for_norm=[],
-        round_digits=6,
-        num_processors=1,
-    )
-
-    assert intervals.tolist() == [25, 50, 75, 100]
-    assert np.allclose(
-        count_matrix,
-        np.array(
-            [
-                [1.333333, 4.0, 4.0, 4.0],
-                [5.0, 0.0, 0.0, 0.0],
-            ]
+def test_config_yaml_overrides_path_resolution_and_validation(tmp_path, monkeypatch):
+    cfg_dir = tmp_path / "cfg"
+    cwd_dir = tmp_path / "cwd"
+    cfg_dir.mkdir()
+    cwd_dir.mkdir()
+    sizes_file = cfg_dir / "toy.sizes"
+    sizes_file.write_text("chr1\t10000\nchr2\t10000\n", encoding="utf-8")
+    bl_cwd = cwd_dir / "override.bed"
+    bl_cwd.write_text("chr1\t0\t500\n", encoding="utf-8")
+    yaml_path = cfg_dir / "run.yaml"
+    yaml_path.write_text(
+        yaml.safe_dump(
+            {
+                "experimentName": "demo",
+                "genomeParams": {
+                    "chromSizesFile": "toy.sizes",
+                    "chromosomes": "chr1, chr2",
+                },
+                "inputParams": {
+                    "bamFiles": ["a.bam", "b.bam"],
+                },
+                "countingParams": {
+                    "intervalSizeBP": 100,
+                    "extendFrom5pBP": [150, 180],
+                },
+                "peakParams": {
+                    "peakMode": "both",
+                },
+                "outputParams": {
+                    "outputFile": "out.bed",
+                },
+            }
         ),
+        encoding="utf-8",
     )
 
-
-@pytest.mark.correctness
-def test_generate_chrom_matrix_low_memory_uses_float32(tmp_path):
-    bam_path = tmp_path / "toy_lowmem.bam"
-    chrom_sizes_path = tmp_path / "toy_lowmem.sizes"
-    chrom_sizes_path.write_text("chr1\t500\n", encoding="utf-8")
-    _write_toy_bam(bam_path)
-
-    _, count_matrix = generate_chrom_matrix(
-        "chr1",
-        [str(bam_path)],
-        str(chrom_sizes_path),
-        step=50,
-        effective_genome_size=150,
-        norm_method="RPGC",
-        flag_exclude=0,
-        ignore_for_norm=[],
-        round_digits=6,
-        low_memory=True,
-    )
-
-    assert count_matrix.dtype == np.float32
-    assert np.all(np.isfinite(count_matrix))
-
-
-@pytest.mark.correctness
-@pytest.mark.skipif(not BIGWIG_AVAILABLE, reason="pyBigWig not installed")
-def test_generate_chrom_matrix_reads_bigwig_scores_directly(tmp_path):
-    bw_path = tmp_path / "toy.bw"
-    chrom_sizes_path = tmp_path / "toy_bw.sizes"
-    chrom_sizes_path.write_text("chr1\t500\n", encoding="utf-8")
-    _write_toy_bigwig(
-        bw_path,
-        entries=[
-            (0, 50, -7.1256789),
-            (100, 150, 12.75),
-            (150, 200, 0.25),
+    monkeypatch.chdir(cwd_dir)
+    cfg = resolveConfig(
+        yaml_path,
+        overrides=[
+            "countingParams.intervalSizeBP=50",
+            "countingParams.intervalSizeBP=100",
+            "genomeParams.chromosomes=chr1",
+            "genomeParams.blacklistFile=override.bed",
+            "outputParams.outputFile=cli_out.bed",
         ],
     )
+    # rightmost --set wins while YAML paths resolve from cfg_dir and --set paths resolve from cwd
+    assert cfg.countingParams.intervalSizeBP == 100
+    assert cfg.genomeParams.chromosomes == ("chr1",)
+    assert cfg.genomeParams.chromSizesFile == str(sizes_file.resolve())
+    assert cfg.genomeParams.blacklistFile == str(bl_cwd.resolve())
+    assert cfg.inputParams.samples[0].path == str((cfg_dir / "a.bam").resolve())
+    assert cfg.outputParams.outputFile == str((cwd_dir / "cli_out.bed").resolve())
+    assert cfg.countingParams.extendFrom5pBP == (150, 180)
+    assert cfg.peakParams.scorePriorDF == pytest.approx(10.0)
+    assert cfg.peakParams.scorePrecisionFloorRatio == pytest.approx(0.01)
 
-    intervals, score_matrix = generate_chrom_matrix(
-        "chr1",
-        [str(bw_path)],
-        str(chrom_sizes_path),
-        step=999,
-        round_digits=2,
-    )
-
-    assert intervals.tolist() == [0, 50, 100, 150]
-    assert score_matrix.shape == (1, 4)
-    assert score_matrix[0, 0] == pytest.approx(-7.1256789, abs=5.0e-7)
-    assert np.isnan(score_matrix[0, 1])
-    assert np.allclose(score_matrix[0, 2:], np.array([12.75, 0.25]))
-
-
-@pytest.mark.correctness
-def test_native_fragment_length_estimation_for_single_end_bam(tmp_path):
-    bam_path = tmp_path / "single_end_frag.bam"
-    _write_single_end_fragment_bam(bam_path, fragment_length=80, read_length=30)
-
-    fragment_length = ROCCO_READTRACKS._hts_counts.get_alignment_fragment_length(
-        str(bam_path),
-        max_insert_size=200,
-        block_size=256,
-        rolling_chunk_size=8,
-        lag_step=1,
-        early_exit=32,
-        fallback=0,
-    )
-
-    assert 70 <= int(fragment_length) <= 90
-
-
-@pytest.mark.correctness
-def test_single_end_fragment_inference_is_used_for_counting(tmp_path):
-    bam_path = tmp_path / "single_end_count.bam"
-    _write_single_end_fragment_bam(bam_path, fragment_length=80, read_length=30)
-
-    metadata = ROCCO_READTRACKS._get_bam_count_metadata(
-        str(bam_path),
-        step=25,
-        norm_method="RPGC",
-        effective_genome_size=2000,
-        ignore_for_norm=[],
-        extend_reads=0,
-        num_processors=1,
-    )
-
-    assert metadata["paired_end"] is False
-    assert metadata["paired_end_mode"] is False
-    assert int(metadata["read_length"]) == 30
-    assert int(metadata["norm_read_length"]) >= 70
-    assert int(metadata["resolved_extend_bp"]) >= 70
-
-
-@pytest.mark.correctness
-def test_raw_count_matrix_uses_native_interval_counter(tmp_path):
-    bam_path = tmp_path / "toy.bam"
-    peak_path = tmp_path / "toy_peaks.bed"
-    output_path = tmp_path / "toy_counts.tsv"
-    _write_toy_bam(bam_path)
-    peak_path.write_text(
-        "chr1\t90\t110\n" "chr1\t100\t150\n" "chr1\t150\t210\n",
-        encoding="utf-8",
-    )
-
-    count_matrix_path = raw_count_matrix(
-        [str(bam_path)],
-        str(peak_path),
-        str(output_path),
-    )
-    rows = Path(count_matrix_path).read_text(encoding="utf-8").strip().splitlines()
-    assert rows[0] == "peak_name\ttoy"
-    assert rows[1] == "chr1_90_110\t1"
-    assert rows[2] == "chr1_100_150\t2"
-    assert rows[3] == "chr1_150_210\t2"
-
-
-@pytest.mark.correctness
-def test_get_ecdf_counts_sampled_intervals_in_native_batches(monkeypatch, tmp_path):
-    bam_a = tmp_path / "a.bam"
-    bam_b = tmp_path / "b.bam"
-    bam_a.write_bytes(b"")
-    bam_b.write_bytes(b"")
-    native_calls = []
-
-    class FakeNativeCounts:
-        def count_alignment_intervals(
-            self,
-            alignment_path,
-            chromosomes,
-            starts,
-            ends,
-            **kwargs,
-        ):
-            native_calls.append(
-                (alignment_path, list(chromosomes), list(starts), list(ends), kwargs)
-            )
-            if alignment_path == str(bam_a):
-                return np.array([2.0, 4.0], dtype=np.float32)
-            return np.array([6.0, 8.0], dtype=np.float32)
-
-    def fail_alignment_file(*args, **kwargs):
-        raise AssertionError("ECDF sampling should use native interval batches")
-
-    monkeypatch.setattr(
-        ROCCO_SCORES,
-        "_random_intervals",
-        lambda *args, **kwargs: [("chr1", 10, 110), ("chr2", 20, 120)],
-    )
-    monkeypatch.setattr(ROCCO_SCORES, "_hts_counts", FakeNativeCounts())
-    monkeypatch.setattr(ROCCO_SCORES.pysam, "AlignmentFile", fail_alignment_file)
-
-    empirical_null = ROCCO_SCORES.get_ecdf(
-        [str(bam_a), str(bam_b)],
-        length=100,
-        chrom_sizes_file=str(tmp_path / "chrom.sizes"),
-        nsamples=2,
-        sample_scaling_constants=[0.5, 2.0],
-        seed=7,
-        row_scale=100,
-        pc=1,
-        thread_count=3,
-    )
-
-    transformed = np.log2(np.array([[2.0, 13.0], [3.0, 17.0]]))
-    expected = np.sort(np.percentile(transformed, 75, axis=1))
-    assert np.allclose(empirical_null.values, expected)
-    assert len(native_calls) == 2
-    for _, chromosomes, starts, ends, kwargs in native_calls:
-        assert chromosomes == ["chr1", "chr2"]
-        assert starts == [10, 20]
-        assert ends == [110, 120]
-        assert kwargs["one_read_per_bin"] == 1
-        assert kwargs["thread_count"] == 3
-        assert (kwargs["min_mapping_quality"], kwargs["flag_exclude"]) == (20, 3844)
-        assert kwargs["count_mode"] == "coverage"
-
-
-@pytest.mark.correctness
-def test_multi_ecdf_serial_path_avoids_pool(monkeypatch, tmp_path):
-    bam_path = tmp_path / "toy.bam"
-    bam_path.write_bytes(b"")
-    calls = []
-
-    def fake_get_ecdf(
-        bam_files,
-        length,
-        chrom_sizes_file,
-        nsamples,
-        sample_scaling_constants,
-        seed,
-        null_stat,
-        trim_proportion,
-        row_scale,
-        pc,
-        thread_count,
+    # unknown keys, whole-section replacement, list indexing, bool numerics, unknown contigs
+    with pytest.raises(ValueError, match="Unknown"):
+        loadConfig({"unknownSection": {"a": 1}})
+    with pytest.raises(ValueError, match="Unknown"):
+        applyConfigOverrides({}, ["peakParams.notARealKey=1"])
+    with pytest.raises(ValueError, match="Unknown"):
+        applyConfigOverrides({}, ["genomeParams={name: hg38}"])
+    with pytest.raises(ValueError, match="Unknown"):
+        applyConfigOverrides({}, ["inputParams.samples[0].name=foo"])
+    for bad_override in (
+        "countingParams.intervalSizeBP=true",
+        "peakParams.gamma=false",
+        "peakParams.scorePriorDF=true",
+        "genomeParams.effectiveGenomeSizeBP=true",
+        "genomeParams.chromosomes=chrDoesNotExist",
+        "countingParams.normMethod=BPM",
+        "countingParams.extendFrom5pBP=[150]",
+        "countingParams.inferFragmentLength=true",
+        "countingParams.bamInputMode=fragments",
     ):
-        calls.append(
-            (
-                bam_files,
-                int(length),
-                chrom_sizes_file,
-                int(nsamples),
-                sample_scaling_constants,
-                seed,
-                row_scale,
-                pc,
-                thread_count,
-            )
-        )
-        return ROCCO_SCORES.EmpiricalNull(np.array([float(length)]))
-
-    def fail_get_context(*args, **kwargs):
-        raise AssertionError("proc=1 should not create a multiprocessing pool")
-
-    monkeypatch.setattr(ROCCO_SCORES, "get_ecdf", fake_get_ecdf)
-    monkeypatch.setattr(ROCCO_SCORES.multiprocessing, "get_context", fail_get_context)
-
-    result = ROCCO_SCORES.multi_ecdf(
-        [str(bam_path)],
-        np.array([200, 100, 200]),
-        str(tmp_path / "chrom.sizes"),
-        nsamples_per_length=9,
-        sample_scaling_constants=[1.5],
-        seed=11,
-        proc=1,
-        row_scale=50,
-        pc=2,
-        thread_count=4,
-    )
-
-    assert list(result.keys()) == [100, 200]
-    assert [call[1] for call in calls] == [100, 200]
-    assert all(call[3:] == (9, [1.5], 11, 50, 2, 4) for call in calls)
+        with pytest.raises(ValueError):
+            resolveConfig(yaml_path, overrides=[bad_override])
 
 
 @pytest.mark.correctness
-def test_score_peaks_regenerates_stale_count_matrix(monkeypatch, tmp_path):
-    bam_path = tmp_path / "toy.bam"
-    peak_path = tmp_path / "peaks.bed"
-    count_path = tmp_path / "counts.tsv"
-    output_path = tmp_path / "scored.bed"
-    bam_path.write_bytes(b"")
-    peak_path.write_text(
-        "chr1\t0\t100\n" "chr1\t100\t200\n",
-        encoding="utf-8",
-    )
-    count_path.write_text(
-        "peak_name\ttoy\n" "chr1_0_100\t1\n",
-        encoding="utf-8",
-    )
-    regenerate_calls = []
+def test_config_source_kind_invariants_and_build_source_specs(tmp_path):
+    sizes_file = tmp_path / "toy.sizes"
+    sizes_file.write_text("chr1\t10000\n", encoding="utf-8")
 
-    def fake_raw_count_matrix(bam_files, peak_file, output_file, bed_columns=3):
-        regenerate_calls.append((bam_files, peak_file, output_file, bed_columns))
-        Path(output_file).write_text(
-            "peak_name\ttoy\n" "chr1_0_100\t4\n" "chr1_100_200\t6\n",
-            encoding="utf-8",
-        )
-        return output_file
-
-    class FakeAlignmentFile:
-        mapped = 100
-
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def count(self, *args, **kwargs):
-            return 0
-
-        def close(self):
-            pass
-
-    def fake_multi_ecdf(bam_files, lengths, chrom_sizes_file, **kwargs):
-        return {
-            int(length): ROCCO_SCORES.EmpiricalNull(np.array([0.0, 100.0]))
-            for length in np.asarray(lengths)
-        }
-
-    monkeypatch.setattr(ROCCO_SCORES, "raw_count_matrix", fake_raw_count_matrix)
-    monkeypatch.setattr(ROCCO_SCORES, "get_read_length", lambda *args, **kwargs: 100)
-    monkeypatch.setattr(ROCCO_SCORES.pysam, "AlignmentFile", FakeAlignmentFile)
-    monkeypatch.setattr(ROCCO_SCORES, "multi_ecdf", fake_multi_ecdf)
-
-    with ROCCO_SCORES.pd.option_context("mode.copy_on_write", True):
-        scores, _, _ = ROCCO_SCORES.score_peaks(
-            [str(bam_path)],
-            chrom_sizes_file=str(tmp_path / "chrom.sizes"),
-            peak_file=str(peak_path),
-            count_matrix_file=str(count_path),
-            effective_genome_size=10000,
-            output_file=str(output_path),
-            ecdf_nsamples=2,
-            proc=1,
-        )
-
-    assert len(regenerate_calls) == 1
-    assert scores.shape == (2,)
-    output_rows = output_path.read_text(encoding="utf-8").splitlines()
-    assert len(output_rows) == 2
-    assert all(row.split("\t")[8] == "-1" for row in output_rows)
-
-
-@pytest.mark.correctness
-def test_build_chrom_cache_preserves_bigwig_rows_and_bypasses_wls(monkeypatch):
-    raw_matrix = None
-    dependence_calls = []
-    direct_budget_calls = []
-
-    def fake_generate_chrom_matrix(chrom, *args, **kwargs):
-        return np.array([0, 50, 100, 150], dtype=int), raw_matrix.copy()
-
-    def fail_score_loci_wls(*args, **kwargs):
-        raise AssertionError("bigWig inputs should bypass WLS scoring")
-
-    def fail_bam_centering(*args, **kwargs):
-        raise AssertionError("bigWig inputs should bypass BAM centering")
-
-    def fake_choose_dependence_span(matrices, coordinates, step_bp, **kwargs):
-        dependence_calls.append(
+    # reject RPGC on H5AD and non-mass countMode
+    with pytest.raises(ValueError, match="RPGC"):
+        resolveConfig(
             {
-                "matrix": np.asarray(matrices["chr1"]).copy(),
-                "step_bp": step_bp,
+                "genomeParams": {"chromSizesFile": str(sizes_file)},
+                "inputParams": {"files": [str(tmp_path / "a.h5ad")]},
+                "countingParams": {"normMethod": "RPGC"},
             }
         )
-        return (
-            3,
-            2,
-            4,
+    with pytest.raises(ValueError, match="RPGC"):
+        resolveConfig(
             {
-                "estimateBP": 150.0,
-                "lowerBP": 100.0,
-                "upperBP": 200.0,
-                "workingSpanBP": 550.0,
-                "workingSpanIntervals": 11,
-            },
+                "genomeParams": {"chromSizesFile": str(sizes_file)},
+                "inputParams": {"files": [str(tmp_path / "a.bam")]},
+                "countingParams": {"normMethod": "RPGC", "countMode": "center"},
+            }
         )
 
-    def fake_budget_estimator(scores, block_length, **kwargs):
-        scores_ = np.asarray(scores, dtype=float)
-        direct_budget_calls.append((scores_, block_length, kwargs))
-        return 0.05, _stationaryBlockMeta(scores_.size, block_length, kwargs)
-
-    monkeypatch.setattr(ROCCO_IMPL, "generate_chrom_matrix", fake_generate_chrom_matrix)
-    monkeypatch.setattr(ROCCO_IMPL, "score_loci_wls", fail_score_loci_wls)
-    monkeypatch.setattr(
-        ROCCO_INFERENCE, "_savgol_order_zero_baseline", fail_bam_centering
-    )
-    monkeypatch.setattr(
-        ROCCO_IMPL,
-        "estimateStationaryBootstrapBudget",
-        fake_budget_estimator,
-    )
-    monkeypatch.setattr(
-        ROCCO_IMPL, "choose_dependence_span", fake_choose_dependence_span
-    )
-
-    cases = [
-        (
-            np.array([[-2.125, 5.5, 12.75, 0.25]]),
-            np.array([-2.125, 5.5, 12.75, 0.25]),
-            "direct",
-        ),
-        (
-            np.array([[-2.125, np.nan, 12.75, 0.25], [-1.25, 5.5, np.nan, 2.25]]),
-            np.array([-1.6875, 5.5, 12.75, 1.25]),
-            "directMedian",
-        ),
-    ]
-    for case_index, (raw_values, expected_scores, scoring_method) in enumerate(cases):
-        raw_matrix = raw_values
-        input_files = [f"track{index}.bw" for index in range(raw_values.shape[0])]
-        args = {
-            "chrom_sizes_file": None,
-            "step": 50,
-            "round_digits": 2,
-            "effective_genome_size": None,
-            "norm_method": "RPGC",
-            "min_mapping_score": 0,
-            "flag_include": None,
-            "flag_exclude": None,
-            "extend_reads": 0,
-            "center_reads": False,
-            "ignore_for_norm": [],
-            "scale_factor": 1.0,
-            "threads": 1,
-            "input_track_type": "bigwig",
-            "score_lower_bound_z": 1.0,
-            "score_prior_df": 5.0,
-            "score_min_effect": None,
-            "score_precision_floor_ratio": 0.01,
-            "budget_bootstrap_draws": 8,
-            "budget_threshold_z": 2.0,
-            "budget_bootstrap_seed": 42,
-            "no_local_bootstrap_radius": False,
-            "num_null_blocks": 4,
-            "gamma": 3.0,
-            "peak_mode": None,
-            "window_bp": 50000,
-            "window_count": 256,
-            "working_quantile": 0.9,
-            "bootstrap_draws": 500,
-        }
-        budget_start = len(direct_budget_calls)
-        chrom_cache = ROCCO_IMPL._build_chrom_cache(["chr1"], input_files, args)
-        case_budget_calls = direct_budget_calls[budget_start:]
-
-        assert np.array_equal(
-            dependence_calls[case_index]["matrix"], raw_values, equal_nan=True
-        )
-        assert np.allclose(chrom_cache["chr1"]["scores"], expected_scores)
-        assert chrom_cache["chr1"]["signalPreparation"] == "asProvided"
-        assert chrom_cache["chr1"]["scoringMethod"] == scoring_method
-        assert "centeringMethod" not in chrom_cache["chr1"]
-        assert len(case_budget_calls) == 4
-        assert np.allclose(
-            np.concatenate([call[0] for call in case_budget_calls]), expected_scores
-        )
-        assert [call[1] for call in case_budget_calls] == [11] * 4
-        assert [call[2]["numBootstrap"] for call in case_budget_calls] == [8] * 4
-        diagnostics = chrom_cache["chr1"]["dependenceDiagnostics"]
-        assert diagnostics["estimateBP"] == 150.0
-        assert diagnostics["workingSpanIntervals"] == 11
-
-
-@pytest.mark.correctness
-def test_prepare_args_low_memory_preserves_bootstrap_draws(monkeypatch):
-    parser = ROCCO_IMPL._build_parser()
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "rocco",
-            "-i",
-            "fake.bam",
-            "-s",
-            "fake.sizes",
-            "--norm_method",
-            "CPM",
-            "--low_memory",
-            "--no_local_bootstrap_radius",
-        ],
-    )
-    args = ROCCO_IMPL._prepare_args(parser)
-    assert args["low_memory"] is True
-    assert 1 <= int(args["threads"]) <= 4
-    assert int(args["budget_bootstrap_draws"]) == 64
-    assert args["budget_threshold_z"] == pytest.approx(2.0)
-    assert int(args["budget_bootstrap_seed"]) == 42
-    assert args["no_local_bootstrap_radius"] is True
-    assert int(args["num_null_blocks"]) == 4
-    assert args["working_quantile"] == pytest.approx(0.95)
-
-
-@pytest.mark.correctness
-def test_ignore_for_norm_distinguishes_default_empty_and_values(tmp_path):
-    bamFile = tmp_path / "fake.bam"
-    bamFile.touch()
-    parser = ROCCO_IMPL._build_parser()
-    for extraArgs, expected in (
-        ([], ["chrX", "chrY", "chrM"]),
-        (["--ignore_for_norm"], []),
-        (["--ignore_for_norm", "chrM"], ["chrM"]),
+    # reject BAM-only overrides and ffp for FRAGMENTS inputs
+    for bad_counting in (
+        {"minMappingQuality": 30},
+        {"flagExclude": 0},
+        {"bamInputMode": "reads"},
+        {"countMode": "ffp", "normMethod": "CPM"},
+        {"extendFrom5pBP": 150},
+        {"inferFragmentLength": True},
     ):
-        args = vars(parser.parse_args(["-i", str(bamFile), *extraArgs]))
-        args["input_track_type"] = "bam"
-        ROCCO_IMPL._prepare_inputs(args)
-        assert args["ignore_for_norm"] == expected
+        with pytest.raises(ValueError):
+            resolveConfig(
+                {
+                    "genomeParams": {"chromSizesFile": str(sizes_file)},
+                    "inputParams": {"files": [str(tmp_path / "a.fragments.tsv.gz")]},
+                    "countingParams": bad_counting,
+                }
+            )
+
+    # reject peakMode, non-NONE normMethod, and selection for BEDGRAPH inputs
+    with pytest.raises(ValueError, match="BEDGRAPH"):
+        resolveConfig(
+            {
+                "genomeParams": {"chromSizesFile": str(sizes_file)},
+                "inputParams": {"files": [str(tmp_path / "a.bedgraph")]},
+                "peakParams": {"peakMode": "narrow"},
+            }
+        )
+    with pytest.raises(ValueError, match="BEDGRAPH"):
+        resolveConfig(
+            {
+                "genomeParams": {"chromSizesFile": str(sizes_file)},
+                "inputParams": {"files": [str(tmp_path / "a.bedgraph")]},
+                "countingParams": {"normMethod": "CPM"},
+            }
+        )
+    with pytest.raises(ValueError, match="BEDGRAPH"):
+        resolveConfig(
+            {
+                "genomeParams": {"chromSizesFile": str(sizes_file)},
+                "inputParams": {
+                    "samples": [
+                        {
+                            "path": str(tmp_path / "a.bedgraph"),
+                            "selectedBarcodes": ["BC1"],
+                        }
+                    ]
+                },
+            }
+        )
+
+    # mixed BAM + FRAGMENTS keeps fragmentsUseReadSupport=False on BAM and translates selection keys
+    meta_file = tmp_path / "meta.tsv"
+    meta_file.write_text("barcode\tsample\tgroup\nBC1\ts1\tT\n", encoding="utf-8")
+    mixed_cfg = resolveConfig(
+        {
+            "genomeParams": {"chromSizesFile": str(sizes_file)},
+            "inputParams": {
+                "samples": [
+                    {
+                        "name": "s1",
+                        "path": str(tmp_path / "s1.bam"),
+                        "selectGroups": ["T"],
+                        "selectedBarcodes": ["BC1"],
+                    },
+                    {
+                        "name": "s2",
+                        "path": str(tmp_path / "s2.fragments.tsv.gz"),
+                        "metadataSample": "donor2",
+                    },
+                ]
+            },
+            "countingParams": {
+                "fragmentsUseReadSupport": True,
+                "cellMetadata": {
+                    "path": str(meta_file),
+                    "barcodeColumn": "barcode",
+                    "sampleColumn": "sample",
+                    "groupColumn": "group",
+                },
+            },
+        }
+    )
+    specs = buildSourceSpecs(mixed_cfg)
+    assert specs[0].sourceKind == "BAM"
+    assert specs[0].countOptions.fragmentsUseReadSupport is False
+    assert specs[0].selection["groups"] == ("T",)
+    assert specs[0].selection["barcodes"] == ("BC1",)
+    assert specs[0].selection["sampleValue"] == "s1"
+    assert specs[1].sourceKind == "FRAGMENTS"
+    assert specs[1].countOptions.fragmentsUseReadSupport is True
+    assert specs[1].selection["sampleValue"] == "donor2"
 
 
 @pytest.mark.correctness
-@pytest.mark.parametrize(
-    ("extra_args", "message"),
-    [
-        (["--gamma", "-0.1"], "gamma"),
-        (
-            [
-                "--peak_mode",
-                "broad",
-                "--score_lower_bound_z",
-                "1.0",
-                "--broad_score_lower_bound_z",
-                "2.0",
-            ],
-            "cannot exceed",
-        ),
-        (["--num_null_blocks", "0"], "num_null_blocks"),
-        (
-            [
-                "-i",
-                "fake.bw",
-                "--peak_mode",
-                "broad",
-            ],
-            "BAM inputs",
-        ),
-    ],
-)
-def test_prepare_args_validation_failures(monkeypatch, extra_args, message):
-    parser = ROCCO_IMPL._build_parser()
-    argv = [
-        "rocco",
-        "-i",
-        "fake.bam",
-        "-s",
-        "fake.sizes",
-        "--norm_method",
-        "CPM",
+def test_h1_resolution_invariant_1x_rpgc_and_multipliers(tmp_path):
+    chrom_len = 200_000
+    chrom_sizes = {"chr1": chrom_len}
+    sizes_file = tmp_path / "h1.sizes"
+    sizes_file.write_text(f"chr1\t{chrom_len}\n", encoding="utf-8")
+
+    # uniform paired-end fragments every 100 bp (length 200 bp) across chr1
+    frags = [(pos, 200, 60, 0) for pos in range(0, chrom_len - 200, 100)]
+    bam_path = tmp_path / "pe_uniform.bam"
+    _write_paired_bam(bam_path, chrom_sizes, {"chr1": frags})
+
+    for step_bp in (50, 100):
+        cfg = resolveConfig(
+            {
+                "genomeParams": {
+                    "chromSizesFile": str(sizes_file),
+                    "useBlacklist": False,
+                    "excludeForNorm": [],
+                    "effectiveGenomeSizeBP": chrom_len,
+                },
+                "inputParams": {"bamFiles": [str(bam_path)]},
+                "countingParams": {
+                    "intervalSizeBP": step_bp,
+                    "normMethod": "RPGC",
+                    "countMode": "conservedFractionalOverlap",
+                    "bamInputMode": "auto",
+                },
+            }
+        )
+        with openCcountsReader(cfg) as reader:
+            norm, _ = buildNormalization(reader, cfg, chrom_sizes, {})
+            track = readChromosomeTrack(
+                reader,
+                norm,
+                "chr1",
+                chrom_sizes,
+                {},
+                retainRawCounts=True,
+            )
+            assert track is not None
+            # interior mean RPGC converges to 1x at both 50 bp and 100 bp
+            interior = track["normMatrix"][0, 10:-10]
+            assert np.mean(interior) == pytest.approx(1.0, rel=0.03)
+            # verify normalization multipliers match normMatrix / rawMatrix
+            nz = track["rawMatrix"][0] > 0
+            ratio = track["normMatrix"][0, nz] / track["rawMatrix"][0, nz]
+            assert np.allclose(ratio, track["sampleMultipliers"][0], rtol=1.0e-5)
+
+
+@pytest.mark.correctness
+def test_h2_blacklist_masking_post_budget_guard_override_and_opt_out(tmp_path):
+    # use hg38 chr21 length and a real ccounts hg38 chr21 blacklist interval
+    chr21_len = int(ccounts.assemblyChromosomeSizes["hg38"]["chr21"])
+    bl_start, bl_end = ccounts.assemblyBlacklistRanges["hg38"]["chr21"][0]
+    bl_mid = (bl_start + bl_end) // 2
+    # place active window around bl_mid + 500 kb of clean euchromatin nearby
+    region_start = max(0, (bl_start - 100_000) // 100 * 100)
+    region_end = min(chr21_len, (bl_end + 400_000) // 100 * 100)
+    peak_center = ((bl_end + 150_000) // 100) * 100
+
+    rng = np.random.default_rng(123)
+    bam_paths = []
+    for rep in range(3):
+        frags = []
+        # uniform background across [region_start, region_end)
+        for pos in range(region_start, region_end - 200, 200):
+            n_bg = int(rng.poisson(2.0))
+            for _ in range(n_bg):
+                jitter = int(rng.integers(0, 150))
+                frags.append((pos + jitter, 150, 60, 0))
+        # strong true peak outside blacklist
+        for _ in range(180):
+            s = int(peak_center + rng.normal(0.0, 120.0)) - 75
+            frags.append((s, 150, 60, 0))
+        # massive 10x artifact spike inside ccounts hg38 blacklist
+        for _ in range(400):
+            s = int(bl_mid + rng.normal(0.0, 120.0)) - 75
+            frags.append((s, 150, 60, 0))
+        bam_path = tmp_path / f"rep{rep}.bam"
+        _write_paired_bam(bam_path, {"chr21": chr21_len}, {"chr21": frags})
+        bam_paths.append(str(bam_path))
+
+    base_cfg = {
+        "genomeParams": {
+            "name": "hg38",
+            "chromosomes": ["chr21"],
+            "effectiveGenomeSizeBP": region_end - region_start,
+        },
+        "inputParams": {"bamFiles": bam_paths},
+        "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC"},
+        "peakParams": {
+            "peakMode": "narrow",
+            "budgetBootstrapDraws": 16,
+            "bootstrapDraws": 50,
+            "windowCount": 32,
+            "ecdfSamples": 200,
+            "numNullBlocks": 2,
+        },
+    }
+
+    # default assembly blacklist blocks the artifact spike while recovering the true peak
+    out_default = tmp_path / "default_bl.bed"
+    res_default = run_rocco(
+        {**base_cfg, "outputParams": {"outputFile": str(out_default)}}
+    )
+    default_peaks = _load_bed_records(res_default["outputFile"])
+    assert any(s <= peak_center < e for _, s, e in default_peaks)
+    assert not any(
+        min(e, bl_end) > max(s, bl_start) for _, s, e in default_peaks
+    )
+
+    # opt-out (useBlacklist: false) recovers the planted blacklist spike
+    out_nobl = tmp_path / "no_bl.bed"
+    no_bl_cfg = {
+        **base_cfg,
+        "genomeParams": {**base_cfg["genomeParams"], "useBlacklist": False},
+        "outputParams": {"outputFile": str(out_nobl)},
+    }
+    res_nobl = run_rocco(no_bl_cfg)
+    nobl_peaks = _load_bed_records(res_nobl["outputFile"])
+    assert any(min(e, bl_end) > max(s, bl_start) for _, s, e in nobl_peaks)
+
+    # custom blacklistFile masks the true peak instead
+    custom_bl_file = tmp_path / "custom_bl.bed"
+    custom_bl_file.write_text(
+        f"chr21\t{peak_center - 1000}\t{peak_center + 1000}\n", encoding="utf-8"
+    )
+    out_custom = tmp_path / "custom_bl.bed"
+    custom_cfg = {
+        **base_cfg,
+        "genomeParams": {
+            **base_cfg["genomeParams"],
+            "blacklistFile": str(custom_bl_file),
+        },
+        "outputParams": {"outputFile": str(out_custom)},
+    }
+    res_custom = run_rocco(custom_cfg)
+    custom_peaks = _load_bed_records(res_custom["outputFile"])
+    assert not any(
+        min(e, peak_center + 1000) > max(s, peak_center - 1000)
+        for _, s, e in custom_peaks
+    )
+
+
+@pytest.mark.correctness
+def test_c3_scoring_parity_missing_contig_calibration_bh_qvalue_and_guards(tmp_path):
+    chrom_len = 500_000
+    chrom_sizes = {"chr1": chrom_len}
+    sizes_file = tmp_path / "c3.sizes"
+    sizes_file.write_text(f"chr1\t{chrom_len}\n", encoding="utf-8")
+
+    # pure-null BAM lacking chrX/Y/M with 30% PCR duplicates (0x400) + 15% MAPQ=15 reads
+    rng = np.random.default_rng(77)
+    bam_paths = []
+    for rep in range(2):
+        frags = []
+        n_total = 15_000
+        starts = rng.integers(0, chrom_len - 200, size=n_total)
+        for idx, start in enumerate(starts):
+            u = idx / n_total
+            if u < 0.30:
+                frags.append((int(start), 150, 60, 0x400))
+            elif u < 0.45:
+                frags.append((int(start), 150, 15, 0))
+            else:
+                frags.append((int(start), 150, 60, 0))
+        bam_path = tmp_path / f"unfiltered_null_{rep}.bam"
+        _write_paired_bam(bam_path, chrom_sizes, {"chr1": frags})
+        bam_paths.append(str(bam_path))
+
+    # 200 null query intervals of 2 widths to test calibrated FPR, distinct SeedSequence, and BH qValue
+    peak_file = tmp_path / "null_queries.bed"
+    query_lines = []
+    for idx in range(200):
+        start = 500 + idx * 2400
+        width = 400 if idx % 2 == 0 else 800
+        query_lines.append(f"chr1\t{start}\t{start + width}\n")
+    peak_file.write_text("".join(query_lines), encoding="utf-8")
+
+    scored_out = tmp_path / "scored.narrowPeak"
+    counts_out = tmp_path / "counts.tsv"
+    sig_vals, bed6_scores, pvals, qvals = score_peaks(
+        bam_paths,
+        peak_file,
+        outputFile=scored_out,
+        countMatrixFile=counts_out,
+        chromSizesFile=sizes_file,
+        excludeForNorm=("chrX", "chrY", "chrM"),
+        stepBP=100,
+        ecdfSamples=2000,
+        seed=42,
+    )
+    assert sig_vals.shape == (200,)
+    assert bed6_scores.shape == (200,)
+    # calibrated null FPR stays near 5% (previously ~77% in v1)
+    fpr = float(np.mean(pvals <= 0.05))
+    assert 0.01 <= fpr <= 0.12
+    assert np.all(np.isfinite(qvals)) and np.all((qvals >= 0.0) & (qvals <= 1.0))
+
+    rows = scored_out.read_text(encoding="utf-8").splitlines()
+    assert len(rows) == 200
+    for row in rows:
+        cols = row.split("\t")
+        assert len(cols) == 10
+        assert cols[8] != "-1"
+        assert np.isfinite(float(cols[8]))
+
+    # raw_count_matrix with unaligned coordinates and stepBP=None uses safe gcd floor (>= 50)
+    unaligned_peaks = tmp_path / "unaligned.bed"
+    unaligned_peaks.write_text("chr1\t101\t253\nchr1\t1003\t1407\n", encoding="utf-8")
+    raw_out = tmp_path / "raw_unaligned.tsv"
+    raw_count_matrix(
+        bam_paths,
+        unaligned_peaks,
+        raw_out,
+        chromSizesFile=sizes_file,
+        stepBP=None,
+    )
+    raw_df = pd.read_csv(raw_out, sep="\t", index_col=0)
+    assert raw_df.shape == (2, 2)
+
+    # q99 <= 0 guard in score_peaks_from_tracks when all counts are zero
+    zero_out = tmp_path / "zero.narrowPeak"
+    zero_track = {
+        "chr1": {
+            "intervals": np.arange(0, 1000, 100, dtype=np.int64),
+            "binSizeBP": 100,
+            "endBP": 1000,
+            "rawMatrix": np.zeros((2, 10), dtype=np.float32),
+            "blacklistMask": np.zeros(10, dtype=bool),
+        }
+    }
+    z_sig, z_bed6, z_p, z_q = score_peaks_from_tracks(
+        [("chr1", 100, 300), ("chr1", 500, 700)],
+        zero_track,
+        ["s1", "s2"],
+        np.array([1.0, 1.0]),
+        outputFile=zero_out,
+        ecdfSamples=50,
+    )
+    assert np.all(z_sig == 0.0)
+    assert np.all(z_bed6 == 250)
+    assert np.all(np.isfinite(z_p)) and np.all(np.isfinite(z_q))
+
+
+@pytest.mark.correctness
+def test_c4_zero_summit_phase_shift_at_50bp_and_100bp(tmp_path):
+    chrom_len = 200_000
+    chrom_sizes = {"chr1": chrom_len}
+    sizes_file = tmp_path / "c4.sizes"
+    sizes_file.write_text(f"chr1\t{chrom_len}\n", encoding="utf-8")
+    # 8 planted summits spanning both blocks (~3-4% chromosome occupancy)
+    planted_summits = [
+        20_050,
+        40_050,
+        65_050,
+        85_050,
+        115_050,
+        135_050,
+        160_050,
+        180_050,
     ]
-    if extra_args and extra_args[0] == "-i":
-        argv = ["rocco", "-s", "fake.sizes"] + extra_args
-    else:
-        argv.extend(extra_args)
-    monkeypatch.setattr(sys, "argv", argv)
-    with pytest.raises(ValueError, match=message):
-        ROCCO_IMPL._prepare_args(parser)
+
+    rng = np.random.default_rng(314)
+    bam_paths = []
+    for rep in range(3):
+        frags = []
+        for pos in range(0, chrom_len - 200, 200):
+            for _ in range(int(rng.poisson(1.5))):
+                frags.append((pos + int(rng.integers(0, 150)), 150, 60, 0))
+        for center in planted_summits:
+            for _ in range(450):
+                # symmetric paired-end fragments centered directly on center
+                c_draw = int(round(center + rng.normal(0.0, 120.0)))
+                frags.append((c_draw - 75, 150, 60, 0))
+        bam_path = tmp_path / f"impulse_{rep}.bam"
+        _write_paired_bam(bam_path, chrom_sizes, {"chr1": frags})
+        bam_paths.append(str(bam_path))
+
+    for step_bp in (100, 50):
+        out_bed = tmp_path / f"c4_{step_bp}.bed"
+        res = run_rocco(
+            {
+                "genomeParams": {
+                    "chromSizesFile": str(sizes_file),
+                    "useBlacklist": False,
+                    "excludeForNorm": [],
+                },
+                "inputParams": {"bamFiles": bam_paths},
+                "countingParams": {
+                    "intervalSizeBP": step_bp,
+                    "normMethod": "RPGC",
+                    "countMode": "conservedFractionalOverlap",
+                    "bamInputMode": "auto",
+                },
+                "peakParams": {
+                    "peakMode": "narrow",
+                    "budgetBootstrapDraws": 64,
+                    "bootstrapDraws": 50,
+                    "windowCount": 32,
+                    "ecdfSamples": 200,
+                    "numNullBlocks": 1,
+                },
+                "outputParams": {"outputFile": str(out_bed)},
+            }
+        )
+        np_rows = Path(res["narrowPeakFile"]).read_text(encoding="utf-8").splitlines()
+        offsets = []
+        for center in planted_summits:
+            matched = [
+                int(r.split("\t")[1]) + int(r.split("\t")[9])
+                for r in np_rows
+                if int(r.split("\t")[1]) <= center < int(r.split("\t")[2])
+            ]
+            assert len(matched) == 1
+            offsets.append(matched[0] - center)
+        # zero systematic rightward boxcar shift (within half-bin quantization)
+        assert abs(float(np.median(offsets))) <= step_bp / 2.0
 
 
 @pytest.mark.correctness
-def test_small_end_to_end_subset(test_setup):
-    chrom = "chr21"
-    scores, details = score_loci_wls(
-        test_setup["matrices"][chrom][:, :5000],
-        interval_bp=50,
-        return_details=True,
-    )
-    assert scores.shape == (5000,)
-    budget_fraction, budget_meta = estimateStationaryBootstrapBudget(
-        scores,
-        101,
-        numBootstrap=8,
-        returnDetails=True,
-    )
-    assert 0.0 <= budget_fraction <= 1.0
-    assert budget_meta["effectiveCount"] >= 0.0
-    assert 1.0 <= budget_meta["effectiveTotalCount"] <= budget_meta["numLoci"]
-    candidate_mask = candidate_mask_from_wls(details["z_scores"], tail_z=2.0)
-    assert candidate_mask.shape == (5000,)
+def test_pipeline_bam_linear_input_defaults_both_sidecars_and_low_memory(
+    tmp_path, monkeypatch
+):
+    chrom_len = 160_000
+    chrom_sizes = {"chr1": chrom_len}
+    sizes_file = tmp_path / "bam_pipe.sizes"
+    sizes_file.write_text(f"chr1\t{chrom_len}\n", encoding="utf-8")
 
-    solution, objective, solve_details = solve_chrom_exact(
-        scores,
-        budget=0.02,
-        gamma=1.0,
-        return_details=True,
-    )
-    assert solve_details["budget_mode"] == "soft_selection_penalty"
-    assert solve_details["budget"] == pytest.approx(0.02)
-    chrom_outfile = chrom_solution_to_bed(
-        chrom,
-        test_setup["intervals"][chrom][:5000],
-        solution,
-        ID="subset",
-    )
-    assert os.path.exists(chrom_outfile)
-    os.remove(chrom_outfile)
-    assert np.isfinite(objective)
+    rng = np.random.default_rng(99)
+    bam_paths = []
+    for rep in range(3):
+        frags = []
+        for pos in range(0, chrom_len - 200, 200):
+            for _ in range(int(rng.poisson(1.5))):
+                frags.append((pos + int(rng.integers(0, 150)), 150, 60, 0))
+        # two 2500 bp enriched domains (one per block) for both narrowPeak and gappedPeak
+        for domain_start in (35_000, 115_000):
+            for _ in range(500):
+                s = int(rng.integers(domain_start, domain_start + 2_500))
+                frags.append((s, 150, 60, 0))
+        bam_path = tmp_path / f"pipe_{rep}.bam"
+        _write_paired_bam(bam_path, chrom_sizes, {"chr1": frags})
+        bam_paths.append(str(bam_path))
+
+    captured_wls = []
+    real_wls = ROCCO_IMPL.score_loci_wls
+
+    def spy_wls(matrix, **kwargs):
+        captured_wls.append((np.asarray(matrix).copy(), dict(kwargs)))
+        return real_wls(matrix, **kwargs)
+
+    monkeypatch.setattr(ROCCO_IMPL, "score_loci_wls", spy_wls)
+
+    for low_mem in (False, True):
+        out_bed = tmp_path / f"pipe_lowmem_{low_mem}.bed"
+        res = run_rocco(
+            {
+                "genomeParams": {
+                    "chromSizesFile": str(sizes_file),
+                    "useBlacklist": False,
+                    "excludeForNorm": [],
+                },
+                "inputParams": {"bamFiles": bam_paths},
+                "countingParams": {
+                    "intervalSizeBP": 100,
+                    "normMethod": "RPGC",
+                    "lowMemory": low_mem,
+                },
+                "peakParams": {
+                    "peakMode": "both",
+                    "budgetBootstrapDraws": 16,
+                    "bootstrapDraws": 50,
+                    "windowCount": 32,
+                    "ecdfSamples": 200,
+                    "numNullBlocks": 2,
+                    "broadMinPeakBP": 500,
+                },
+                "outputParams": {"outputFile": str(out_bed)},
+            }
+        )
+        assert Path(res["outputFile"]).is_file()
+        assert Path(res["narrowPeakFile"]).is_file()
+        assert Path(res["gappedPeakFile"]).is_file()
+        assert Path(res["countsFile"]).is_file()
+        np_rows = Path(res["narrowPeakFile"]).read_text(encoding="utf-8").splitlines()
+        assert len(np_rows) >= 2
+        assert all(row.split("\t")[8] != "-1" for row in np_rows)
+        gp_rows = Path(res["gappedPeakFile"]).read_text(encoding="utf-8").splitlines()
+        assert len(gp_rows) >= 1
+        assert all(row.split("\t")[14] != "-1" for row in gp_rows)
+
+    # verify linear non-negative matrix (max >> log2(1 + max)) and v1 WLS defaults
+    mat0, kw0 = captured_wls[0]
+    assert np.min(mat0) >= 0.0
+    assert float(np.max(mat0)) > 8.0
+    assert kw0["prior_df"] == pytest.approx(10.0)
+    assert kw0["precision_floor_ratio"] == pytest.approx(0.01)
 
 
 @pytest.mark.correctness
-def test_no_input_no_args():
-    result = subprocess.run(
-        [sys.executable, "-m", "rocco.rocco"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    assert result.returncode == 0
-    assert "usage:" in result.stdout.decode()
+def test_fragments_format_read_support_rpgc_and_cpm(tmp_path):
+    chrom_len = 160_000
+    sizes_file = tmp_path / "frags.sizes"
+    sizes_file.write_text(f"chr1\t{chrom_len}\n", encoding="utf-8")
+
+    rng = np.random.default_rng(202)
+    frag_paths = []
+    for rep in range(3):
+        records = []
+        for pos in range(0, chrom_len - 200, 200):
+            for _ in range(int(rng.poisson(1.5))):
+                s = pos + int(rng.integers(0, 140))
+                records.append(("chr1", s, s + 150, "BC1", 1))
+        # planted peak with read support == 5 per fragment
+        for _ in range(150):
+            s = int(80_000 + rng.normal(0.0, 120.0)) - 75
+            records.append(("chr1", s, s + 150, "BC1", 5))
+        path = tmp_path / f"rep{rep}.fragments.bed.gz"
+        _write_fragments_file(path, records)
+        frag_paths.append(str(path))
+
+    # verify fragmentsUseReadSupport=True increases peak raw counts 5x vs False
+    counts_by_support = {}
+    for use_support in (False, True):
+        out_bed = tmp_path / f"frags_support_{use_support}.bed"
+        res = run_rocco(
+            {
+                "genomeParams": {
+                    "chromSizesFile": str(sizes_file),
+                    "useBlacklist": False,
+                    "excludeForNorm": [],
+                },
+                "inputParams": {"files": frag_paths},
+                "countingParams": {
+                    "intervalSizeBP": 100,
+                    "normMethod": "RPGC",
+                    "fragmentsUseReadSupport": use_support,
+                },
+                "peakParams": {
+                    "peakMode": "narrow",
+                    "budgetBootstrapDraws": 64,
+                    "bootstrapDraws": 50,
+                    "windowCount": 32,
+                    "ecdfSamples": 200,
+                    "numNullBlocks": 1,
+                },
+                "outputParams": {"outputFile": str(out_bed)},
+            }
+        )
+        peaks = _load_bed_records(res["outputFile"])
+        assert any(s <= 80_000 < e for _, s, e in peaks)
+        counts_df = pd.read_csv(res["countsFile"], sep="\t", index_col=0)
+        counts_by_support[use_support] = float(counts_df.to_numpy().max())
+
+    assert counts_by_support[True] > 3.0 * counts_by_support[False]
 
 
 @pytest.mark.correctness
-def test_version_flag():
-    result = subprocess.run(
+def test_bedgraph_direct_scoring_blacklist_and_unindexed_bgz_guard(tmp_path):
+    chrom_len = 120_000
+    sizes_file = tmp_path / "bg.sizes"
+    sizes_file.write_text(f"chr1\t{chrom_len}\n", encoding="utf-8")
+    bl_file = tmp_path / "bg_bl.bed"
+    bl_file.write_text("chr1\t20000\t22000\n", encoding="utf-8")
+
+    rng = np.random.default_rng(505)
+    bg_paths = []
+    peak_centers = (40_000, 60_500, 90_000)
+    for rep in range(2):
+        bg_path = tmp_path / f"track{rep}.bedgraph"
+        lines = []
+        for start in range(0, chrom_len, 100):
+            mid = start + 50
+            val = float(rng.normal(0.0, 0.2))
+            for center in peak_centers:
+                val += 10.0 * float(np.exp(-0.5 * ((mid - center) / 450.0) ** 2))
+            if 20_500 <= start < 21_500:
+                # blacklist spike that must be masked
+                val = 15.0
+            lines.append(f"chr1\t{start}\t{start + 100}\t{val:.4f}\n")
+        bg_path.write_text("".join(lines), encoding="utf-8")
+        bg_paths.append(str(bg_path))
+
+    # also test unindexed pre-existing bgz without tbi index does not raise OutputExistsError
+    unindexed_bgz = tmp_path / "preexisting.bgz"
+    ccounts.prepareIndex(bg_paths[0], "BEDGRAPH", targetPath=str(unindexed_bgz))
+    Path(str(unindexed_bgz) + ".tbi").unlink()
+
+    out_bed = tmp_path / "bg_peaks.bed"
+    res = run_rocco(
+        {
+            "genomeParams": {
+                "chromSizesFile": str(sizes_file),
+                "blacklistFile": str(bl_file),
+            },
+            "inputParams": {"files": [str(unindexed_bgz), bg_paths[1]]},
+            "countingParams": {"intervalSizeBP": 100, "normMethod": "NONE"},
+            "peakParams": {
+                "peakMode": None,
+                "budgetBootstrapDraws": 16,
+                "bootstrapDraws": 50,
+                "windowCount": 32,
+                "numNullBlocks": 1,
+            },
+            "outputParams": {"outputFile": str(out_bed)},
+        }
+    )
+    peaks = _load_bed_records(res["outputFile"])
+    assert any(s <= 60_500 < e for _, s, e in peaks)
+    assert not any(min(e, 22_000) > max(s, 20_000) for _, s, e in peaks)
+
+
+@pytest.mark.correctness
+def test_h5ad_cells_selectgroups_pseudobulks_and_missing_contig_guard(tmp_path):
+    chrom_len = 120_000
+    bin_size = 100
+    n_bins = chrom_len // bin_size
+    sizes_file = tmp_path / "h5.sizes"
+    sizes_file.write_text(f"chr1\t{chrom_len}\nchr2\t{chrom_len}\n", encoding="utf-8")
+
+    rng = np.random.default_rng(606)
+    cell_paths = []
+    pb_paths = []
+    t_peak_bins = (200, 400, 800, 1000)
+    b_peak_bins = (600,)
+    bin_idx = np.arange(n_bins, dtype=np.float64)
+    for rep in range(2):
+        # 6 cells: 3 in group T (peaks at t_peak_bins), 3 in group B (peak at b_peak_bins)
+        # sparse scATAC-like background (0-2 counts/bin) with crisp group-specific peaks
+        mat = rng.poisson(0.25, size=(6, n_bins)).astype(np.int32)
+        for center in t_peak_bins:
+            bump = np.rint(60.0 * np.exp(-0.5 * ((bin_idx - center) / 3.5) ** 2)).astype(
+                np.int32
+            )
+            mat[0:3] += bump[None, :]
+        for center in b_peak_bins:
+            bump = np.rint(60.0 * np.exp(-0.5 * ((bin_idx - center) / 3.5) ** 2)).astype(
+                np.int32
+            )
+            mat[3:6] += bump[None, :]
+        obs = pd.DataFrame(
+            {"cellType": ["T", "T", "T", "B", "B", "B"]},
+            index=[f"c{rep}_{i}" for i in range(6)],
+        )
+        # omit chr2 from var to test missing-contig H5AD guard
+        cell_path = tmp_path / f"cells_{rep}.h5ad"
+        _write_h5ad_file(
+            cell_path,
+            {"chr1": chrom_len, "chr2": chrom_len},
+            bin_size,
+            {"chr1": mat},
+            obs,
+            use_csr=True,
+        )
+        cell_paths.append(str(cell_path))
+
+        pb_mat = mat[0:3].sum(axis=0, keepdims=True).astype(np.int32)
+        pb_obs = pd.DataFrame({"cellType": ["T"]}, index=[f"pb_{rep}"])
+        pb_path = tmp_path / f"pb_{rep}.h5ad"
+        _write_h5ad_file(
+            pb_path,
+            {"chr1": chrom_len},
+            bin_size,
+            {"chr1": pb_mat},
+            pb_obs,
+            use_csr=False,
+        )
+        pb_paths.append(str(pb_path))
+
+    # cells mode + selectGroups=["T"] + missing chr2 skipped cleanly + default CPM
+    out_cells = tmp_path / "h5_cells.bed"
+    res_cells = run_rocco(
+        {
+            "genomeParams": {
+                "chromSizesFile": str(sizes_file),
+                "chromosomes": ["chr1", "chr2"],
+                "useBlacklist": False,
+                "excludeForNorm": [],
+            },
+            "inputParams": {
+                "samples": [
+                    {"name": "r0", "path": cell_paths[0], "matrixRows": "cells"},
+                    {"name": "r1", "path": cell_paths[1], "matrixRows": "cells"},
+                ]
+            },
+            "countingParams": {
+                "intervalSizeBP": bin_size,
+                "cellMetadata": {"groupColumn": "cellType"},
+                "selectGroups": ["T"],
+            },
+            "peakParams": {
+                "peakMode": "narrow",
+                "budgetBootstrapDraws": 16,
+                "bootstrapDraws": 50,
+                "windowCount": 32,
+                "ecdfSamples": 200,
+                "numNullBlocks": 1,
+            },
+            "outputParams": {"outputFile": str(out_cells)},
+        }
+    )
+    assert res_cells["chromosomes"] == ["chr1"]
+    assert res_cells["normalization"]["method"] == "CPM"
+    cell_peaks = _load_bed_records(res_cells["outputFile"])
+    assert any(s <= 40_000 < e for _, s, e in cell_peaks)
+    assert not any(s <= 60_000 < e for _, s, e in cell_peaks)
+
+    # pseudobulks mode
+    out_pb = tmp_path / "h5_pb.bed"
+    res_pb = run_rocco(
+        {
+            "genomeParams": {
+                "chromSizesFile": str(sizes_file),
+                "chromosomes": ["chr1"],
+                "useBlacklist": False,
+                "excludeForNorm": [],
+            },
+            "inputParams": {
+                "samples": [
+                    {"name": "p0", "path": pb_paths[0], "matrixRows": "pseudobulks"},
+                    {"name": "p1", "path": pb_paths[1], "matrixRows": "pseudobulks"},
+                ]
+            },
+            "countingParams": {"intervalSizeBP": bin_size, "normMethod": "CPM"},
+            "peakParams": {
+                "peakMode": "narrow",
+                "budgetBootstrapDraws": 16,
+                "bootstrapDraws": 50,
+                "windowCount": 32,
+                "ecdfSamples": 200,
+                "numNullBlocks": 1,
+            },
+            "outputParams": {"outputFile": str(out_pb)},
+        }
+    )
+    pb_peaks = _load_bed_records(res_pb["outputFile"])
+    assert any(s <= 40_000 < e for _, s, e in pb_peaks)
+
+
+@pytest.mark.correctness
+def test_strict_cli_flags_exit_codes_and_end_to_end_run(tmp_path):
+    # --version
+    res_ver = subprocess.run(
         [sys.executable, "-m", "rocco.rocco", "--version"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        text=True,
     )
-    assert result.returncode == 0
-    assert result.stdout.decode().strip() == f"rocco {ROCCO_VERSION}"
+    assert res_ver.returncode == 0
+    assert res_ver.stdout.strip() == f"rocco {ROCCO_VERSION}"
 
-
-@pytest.mark.correctness
-def test_no_input_listed():
-    result = subprocess.run(
-        [sys.executable, "-m", "rocco.rocco", "--input_files"],
+    # --help exposes strict flags only
+    res_help = subprocess.run(
+        [sys.executable, "-m", "rocco.rocco", "--help"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        text=True,
     )
-    assert result.returncode != 0
-    assert "usage:" in result.stderr.decode()
+    assert res_help.returncode == 0
+    for flag in ("--config", "--set", "--verbose", "--version"):
+        assert flag in res_help.stdout
 
+    # no --config exits 1
+    res_no_cfg = subprocess.run(
+        [sys.executable, "-m", "rocco.rocco"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert res_no_cfg.returncode == 1
 
-@pytest.mark.correctness
-def test_unrecognized_arg():
-    result = subprocess.run(
+    # nonexistent --config exits 1
+    res_missing = subprocess.run(
+        [sys.executable, "-m", "rocco.rocco", "--config", str(tmp_path / "nope.yaml")],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert res_missing.returncode == 1
+
+    # --set without --config exits 2
+    res_set_only = subprocess.run(
+        [sys.executable, "-m", "rocco.rocco", "--set", "genomeParams.name=hg38"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert res_set_only.returncode == 2
+
+    # unrecognized argument exits 2
+    res_unrec = subprocess.run(
         [sys.executable, "-m", "rocco.rocco", "--unrecognized_arg"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        text=True,
     )
-    assert result.returncode != 0
-    assert "unrecognized" in result.stderr.decode()
+    assert res_unrec.returncode == 2
+
+    # end-to-end CLI invocation with --config and --set override
+    chrom_len = 80_000
+    sizes_file = tmp_path / "cli.sizes"
+    sizes_file.write_text(f"chr1\t{chrom_len}\n", encoding="utf-8")
+    rng = np.random.default_rng(707)
+    bg_file = tmp_path / "cli.bedgraph"
+    bg_lines = []
+    for start in range(0, chrom_len, 100):
+        mid = start + 50
+        val = float(rng.normal(0.0, 0.2))
+        for center in (20_000, 30_500, 55_000):
+            val += 10.0 * float(np.exp(-0.5 * ((mid - center) / 400.0) ** 2))
+        bg_lines.append(f"chr1\t{start}\t{start + 100}\t{val:.4f}\n")
+    bg_file.write_text("".join(bg_lines), encoding="utf-8")
+
+    out_bed = tmp_path / "cli_peaks.bed"
+    cfg_file = tmp_path / "cli.yaml"
+    cfg_file.write_text(
+        yaml.safe_dump(
+            {
+                "genomeParams": {
+                    "chromSizesFile": "cli.sizes",
+                    "useBlacklist": False,
+                },
+                "inputParams": {"files": ["cli.bedgraph"]},
+                "countingParams": {"intervalSizeBP": 100, "normMethod": "NONE"},
+                "peakParams": {
+                    "budgetBootstrapDraws": 16,
+                    "bootstrapDraws": 50,
+                    "windowCount": 32,
+                    "numNullBlocks": 1,
+                },
+                "outputParams": {"outputFile": "unused.bed"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    res_bad_override = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "rocco.rocco",
+            "--config",
+            str(cfg_file),
+            "--set",
+            "peakParams.badKey=1",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert res_bad_override.returncode == 2
+
+    res_run = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "rocco.rocco",
+            "--config",
+            str(cfg_file),
+            "--set",
+            f"outputParams.outputFile={out_bed}",
+            "--set",
+            "peakParams.gamma=0.5",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert res_run.returncode == 0, res_run.stderr
+    cli_peaks = _load_bed_records(out_bed)
+    assert any(s <= 30_500 < e for _, s, e in cli_peaks)
+
+
+def _write_single_end_bam(
+    bam_path: Path,
+    chrom_sizes: dict[str, int],
+    reads_by_chrom: dict[str, list[tuple[int, bool, int, str | None]]],
+    *,
+    read_len: int = 50,
+    barcode_tag: str = "CB",
+):
+    header = {
+        "HD": {"VN": "1.0", "SO": "coordinate"},
+        "SQ": [
+            {"SN": str(chrom), "LN": int(length)}
+            for chrom, length in chrom_sizes.items()
+        ],
+    }
+    chrom_to_tid = {chrom: idx for idx, chrom in enumerate(chrom_sizes)}
+    unsorted_path = bam_path.with_name(f"{bam_path.stem}.unsorted.bam")
+    read_idx = 0
+    with pysam.AlignmentFile(unsorted_path, "wb", header=header) as bam_file:
+        for chrom, reads in reads_by_chrom.items():
+            tid = chrom_to_tid[chrom]
+            chrom_len = int(chrom_sizes[chrom])
+            for start, is_rev, mapq, barcode in reads:
+                if start < 0 or start + read_len > chrom_len:
+                    continue
+                seg = pysam.AlignedSegment()
+                seg.query_name = f"se_{read_idx}"
+                read_idx += 1
+                seg.query_sequence = "A" * read_len
+                seg.flag = 0x10 if is_rev else 0
+                seg.reference_id = tid
+                seg.reference_start = int(start)
+                seg.mapping_quality = int(mapq)
+                seg.cigar = ((0, read_len),)
+                seg.query_qualities = pysam.qualitystring_to_array("I" * read_len)
+                if barcode is not None:
+                    seg.set_tag(barcode_tag, str(barcode))
+                bam_file.write(seg)
+    pysam.sort("-o", str(bam_path), str(unsorted_path))
+    unsorted_path.unlink()
+    pysam.index(str(bam_path))
+
+
+@pytest.mark.correctness
+def test_config_null_mapping_overrides_source_guards_and_bdg_detection(
+    tmp_path, monkeypatch
+):
+    cfg_dir = tmp_path / "cfg"
+    cwd_dir = tmp_path / "cwd"
+    cfg_dir.mkdir()
+    cwd_dir.mkdir()
+    sizes = cfg_dir / "toy.sizes"
+    sizes.write_text("chr1\t10000\n", encoding="utf-8")
+
+    # yaml null cellMetadata overridden via dotted subfield --set resolves against cwd
+    yaml_path = cfg_dir / "null_meta.yaml"
+    yaml_path.write_text(
+        yaml.safe_dump(
+            {
+                "genomeParams": {"chromSizesFile": "toy.sizes"},
+                "inputParams": {"bamFiles": ["a.bam"]},
+                "countingParams": {"cellMetadata": None},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(cwd_dir)
+    raw_loaded = loadConfig(yaml_path)
+    overridden = applyConfigOverrides(
+        raw_loaded,
+        [
+            "countingParams.cellMetadata.path=meta.tsv",
+            "countingParams.cellMetadata.groupColumn=cell_type",
+        ],
+    )
+    assert overridden["countingParams"]["cellMetadata"] == {
+        "path": str((cwd_dir / "meta.tsv").resolve()),
+        "groupColumn": "cell_type",
+    }
+    reset_then_set = applyConfigOverrides(
+        overridden,
+        [
+            "countingParams.cellMetadata=null",
+            "countingParams.cellMetadata.groupColumn=cluster",
+        ],
+    )
+    assert reset_then_set["countingParams"]["cellMetadata"] == {
+        "groupColumn": "cluster"
+    }
+
+    # fragmentsUseReadSupport=True requires at least one FRAGMENTS sample
+    with pytest.raises(ValueError, match="fragmentsUseReadSupport"):
+        resolveConfig(
+            {
+                "genomeParams": {"chromSizesFile": str(sizes)},
+                "inputParams": {"bamFiles": [str(tmp_path / "a.bam")]},
+                "countingParams": {"fragmentsUseReadSupport": True},
+            }
+        )
+
+    # reject BAM-only and countMode overrides on H5AD and BEDGRAPH inputs
+    for file_name in ("a.h5ad", "a.bedgraph"):
+        for bad_counting in (
+            {"flagExclude": 0},
+            {"minMappingQuality": 30},
+            {"bamInputMode": "reads"},
+            {"inferFragmentLength": True},
+            {"countMode": "center"},
+        ):
+            with pytest.raises(ValueError):
+                resolveConfig(
+                    {
+                        "genomeParams": {"chromSizesFile": str(sizes)},
+                        "inputParams": {"files": [str(tmp_path / file_name)]},
+                        "countingParams": bad_counting,
+                    }
+                )
+
+    # auto-detect bdg suffixes as BEDGRAPH
+    bdg_cfg = resolveConfig(
+        {
+            "genomeParams": {"chromSizesFile": str(sizes)},
+            "inputParams": {"files": [str(tmp_path / "signal.bdg.gz")]},
+        }
+    )
+    assert bdg_cfg.inputParams.samples[0].sourceKind == "BEDGRAPH"
+    assert bdg_cfg.inputParams.samples[0].name == "signal"
+
+    # chrX-only chromSizes falls back when excludeForNorm is omitted but rejects explicit empty norm territory
+    xsizes = tmp_path / "chrx.sizes"
+    xsizes.write_text("chrX\t10000\n", encoding="utf-8")
+    x_cfg = resolveConfig(
+        {
+            "genomeParams": {"chromSizesFile": str(xsizes)},
+            "inputParams": {"bamFiles": [str(tmp_path / "a.bam")]},
+        }
+    )
+    assert x_cfg.genomeParams.normalizationChromosomes == ("chrX",)
+    with pytest.raises(ValueError, match="normalization chromosomes"):
+        resolveConfig(
+            {
+                "genomeParams": {
+                    "chromSizesFile": str(xsizes),
+                    "excludeForNorm": ["chrX"],
+                },
+                "inputParams": {"bamFiles": [str(tmp_path / "a.bam")]},
+            }
+        )
+
+    # exit cleanly without traceback on directory --config or malformed YAML
+    res_dir = subprocess.run(
+        [sys.executable, "-m", "rocco.rocco", "--config", str(tmp_path)],
+        capture_output=True,
+        text=True,
+    )
+    assert res_dir.returncode == 1 and "Traceback" not in res_dir.stderr
+    bad_yaml = tmp_path / "broken.yaml"
+    bad_yaml.write_text("genomeParams: [unclosed\n", encoding="utf-8")
+    res_bad_yaml = subprocess.run(
+        [sys.executable, "-m", "rocco.rocco", "--config", str(bad_yaml)],
+        capture_output=True,
+        text=True,
+    )
+    assert res_bad_yaml.returncode == 2 and "Traceback" not in res_bad_yaml.stderr
+
+
+@pytest.mark.correctness
+def test_sf_rpkm_scale_factor_and_chunked_read_parity(tmp_path, monkeypatch):
+    # non-grid-multiple chrom length with sparse prefix on chr1 simulating an acrocentric p-arm
+    chrom_sizes = {"chr1": 160_037, "chr2": 100_000}
+    sizes_file = tmp_path / "sf.sizes"
+    sizes_file.write_text("chr1\t160037\nchr2\t100000\n", encoding="utf-8")
+    bl_file = tmp_path / "sf_bl.bed"
+    bl_file.write_text("chr1\t0\t50000\n", encoding="utf-8")
+
+    # sample 1 has 2x depth of sample 0 across chr1 tail and chr2
+    frags_s0_c1 = [(pos, 150, 60, 0) for pos in range(60_000, 159_800, 100)]
+    frags_s0_c1.append((159_880, 150, 60, 0))
+    frags_s0_c2 = [(pos, 150, 60, 0) for pos in range(10_000, 99_800, 100)]
+    frags_s1_c1 = frags_s0_c1 + [(pos + 25, 150, 60, 0) for pos in range(60_000, 159_800, 100)]
+    frags_s1_c2 = frags_s0_c2 + [(pos + 25, 150, 60, 0) for pos in range(10_000, 99_800, 100)]
+
+    bam0 = tmp_path / "s0.bam"
+    bam1 = tmp_path / "s1.bam"
+    _write_paired_bam(bam0, chrom_sizes, {"chr1": frags_s0_c1, "chr2": frags_s0_c2})
+    _write_paired_bam(bam1, chrom_sizes, {"chr1": frags_s1_c1, "chr2": frags_s1_c2})
+
+    for norm_method in ("SF", "RPKM", "RPGC", "CPM", "NONE"):
+        cfg = resolveConfig(
+            {
+                "genomeParams": {
+                    "chromSizesFile": str(sizes_file),
+                    "blacklistFile": str(bl_file),
+                    "excludeForNorm": [],
+                },
+                "inputParams": {"bamFiles": [str(bam0), str(bam1)]},
+                "countingParams": {
+                    "intervalSizeBP": 100,
+                    "normMethod": norm_method,
+                    "scaleFactor": 2.5,
+                },
+            }
+        )
+        with openCcountsReader(cfg) as reader:
+            norm, meta = buildNormalization(
+                reader, cfg, cfg.genomeParams.chromSizes, cfg.genomeParams.blacklistRanges
+            )
+            scale = 2.5 if norm is None else 1.0
+            direct = readChromosomeTrack(
+                reader,
+                norm,
+                "chr1",
+                cfg.genomeParams.chromSizes,
+                cfg.genomeParams.blacklistRanges,
+                scaleFactor=scale,
+                retainRawCounts=True,
+            )
+            assert direct is not None
+            for row_idx in range(2):
+                nz = direct["rawMatrix"][row_idx] > 0
+                assert np.allclose(
+                    direct["normMatrix"][row_idx, nz] / direct["rawMatrix"][row_idx, nz],
+                    direct["sampleMultipliers"][row_idx],
+                    rtol=1.0e-5,
+                )
+            if norm_method == "SF":
+                # sample 0 multiplier is ~2x sample 1 multiplier
+                ratio = meta["sourceFactors"][0] / meta["sourceFactors"][1]
+                assert ratio == pytest.approx(2.0, rel=0.05)
+
+            if norm_method == "RPGC":
+                # chunked read path matches direct readRegion bit-for-bit on non-zero startBP + partial end bin
+                monkeypatch.setattr(ROCCO_READTRACKS, "_MAX_DIRECT_READ_BINS", 300)
+                chunked = readChromosomeTrack(
+                    reader,
+                    norm,
+                    "chr1",
+                    cfg.genomeParams.chromSizes,
+                    cfg.genomeParams.blacklistRanges,
+                    scaleFactor=scale,
+                    retainRawCounts=True,
+                )
+                assert chunked is not None
+                assert np.array_equal(direct["intervals"], chunked["intervals"])
+                assert np.array_equal(direct["normMatrix"], chunked["normMatrix"])
+                assert np.array_equal(direct["rawMatrix"], chunked["rawMatrix"])
+                assert np.allclose(direct["sampleMultipliers"], chunked["sampleMultipliers"])
+
+
+@pytest.mark.correctness
+def test_single_end_infer_fragment_length_and_per_sample_extensions(tmp_path):
+    chrom_len = 160_000
+    chrom_sizes = {"chr1": chrom_len}
+    sizes_file = tmp_path / "se.sizes"
+    sizes_file.write_text(f"chr1\t{chrom_len}\n", encoding="utf-8")
+
+    rng = np.random.default_rng(808)
+    summits = [20_000, 40_000, 60_000, 80_000, 100_000, 120_000, 140_000]
+    se_bams = []
+    for rep in range(2):
+        reads = []
+        for pos in range(0, chrom_len - 250, 200):
+            for _ in range(int(rng.poisson(1.5))):
+                p = pos + int(rng.integers(0, 140))
+                reads.append((p, False, 60, None))
+                reads.append((p + 150, True, 60, None))
+        for center in summits:
+            for _ in range(350):
+                c = int(center + rng.normal(0.0, 90.0))
+                reads.append((c - 100, False, 60, None))
+                reads.append((c + 50, True, 60, None))
+        bam_path = tmp_path / f"se_{rep}.bam"
+        _write_single_end_bam(bam_path, chrom_sizes, {"chr1": reads})
+        se_bams.append(str(bam_path))
+
+    # inferFragmentLength=True infers ~200 bp and recovers planted peaks
+    infer_cfg = resolveConfig(
+        {
+            "genomeParams": {
+                "chromSizesFile": str(sizes_file),
+                "useBlacklist": False,
+                "excludeForNorm": [],
+            },
+            "inputParams": {"bamFiles": se_bams},
+            "countingParams": {
+                "intervalSizeBP": 100,
+                "normMethod": "RPGC",
+                "bamInputMode": "reads",
+                "inferFragmentLength": True,
+            },
+            "peakParams": {
+                "peakMode": "narrow",
+                "budgetBootstrapDraws": 32,
+                "bootstrapDraws": 50,
+                "windowCount": 32,
+                "numNullBlocks": 1,
+                "ecdfSamples": 200,
+            },
+            "outputParams": {"outputFile": str(tmp_path / "se_infer.bed")},
+        }
+    )
+    with openCcountsReader(infer_cfg) as reader:
+        for sid in reader.sampleIDs:
+            info = reader.getSourceInfo(sid)
+            assert info["inferenceStatus"] == "inferred"
+            assert 150 <= int(info["fragmentLengthBP"]) <= 250
+
+    res_infer = run_rocco(infer_cfg)
+    peaks_infer = _load_bed_records(res_infer["outputFile"])
+    assert sum(any(s <= c < e for _, s, e in peaks_infer) for c in summits) >= 6
+
+    # per-sample extendFrom5pBP list propagates distinct extensions to each BAM
+    ext_cfg = resolveConfig(
+        {
+            "genomeParams": {
+                "chromSizesFile": str(sizes_file),
+                "useBlacklist": False,
+                "excludeForNorm": [],
+            },
+            "inputParams": {"bamFiles": se_bams},
+            "countingParams": {
+                "intervalSizeBP": 100,
+                "normMethod": "RPGC",
+                "bamInputMode": "reads",
+                "extendFrom5pBP": [150, 220],
+            },
+            "outputParams": {"outputFile": str(tmp_path / "se_ext.bed")},
+        }
+    )
+    specs = buildSourceSpecs(ext_cfg)
+    assert [spec.countOptions.extendFrom5pBP for spec in specs] == [150, 220]
+
+
+@pytest.mark.correctness
+def test_single_cell_external_metadata_allowlist_groupmap_and_zero_cell_error(tmp_path):
+    chrom_len = 160_000
+    chrom_sizes = {"chr1": chrom_len}
+    sizes_file = tmp_path / "sc.sizes"
+    sizes_file.write_text(f"chr1\t{chrom_len}\n", encoding="utf-8")
+
+    rng = np.random.default_rng(909)
+    t_centers = [20_000, 40_000, 60_000, 100_000, 120_000, 140_000]
+    b_center = 80_000
+    bam_paths = []
+    for rep in range(2):
+        bc_t = f"BC_T_{rep}"
+        bc_b = f"BC_B_{rep}"
+        reads = []
+        for pos in range(0, chrom_len - 200, 200):
+            for _ in range(int(rng.poisson(1.0))):
+                p = pos + int(rng.integers(0, 140))
+                reads.append((p, False, 60, bc_t))
+                reads.append((p, False, 60, bc_b))
+        for center in t_centers:
+            for _ in range(300):
+                c = int(center + rng.normal(0.0, 100.0))
+                reads.append((c - 25, False, 60, bc_t))
+        for _ in range(400):
+            c = int(b_center + rng.normal(0.0, 100.0))
+            reads.append((c - 25, False, 60, bc_b))
+        bp = tmp_path / f"sc_{rep}.bam"
+        _write_single_end_bam(bp, chrom_sizes, {"chr1": reads})
+        bam_paths.append(str(bp))
+
+    meta_tsv = tmp_path / "meta.tsv"
+    meta_tsv.write_text(
+        "bc\tsmp\tgrp\n"
+        "BC_T_0\tdonor0\tT\n"
+        "BC_B_0\tdonor0\tB\n"
+        "BC_T_1\tdonor1\tT\n"
+        "BC_B_1\tdonor1\tB\n",
+        encoding="utf-8",
+    )
+    res_meta = run_rocco(
+        {
+            "genomeParams": {
+                "chromSizesFile": str(sizes_file),
+                "useBlacklist": False,
+                "excludeForNorm": [],
+            },
+            "inputParams": {
+                "samples": [
+                    {"name": "s0", "path": bam_paths[0], "metadataSample": "donor0"},
+                    {"name": "s1", "path": bam_paths[1], "metadataSample": "donor1"},
+                ]
+            },
+            "countingParams": {
+                "intervalSizeBP": 100,
+                "normMethod": "RPGC",
+                "bamInputMode": "reads",
+                "extendFrom5pBP": 150,
+                "cellMetadata": {
+                    "path": str(meta_tsv),
+                    "barcodeColumn": "bc",
+                    "sampleColumn": "smp",
+                    "groupColumn": "grp",
+                },
+                "selectGroups": ["T"],
+            },
+            "peakParams": {
+                "peakMode": "narrow",
+                "budgetBootstrapDraws": 32,
+                "bootstrapDraws": 50,
+                "windowCount": 32,
+                "numNullBlocks": 1,
+                "ecdfSamples": 200,
+            },
+            "outputParams": {"outputFile": str(tmp_path / "sc_meta.bed")},
+        }
+    )
+    meta_peaks = _load_bed_records(res_meta["outputFile"])
+    assert sum(any(s <= c < e for _, s, e in meta_peaks) for c in t_centers) >= 5
+    assert not any(s <= b_center < e for _, s, e in meta_peaks)
+
+    # barcodeAllowListFile + barcodeGroupMapFile selection across replicates on BAM
+    allow_file = tmp_path / "allow.txt"
+    allow_file.write_text("BC_T_0\nBC_B_0\nBC_T_1\nBC_B_1\n", encoding="utf-8")
+    gmap_file = tmp_path / "gmap.tsv"
+    gmap_file.write_text(
+        "BC_T_0\tT\nBC_B_0\tB\nBC_T_1\tT\nBC_B_1\tB\n", encoding="utf-8"
+    )
+    res_gmap = run_rocco(
+        {
+            "genomeParams": {
+                "chromSizesFile": str(sizes_file),
+                "useBlacklist": False,
+                "excludeForNorm": [],
+            },
+            "inputParams": {
+                "samples": [
+                    {
+                        "name": "s0",
+                        "path": bam_paths[0],
+                        "barcodeAllowListFile": str(allow_file),
+                        "barcodeGroupMapFile": str(gmap_file),
+                        "selectGroups": ["T"],
+                    },
+                    {
+                        "name": "s1",
+                        "path": bam_paths[1],
+                        "barcodeAllowListFile": str(allow_file),
+                        "barcodeGroupMapFile": str(gmap_file),
+                        "selectGroups": ["T"],
+                    },
+                ]
+            },
+            "countingParams": {
+                "intervalSizeBP": 100,
+                "normMethod": "RPGC",
+                "bamInputMode": "reads",
+                "extendFrom5pBP": 150,
+            },
+            "peakParams": {
+                "budgetBootstrapDraws": 32,
+                "bootstrapDraws": 50,
+                "windowCount": 32,
+                "numNullBlocks": 1,
+            },
+            "outputParams": {"outputFile": str(tmp_path / "sc_gmap.bed")},
+        }
+    )
+    gmap_peaks = _load_bed_records(res_gmap["outputFile"])
+    assert sum(any(s <= c < e for _, s, e in gmap_peaks) for c in t_centers) >= 5
+    assert not any(s <= b_center < e for _, s, e in gmap_peaks)
+
+    # zero matched cells raises a descriptive ValueError naming the sample
+    with pytest.raises(ValueError, match="matched 0 cells"):
+        run_rocco(
+            {
+                "genomeParams": {
+                    "chromSizesFile": str(sizes_file),
+                    "useBlacklist": False,
+                    "excludeForNorm": [],
+                },
+                "inputParams": {
+                    "samples": [
+                        {"name": "s0", "path": bam_paths[0], "metadataSample": "donor0"}
+                    ]
+                },
+                "countingParams": {
+                    "intervalSizeBP": 100,
+                    "normMethod": "CPM",
+                    "cellMetadata": {
+                        "path": str(meta_tsv),
+                        "barcodeColumn": "bc",
+                        "sampleColumn": "smp",
+                        "groupColumn": "grp",
+                    },
+                    "selectGroups": ["NO_SUCH_GROUP"],
+                },
+                "outputParams": {"outputFile": str(tmp_path / "zero.bed")},
+            }
+        )
+
+
+@pytest.mark.correctness
+def test_mixed_bam_and_fragments_pipeline(tmp_path):
+    chrom_len = 160_000
+    chrom_sizes = {"chr1": chrom_len}
+    sizes_file = tmp_path / "mixed.sizes"
+    sizes_file.write_text(f"chr1\t{chrom_len}\n", encoding="utf-8")
+
+    rng = np.random.default_rng(1010)
+    centers = [20_000, 45_000, 70_000, 95_000, 120_000, 140_000]
+    bam_frags = []
+    frag_recs = []
+    for pos in range(0, chrom_len - 200, 200):
+        for _ in range(int(rng.poisson(1.5))):
+            p = pos + int(rng.integers(0, 140))
+            bam_frags.append((p, 150, 60, 0))
+            frag_recs.append(("chr1", p, p + 150, "BC1", 1))
+    for center in centers:
+        for _ in range(300):
+            s = int(center + rng.normal(0.0, 100.0)) - 75
+            bam_frags.append((s, 150, 60, 0))
+            frag_recs.append(("chr1", max(0, s), max(150, s + 150), "BC1", 3))
+
+    bam_path = tmp_path / "m_bam.bam"
+    frag_path = tmp_path / "m_frag.fragments.bed.gz"
+    _write_paired_bam(bam_path, chrom_sizes, {"chr1": bam_frags})
+    _write_fragments_file(frag_path, frag_recs)
+
+    res = run_rocco(
+        {
+            "genomeParams": {
+                "chromSizesFile": str(sizes_file),
+                "useBlacklist": False,
+                "excludeForNorm": [],
+            },
+            "inputParams": {
+                "samples": [
+                    {"name": "b0", "path": str(bam_path)},
+                    {"name": "f0", "path": str(frag_path)},
+                ]
+            },
+            "countingParams": {
+                "intervalSizeBP": 100,
+                "normMethod": "RPGC",
+                "minMappingQuality": 30,
+                "fragmentsUseReadSupport": True,
+            },
+            "peakParams": {
+                "peakMode": "narrow",
+                "budgetBootstrapDraws": 32,
+                "bootstrapDraws": 50,
+                "windowCount": 32,
+                "numNullBlocks": 1,
+                "ecdfSamples": 200,
+            },
+            "outputParams": {"outputFile": str(tmp_path / "mixed.bed")},
+        }
+    )
+    peaks = _load_bed_records(res["outputFile"])
+    assert sum(any(s <= c < e for _, s, e in peaks) for c in centers) >= 5
+    counts_df = pd.read_csv(res["countsFile"], sep="\t", index_col=0)
+    # fragments sample honors read support == 3 while BAM sample stays support-free
+    assert float(counts_df["f0"].max()) > 2.0 * float(counts_df["b0"].max())
+
+
+@pytest.mark.correctness
+def test_all_blacklisted_chrom_skip_single_bin_width_and_blank_slurm_env(
+    tmp_path, monkeypatch
+):
+    chrom_sizes = {"chr1": 100_000, "chr2": 160_000}
+    sizes_file = tmp_path / "blskip.sizes"
+    sizes_file.write_text("chr1\t100000\nchr2\t160000\n", encoding="utf-8")
+    bl_file = tmp_path / "chr1_all_bl.bed"
+    bl_file.write_text("chr1\t0\t100000\n", encoding="utf-8")
+
+    rng = np.random.default_rng(1111)
+    c2_centers = [20_000, 50_000, 80_000, 110_000, 140_000]
+    bam_paths = []
+    for rep in range(2):
+        c1_frags = [(pos, 150, 60, 0) for pos in range(1000, 99_000, 500)]
+        c2_frags = []
+        for pos in range(0, 159_800, 200):
+            for _ in range(int(rng.poisson(1.5))):
+                c2_frags.append((pos + int(rng.integers(0, 140)), 150, 60, 0))
+        for center in c2_centers:
+            for _ in range(300):
+                s = int(center + rng.normal(0.0, 100.0)) - 75
+                c2_frags.append((s, 150, 60, 0))
+        bp = tmp_path / f"blskip_{rep}.bam"
+        _write_paired_bam(bp, chrom_sizes, {"chr1": c1_frags, "chr2": c2_frags})
+        bam_paths.append(str(bp))
+
+    res = run_rocco(
+        {
+            "genomeParams": {
+                "chromSizesFile": str(sizes_file),
+                "blacklistFile": str(bl_file),
+                "excludeForNorm": [],
+            },
+            "inputParams": {"bamFiles": bam_paths},
+            "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC"},
+            "peakParams": {
+                "peakMode": "narrow",
+                "budgetBootstrapDraws": 32,
+                "bootstrapDraws": 50,
+                "windowCount": 32,
+                "numNullBlocks": 1,
+                "ecdfSamples": 200,
+            },
+            "outputParams": {"outputFile": str(tmp_path / "blskip.bed")},
+        }
+    )
+    assert res["chromosomes"] == ["chr2"]
+    peaks = _load_bed_records(res["outputFile"])
+    assert all(chrom == "chr2" for chrom, _, _ in peaks)
+    assert sum(any(s <= c < e for _, s, e in peaks) for c in c2_centers) >= 4
+
+    # single-bin chromosome uses step_bp rather than collapsing to 1 bp width
+    one_bed = chrom_solution_to_bed(
+        "chr1",
+        np.array([5000], dtype=np.int64),
+        np.array([1], dtype=np.uint8),
+        output_dir=tmp_path,
+        chrom_end_bp=5100,
+        step_bp=100,
+    )
+    assert _load_bed_records(one_bed) == [("chr1", 5000, 5100)]
+    one_runs = ROCCO_IMPL._solution_runs(
+        np.array([1], dtype=np.uint8),
+        np.array([5000], dtype=np.int64),
+        chrom_end_bp=5100,
+        step_bp=100,
+    )
+    assert one_runs == [(0, 1, 5000, 5100)]
+
+    # blank SLURM_CPUS_PER_TASK is ignored rather than raising ValueError
+    monkeypatch.setenv("SLURM_CPUS_PER_TASK", "")
+    spec = ccounts.SourceSpec(path=bam_paths[0], sourceKind="BAM", sampleID="s0")
+    assert ROCCO_READTRACKS._automaticThreadCount([spec]) >= 1
+
+
+@pytest.mark.correctness
+def test_standalone_score_peaks_guards_and_unmasked_span_sampling(tmp_path):
+    chrom_len = 20_000
+    sizes_file = tmp_path / "sp.sizes"
+    sizes_file.write_text(f"chr1\t{chrom_len}\n", encoding="utf-8")
+
+    # reject BEDGRAPH SourceSpec in _coerceSourceSpecs
+    bg_spec = ccounts.SourceSpec(
+        path=str(tmp_path / "a.bedgraph"), sourceKind="BEDGRAPH", sampleID="bg"
+    )
+    with pytest.raises(ValueError, match="BEDGRAPH"):
+        ROCCO_SCORES._coerceSourceSpecs([bg_spec])
+
+    # center countMode defaults standalone score_peaks normMethod to CPM and rejects explicit RPGC
+    bam_path = tmp_path / "sp.bam"
+    frags = [(pos, 150, 60, 0) for pos in range(100, chrom_len - 200, 100)]
+    _write_paired_bam(bam_path, {"chr1": chrom_len}, {"chr1": frags})
+    peak_bed = tmp_path / "sp_peaks.bed"
+    peak_bed.write_text("chr1\t2000\t2500\nchr1\t8000\t8500\n", encoding="utf-8")
+
+    sig, _, pvals, qvals = score_peaks(
+        [str(bam_path)],
+        peak_bed,
+        outputFile=tmp_path / "center.narrowPeak",
+        countOptions=ccounts.CountOptions(countMode="center"),
+        chromSizesFile=sizes_file,
+        useBlacklist=False,
+        excludeForNorm=[],
+        stepBP=100,
+        ecdfSamples=100,
+    )
+    assert sig.shape == (2,) and np.all(np.isfinite(pvals)) and np.all(np.isfinite(qvals))
+    with pytest.raises(ValueError, match="RPGC"):
+        score_peaks(
+            [str(bam_path)],
+            peak_bed,
+            outputFile=tmp_path / "bad_rpgc.narrowPeak",
+            countOptions=ccounts.CountOptions(countMode="center"),
+            chromSizesFile=sizes_file,
+            normMethod="RPGC",
+            useBlacklist=False,
+            excludeForNorm=[],
+            stepBP=100,
+        )
+
+    # unmasked span sampler never draws a window overlapping a blacklisted bin
+    n_bins = 200
+    raw_mat = np.zeros((1, n_bins), dtype=np.float32)
+    bl_mask = np.zeros(n_bins, dtype=bool)
+    bl_mask[40:60] = True
+    bl_mask[120:140] = True
+    # place huge sentinel mass strictly inside blacklisted bins
+    raw_mat[:, bl_mask] = 1.0e5
+    track_meta = ROCCO_SCORES._extractTrackMetadata(
+        {
+            "chr1": {
+                "intervals": np.arange(n_bins, dtype=np.int64) * 100,
+                "binSizeBP": 100,
+                "endBP": n_bins * 100,
+                "rawMatrix": raw_mat,
+                "blacklistMask": bl_mask,
+            }
+        }
+    )
+    ecdf_map = ROCCO_SCORES._fitEmpiricalNullsFromTracks(
+        np.array([300, 1000], dtype=np.int64),
+        track_meta,
+        np.array([1.0], dtype=np.float64),
+        excludeForNorm=(),
+        ecdfSamples=500,
+        rowScale=1000.0,
+        pc=1.0,
+        seed=42,
+    )
+    for null_dist in ecdf_map.values():
+        assert float(np.max(null_dist.values)) == 0.0
+
+
+@pytest.mark.correctness
+def test_low_memory_spool_cleanup_on_exception(tmp_path, monkeypatch):
+    chrom_len = 80_000
+    sizes_file = tmp_path / "lm_err.sizes"
+    sizes_file.write_text(f"chr1\t{chrom_len}\n", encoding="utf-8")
+    rng = np.random.default_rng(1212)
+    frags = []
+    for pos in range(0, chrom_len - 200, 200):
+        for _ in range(int(rng.poisson(1.5))):
+            frags.append((pos + int(rng.integers(0, 140)), 150, 60, 0))
+    for center in (20_000, 40_000, 60_000):
+        for _ in range(300):
+            frags.append((int(center + rng.normal(0.0, 90.0)) - 75, 150, 60, 0))
+    bam_path = tmp_path / "lm.bam"
+    _write_paired_bam(bam_path, {"chr1": chrom_len}, {"chr1": frags})
+
+    seen_spool_paths = []
+    real_build = ROCCO_IMPL._build_chrom_cache
+
+    def spy_build(*args, **kwargs):
+        cache, norm_meta = real_build(*args, **kwargs)
+        for data in cache.values():
+            if "rawPrefixSpoolPath" in data:
+                seen_spool_paths.append(Path(data["rawPrefixSpoolPath"]))
+        return cache, norm_meta
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("injected scoring failure")
+
+    monkeypatch.setattr(ROCCO_IMPL, "_build_chrom_cache", spy_build)
+    monkeypatch.setattr(ROCCO_SCORES, "score_peaks_from_tracks", boom)
+
+    with pytest.raises(RuntimeError, match="injected scoring failure"):
+        run_rocco(
+            {
+                "genomeParams": {
+                    "chromSizesFile": str(sizes_file),
+                    "useBlacklist": False,
+                    "excludeForNorm": [],
+                },
+                "inputParams": {"bamFiles": [str(bam_path)]},
+                "countingParams": {
+                    "intervalSizeBP": 100,
+                    "normMethod": "RPGC",
+                    "lowMemory": True,
+                },
+                "peakParams": {
+                    "peakMode": "narrow",
+                    "budgetBootstrapDraws": 16,
+                    "bootstrapDraws": 50,
+                    "windowCount": 32,
+                    "numNullBlocks": 1,
+                },
+                "outputParams": {"outputFile": str(tmp_path / "lm_err.bed")},
+            }
+        )
+    assert len(seen_spool_paths) == 1
+    assert not seen_spool_paths[0].exists()
+    assert not seen_spool_paths[0].parent.exists()

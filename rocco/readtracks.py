@@ -1,663 +1,649 @@
-r"""
-ROCCO: Readtracks
-==================================================================================
+"""ccounts adapter for track reading, library normalization, and blacklist masking."""
 
-Basic suite of functions for calculating read
-density tracks from BAM files and collating data
-for downstream analysis.
-"""
+from __future__ import annotations
 
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 import logging
-import multiprocessing
 import os
-from typing import Dict, Tuple
+from pathlib import Path
+import tempfile
+from typing import Any
 
+import ccounts
 import numpy as np
-import pandas as pd
 
-try:
-    import pyBigWig
-except ImportError:  # pragma: no cover - depends on optional extra
-    pyBigWig = None
-
-try:
-    from . import _hts_counts
-except ImportError:  # pragma: no cover - exercised in build environments
-    _hts_counts = None
+from .config import RoccoConfig, SampleConfig
 
 
 logger = logging.getLogger(__name__)
 
-_BAM_COUNT_METADATA_CACHE: dict[tuple, Dict[str, float | int | bool]] = {}
+_MAX_DIRECT_READ_BINS = 500_000
+_SF_TARGET_ELIGIBLE_BINS = 10_000
+_SF_MIN_REF_DIST = 10
 
 
-def _resolve_num_processors(num_processors: int) -> int:
-    if num_processors is None or int(num_processors) < 1:
-        return max(multiprocessing.cpu_count() - 1, 1)
-    return int(num_processors)
-
-
-def _resolve_parallel_bam_counting(
-    bam_count: int,
-    num_processors: int,
-) -> Tuple[int, int]:
-    threads = _resolve_num_processors(num_processors)
-    if int(bam_count) <= 1 or int(threads) <= 1:
-        return 1, int(threads)
-    if "fork" not in multiprocessing.get_all_start_methods():
-        return 1, int(threads)
-    # Keep this small. Each process is holding one chromosome slice.
-    process_count = min(int(bam_count), int(threads), 4)
-    # Split the core budget across BAMs so we do not launch N processes that each try to use every thread.
-    threads_per_bam = max(1, int(threads) // int(process_count))
-    return int(process_count), int(threads_per_bam)
-
-
-def _require_native_counter():
-    if _hts_counts is None:
-        raise ImportError(
-            "Can't find ROCCO-native htslib-based counting extension...try building from source `python -m build; python -m pip install .`"
-        )
-    return _hts_counts
-
-
-def _require_pybigwig():
-    if pyBigWig is None:
-        raise ImportError(
-            "bigWig input requires the optional `pyBigWig` dependency...try `python -m pip install pybigwig`"
-        )
-    return pyBigWig
-
-
-def get_track_type(track_file: str) -> str:
-    ext = os.path.splitext(track_file)[1]
-    if ext == ".bam":
-        return "bam"
-    if ext == ".bw":
-        return "bigwig"
-    raise ValueError(
-        f"Unsupported input file type for `{track_file}`. Expected `.bam` or `.bw`."
-    )
-
-
-def get_bigwig_chrom_scores(
-    bigwig_file: str,
-    chromosome: str,
-    chrom_sizes_file: str,
-):
-    r"""Read one chromosome score track directly from a bigWig file."""
-
-    if not os.path.exists(bigwig_file):
-        raise FileNotFoundError(f"bigWig file not found: {bigwig_file}")
-    if not os.path.exists(chrom_sizes_file):
-        raise FileNotFoundError(f"Chromosome sizes file not found: {chrom_sizes_file}")
-
-    chrom_sizes_dict = get_chroms_and_sizes(chrom_sizes_file)
-    if chromosome not in chrom_sizes_dict:
+def _resolveBamExtensions(
+    samples: Sequence[SampleConfig],
+    configured: int | tuple[int, ...] | None,
+) -> dict[str, int | None]:
+    bamSamples = [sample for sample in samples if sample.sourceKind == "BAM"]
+    if configured is None or isinstance(configured, int):
+        return {sample.name: configured for sample in bamSamples}
+    if len(configured) != len(bamSamples):
         raise ValueError(
-            f"Chromosome {chromosome} not found in chromosome sizes file: {chrom_sizes_file}"
+            f"extendFrom5pBP length ({len(configured)}) must match BAM sample count ({len(bamSamples)})"
         )
-
-    pybigwig = _require_pybigwig()
-    bw = pybigwig.open(bigwig_file)
-    if bw is None:
-        raise RuntimeError(
-            f"Could not open bigWig file: {bigwig_file}...try installing `pyBigWig`: `python -m pip install pybigwig`"
-        )
-    try:
-        chrom_sizes = bw.chroms()
-        if chromosome not in chrom_sizes:
-            logger.warning(
-                "Chromosome %s not found in bigWig file: %s. Returning (None,None).",
-                chromosome,
-                bigwig_file,
-            )
-            return None, None
-        intervals_raw = bw.intervals(chromosome)
-    finally:
-        bw.close()
-
-    if intervals_raw is None or len(intervals_raw) == 0:
-        logger.warning(
-            "No intervals found in bigWig file: %s for chromosome: %s. Returning (None,None).",
-            bigwig_file,
-            chromosome,
-        )
-        return None, None
-
-    starts = np.asarray([int(entry[0]) for entry in intervals_raw], dtype=np.int64)
-    ends = np.asarray([int(entry[1]) for entry in intervals_raw], dtype=np.int64)
-    vals = np.asarray([float(entry[2]) for entry in intervals_raw], dtype=np.float64)
-    if not np.all(np.isfinite(vals)):
-        raise ValueError(
-            f"bigWig values for {bigwig_file} {chromosome} contain non-finite entries"
-        )
-
-    widths = ends - starts
-    if np.any(widths <= 0):
-        raise ValueError(
-            f"bigWig intervals for {bigwig_file} {chromosome} contain non-positive widths"
-        )
-    step = int(widths[0])
-    if np.any(widths != step):
-        raise ValueError(
-            f"bigWig file {bigwig_file} uses variable-width bins on {chromosome}; ROCCO expects a fixed-width binning scheme"
-        )
-
-    offset = int(starts[0])
-    idx = starts - offset
-    if np.any(idx % step != 0):
-        raise ValueError(
-            f"bigWig starts for {bigwig_file} {chromosome} are not aligned to a single fixed binning scheme"
-        )
-    idx = (idx // step).astype(np.int64, copy=False)
-    if np.unique(idx).size != idx.size:
-        raise ValueError(
-            f"bigWig file {bigwig_file} has overlapping or duplicate bins on {chromosome}"
-        )
-
-    full_intervals = np.arange(
-        int(starts[0]),
-        int(starts[-1]) + step,
-        step,
-        dtype=np.int64,
-    )
-    full_vals = np.full(full_intervals.size, np.nan, dtype=np.float64)
-    full_vals[idx] = vals
-
-    return full_intervals.astype(int), full_vals
+    return {sample.name: int(ext) for sample, ext in zip(bamSamples, configured)}
 
 
-def _estimate_fragment_length(
-    bam_file: str,
-    flag_exclude: int = 0,
-    max_samples: int = 4096,
-    num_processors: int = 1,
-) -> int | None:
-    native = _require_native_counter()
-    fragment_length = int(
-        native.get_alignment_fragment_length(
-            bam_file,
-            thread_count=max(1, int(num_processors)),
-            flag_exclude=max(0, int(flag_exclude)),
-            max_iterations=max(1, int(max_samples)),
-            fallback=0,
-        )
-    )
-    if fragment_length <= 0:
+def _buildSelectionSpec(
+    sample: SampleConfig,
+    sharedMetadata: Mapping[str, str] | None,
+    sharedGroups: tuple[str, ...] | None,
+) -> dict[str, Any] | None:
+    if sample.sourceKind == "BEDGRAPH":
         return None
-    return fragment_length
-
-
-def _compute_native_scale_factor(
-    norm_method: str,
-    effective_genome_size: float,
-    step: int,
-    mapped_reads: int,
-    norm_read_length: int,
-    scale_factor: float = 1.0,
-) -> float:
-    mapped_reads_ = max(int(mapped_reads), 1)
-    tile_len_kb = float(step) / 1000.0
-    scale = float(scale_factor)
-    if norm_method == "RPGC":
-        if effective_genome_size is None or float(effective_genome_size) <= 0:
+    metadata = sample.cellMetadata if sample.cellMetadata is not None else sharedMetadata
+    selection: dict[str, Any] = dict(metadata or {})
+    if metadata is not None and metadata.get("sampleColumn") is not None:
+        sampleValue = (
+            sample.metadataSample if sample.metadataSample is not None else sample.name
+        )
+        if not isinstance(sampleValue, str) or not sampleValue:
             raise ValueError(
-                "Effective genome size must be positive for RPGC normalization."
+                "A metadata sampleColumn requires a non-empty sample name or metadataSample"
             )
-        current_coverage = (
-            float(mapped_reads_) * float(max(int(norm_read_length), 1))
-        ) / float(effective_genome_size)
-        return float(scale * (1.0 / max(current_coverage, 1.0e-12)))
-    if norm_method == "RPKM":
-        million_reads_mapped = float(mapped_reads_) / 1.0e6
-        return float(scale * (1.0 / max(million_reads_mapped * tile_len_kb, 1.0e-12)))
-    if norm_method in {"CPM", "BPM"}:
-        million_reads_mapped = float(mapped_reads_) / 1.0e6
-        return float(scale * (1.0 / max(million_reads_mapped, 1.0e-12)))
-    raise ValueError(
-        f"Normalization method must be one of `RPGC`, `RPKM`, `CPM`, or `BPM`, not `{norm_method}`."
-    )
+        selection["sampleValue"] = sampleValue
+
+    groups = sample.selectGroups if sample.selectGroups is not None else sharedGroups
+    if groups is not None:
+        selection["groups"] = tuple(groups)
+    if sample.selectedBarcodes is not None:
+        selection["barcodes"] = tuple(sample.selectedBarcodes)
+    if sample.barcodeAllowListFile is not None:
+        selection["barcodeAllowListFile"] = sample.barcodeAllowListFile
+    if sample.barcodeGroupMapFile is not None:
+        selection["barcodeGroupMapFile"] = sample.barcodeGroupMapFile
+
+    cleaned = {key: val for key, val in selection.items() if val is not None}
+    return cleaned or None
 
 
-def _smooth_track_by_bins(vals: np.ndarray, window_bins: int) -> np.ndarray:
-    window_bins_ = int(max(1, window_bins))
-    vals_ = np.asarray(vals, dtype=np.float64)
-    if window_bins_ <= 1 or vals_.size <= 1:
-        return vals_
-    left = int(window_bins_ // 2)
-    right = int(window_bins_ - left - 1)
-    idx = np.arange(vals_.size, dtype=np.int64)
-    starts = np.maximum(0, idx - left)
-    stops = np.minimum(vals_.size, idx + right + 1)
-    cumsum = np.concatenate(([0.0], np.cumsum(vals_, dtype=np.float64)))
-    return (cumsum[stops] - cumsum[starts]) / (stops - starts)
+def buildSourceSpecs(config: RoccoConfig) -> list[ccounts.SourceSpec]:
+    """Construct validated ccounts.SourceSpec objects from a resolved RoccoConfig."""
+    counting = config.countingParams
+    samples = config.inputParams.samples
+    bamExtensions = _resolveBamExtensions(samples, counting.extendFrom5pBP)
 
-
-def _get_bam_count_metadata(
-    bam_file: str,
-    step: int,
-    norm_method: str,
-    effective_genome_size: float,
-    ignore_for_norm: list | None,
-    flag_exclude: int = 0,
-    extend_reads: int = -1,
-    num_processors: int = 1,
-    scale_factor: float = 1.0,
-) -> Dict[str, float | int | bool]:
-    ignore_for_norm_ = tuple(ignore_for_norm or [])
-    threads = _resolve_num_processors(num_processors)
-    cache_key = (
-        bam_file,
-        int(step),
-        norm_method,
-        float(effective_genome_size if effective_genome_size is not None else -1.0),
-        ignore_for_norm_,
-        int(flag_exclude),
-        int(extend_reads),
-        int(threads),
-        float(scale_factor),
-    )
-    if cache_key in _BAM_COUNT_METADATA_CACHE:
-        return _BAM_COUNT_METADATA_CACHE[cache_key]
-
-    native = _require_native_counter()
-    paired_end = bool(
-        native.is_alignment_paired_end(
-            bam_file,
-            max_reads=1024,
-            thread_count=threads,
+    specs: list[ccounts.SourceSpec] = []
+    for sample in samples:
+        selection = _buildSelectionSpec(
+            sample,
+            counting.cellMetadata,
+            counting.selectGroups,
         )
-    )
-    read_length = int(
-        native.get_alignment_read_length(
-            bam_file,
-            min_reads=32,
-            thread_count=threads,
-            max_iterations=4096,
-            flag_exclude=max(0, int(flag_exclude)),
-        )
-    )
-    mapped_reads, _ = native.get_alignment_mapped_read_count(
-        bam_file,
-        exclude_chromosomes=list(ignore_for_norm_),
-        thread_count=threads,
-        count_mode="coverage",
-        one_read_per_bin=0,
-    )
+        options: ccounts.CountOptions | None = None
+        if sample.sourceKind == "BAM":
+            # force fragmentsUseReadSupport=False on BAM even in mixed BAM+FRAGMENTS runs
+            options = ccounts.CountOptions(
+                countMode=sample.countMode or counting.countMode,
+                bamInputMode=sample.bamInputMode or counting.bamInputMode,
+                flagExclude=counting.flagExclude,
+                minMappingQuality=counting.minMappingQuality,
+                minTemplateLengthBP=counting.minTemplateLengthBP,
+                maxTemplateLengthBP=counting.maxTemplateLengthBP,
+                shiftForward5p=counting.shiftForward5p,
+                shiftReverse5p=counting.shiftReverse5p,
+                extendFrom5pBP=bamExtensions.get(sample.name),
+                inferFragmentLength=counting.inferFragmentLength,
+                fragmentsUseReadSupport=False,
+            )
+        elif sample.sourceKind == "FRAGMENTS":
+            fragSupport = (
+                sample.fragmentsUseReadSupport
+                if sample.fragmentsUseReadSupport is not None
+                else counting.fragmentsUseReadSupport
+            )
+            options = ccounts.CountOptions(
+                countMode=sample.countMode or counting.countMode,
+                fragmentsUseReadSupport=bool(fragSupport),
+            )
 
-    norm_read_length = int(read_length)
-    resolved_extend_bp = int(extend_reads)
-    if int(extend_reads) > 0:
-        fragment_length = int(extend_reads)
-    else:
-        fragment_length = _estimate_fragment_length(
-            bam_file,
-            flag_exclude=max(0, int(flag_exclude)),
-            num_processors=threads,
+        specs.append(
+            ccounts.SourceSpec(
+                path=sample.path,
+                sourceKind=sample.sourceKind,
+                sampleID=sample.name,
+                countOptions=options,
+                selection=selection,
+                barcodeTag=sample.barcodeTag or counting.barcodeTag,
+                matrixRows=sample.matrixRows,
+            )
         )
-    paired_end_mode = False
-    if int(extend_reads) == 0:
-        if paired_end:
-            if fragment_length is not None and fragment_length > 0:
-                norm_read_length = int(fragment_length)
-                paired_end_mode = True
-                resolved_extend_bp = 0
-            else:
-                logger.warning(
-                    "Could not estimate fragment length for %s; falling back to read length %s.",
-                    bam_file,
-                    read_length,
-                )
+    return specs
+
+
+def _automaticThreadCount(specs: Sequence[ccounts.SourceSpec]) -> int:
+    handleCount = sum(spec.sourceKind != "H5AD" for spec in specs)
+    if handleCount == 0:
+        return 1
+    # paired-end or fragment-length inspection can open an additional BAM handle
+    handleCount += int(any(spec.sourceKind == "BAM" for spec in specs))
+
+    try:
+        if hasattr(os, "process_cpu_count"):
+            cpuBudget = os.process_cpu_count()
+        elif hasattr(os, "sched_getaffinity"):
+            cpuBudget = len(os.sched_getaffinity(0))
         else:
-            if fragment_length is not None and fragment_length > int(read_length):
-                norm_read_length = int(fragment_length)
-                resolved_extend_bp = int(fragment_length)
-                logger.info(
-                    "Using inferred single-end fragment length %s for %s.",
-                    fragment_length,
-                    bam_file,
-                )
-            else:
-                logger.warning(
-                    "`extend_reads=0` requests fragment-length inference, but %s did not yield a larger single-end fragment length; using read length %s.",
-                    bam_file,
-                    read_length,
-                )
-                resolved_extend_bp = -1
-    elif int(extend_reads) > 0:
-        norm_read_length = int(extend_reads)
-        resolved_extend_bp = int(extend_reads)
+            cpuBudget = os.cpu_count()
+    except OSError:
+        cpuBudget = None
 
-    if fragment_length is None or int(fragment_length) <= 0:
-        fragment_length = int(norm_read_length)
+    slurmAllocation = os.environ.get("SLURM_CPUS_PER_TASK")
+    if slurmAllocation is not None and slurmAllocation.strip():
+        try:
+            slurmCPUs = int(slurmAllocation.strip())
+        except ValueError as exc:
+            raise ValueError("SLURM_CPUS_PER_TASK must be a positive integer") from exc
+        if slurmCPUs < 1:
+            raise ValueError("SLURM_CPUS_PER_TASK must be a positive integer")
+        cpuBudget = min(cpuBudget, slurmCPUs) if cpuBudget else slurmCPUs
 
-    norm_scale = _compute_native_scale_factor(
-        norm_method=norm_method,
-        effective_genome_size=effective_genome_size,
-        step=step,
-        mapped_reads=int(mapped_reads),
-        norm_read_length=int(norm_read_length),
-        scale_factor=float(scale_factor),
+    # reserve calling thread and one htslib I/O thread per open handle
+    return max(1, min(4, ((cpuBudget or 1) - 1) // handleCount - 1))
+
+
+def _prepareSourceSpecForReader(
+    spec: ccounts.SourceSpec,
+    indexSlot: int,
+    tempDirPath: Path,
+    threads: int,
+) -> ccounts.SourceSpec:
+    sourcePath = Path(spec.path)
+    if not sourcePath.is_file():
+        raise FileNotFoundError(f"Input file not found: {spec.path}")
+
+    if spec.sourceKind == "BAM":
+        indexCandidates = (
+            Path(spec.path + ".bai"),
+            sourcePath.with_suffix(".bai"),
+            Path(spec.path + ".csi"),
+            sourcePath.with_suffix(".csi"),
+        )
+        if not any(candidate.is_file() for candidate in indexCandidates):
+            logger.info("Building BAM index for %s", spec.path)
+            ccounts.prepareIndex(spec.path, "BAM", threads=threads)
+        return spec
+
+    if spec.sourceKind == "FRAGMENTS":
+        indexCandidates = (
+            Path(spec.path + ".tbi"),
+            Path(spec.path + ".csi"),
+        )
+        if not any(candidate.is_file() for candidate in indexCandidates):
+            logger.info("Building tabix index for %s", spec.path)
+            ccounts.prepareIndex(spec.path, "FRAGMENTS", threads=threads)
+        return spec
+
+    if spec.sourceKind == "BEDGRAPH":
+        if Path(spec.path + ".tbi").is_file() or Path(spec.path + ".csi").is_file():
+            return spec
+        siblingBgz = spec.path + ".bgz"
+        if Path(siblingBgz).is_file() and (
+            Path(siblingBgz + ".tbi").is_file() or Path(siblingBgz + ".csi").is_file()
+        ):
+            return replace(spec, path=siblingBgz)
+        # route unindexed bedgraph or unindexed bgz through a temp target to avoid OutputExistsError
+        tempTarget = str(tempDirPath / f"bedgraph_{indexSlot}.bgz")
+        logger.info("Indexing BEDGRAPH %s -> %s", spec.path, tempTarget)
+        ccounts.prepareIndex(
+            spec.path,
+            "BEDGRAPH",
+            targetPath=tempTarget,
+            threads=threads,
+        )
+        return replace(spec, path=tempTarget)
+
+    return spec
+
+
+@contextmanager
+def openSourceSpecsReader(
+    specs: Sequence[ccounts.SourceSpec],
+    chromSizes: Mapping[str, int],
+    *,
+    binSizeBP: int = 100,
+    threads: int | str = "auto",
+    dtype: str = "float64",
+) -> Iterator[ccounts.Reader]:
+    """Open a ccounts.Reader for explicit SourceSpecs with automatic index preparation."""
+    specList = list(specs)
+    if not specList:
+        raise ValueError("At least one SourceSpec is required")
+    grid = ccounts.GridSpec(dict(chromSizes), binSizeBP=int(binSizeBP))
+    resolvedThreads = (
+        _automaticThreadCount(specList)
+        if threads == "auto"
+        else int(threads)
     )
-    metadata = {
-        "paired_end": paired_end,
-        "paired_end_mode": paired_end_mode,
-        "read_length": int(read_length),
-        "fragment_length": int(fragment_length),
-        "norm_read_length": int(norm_read_length),
-        "resolved_extend_bp": int(resolved_extend_bp),
-        "mapped_reads": int(mapped_reads),
-        "norm_scale": float(norm_scale),
-        "threads": int(threads),
+    with ExitStack() as stack:
+        tempDirPath = Path(
+            stack.enter_context(
+                tempfile.TemporaryDirectory(prefix="rocco_ccounts_idx_")
+            )
+        )
+        preparedSpecs = [
+            _prepareSourceSpecForReader(spec, idx, tempDirPath, resolvedThreads)
+            for idx, spec in enumerate(specList)
+        ]
+        reader = stack.enter_context(
+            ccounts.openSources(
+                preparedSpecs,
+                grid,
+                threads=resolvedThreads,
+                dtype=dtype,
+            )
+        )
+        yield reader
+
+
+@contextmanager
+def openCcountsReader(
+    config: RoccoConfig,
+    chromSizes: Mapping[str, int] | None = None,
+) -> Iterator[ccounts.Reader]:
+    """Open a ccounts.Reader for a validated RoccoConfig and clean up temp indices on exit."""
+    resolvedChromSizes = (
+        dict(chromSizes)
+        if chromSizes is not None
+        else dict(config.genomeParams.chromSizes)
+    )
+    specs = buildSourceSpecs(config)
+    dtype = "float32" if config.countingParams.lowMemory else "float64"
+    with openSourceSpecsReader(
+        specs,
+        resolvedChromSizes,
+        binSizeBP=config.countingParams.intervalSizeBP,
+        threads=config.countingParams.threads,
+        dtype=dtype,
+    ) as reader:
+        yield reader
+
+
+def _buildBlacklistMask(
+    intervalsVec: np.ndarray,
+    binSizeBP: int,
+    chromLen: int,
+    chromBlacklist: Sequence[tuple[int, int]] | None,
+) -> np.ndarray:
+    nBins = int(intervalsVec.size)
+    maskVec = np.zeros(nBins, dtype=bool)
+    if nBins == 0 or not chromBlacklist:
+        return maskVec
+
+    origin = int(intervalsVec[0])
+    step = int(binSizeBP)
+    for startRaw, endRaw in chromBlacklist:
+        start = max(0, int(startRaw))
+        end = min(int(chromLen), int(endRaw))
+        if end <= start:
+            continue
+        k0 = max(0, min(nBins, (start - origin) // step))
+        k1 = max(0, min(nBins, (end - origin + step - 1) // step))
+        if k1 > k0:
+            maskVec[k0:k1] = True
+    return maskVec
+
+
+def _scaleNormalization(
+    normalization: ccounts.Normalization,
+    scaleFactor: float,
+) -> ccounts.Normalization:
+    scale = float(scaleFactor)
+    if scale == 1.0:
+        return normalization
+    return ccounts.Normalization(
+        normalization.sampleIDs,
+        normalization.sourceFactors * scale,
+        normalization.widthRules,
+        normalization.units,
+        normalization.grid,
+        normalization.method,
+        normalization.records,
+    )
+
+
+def _estimateSizeFactorNormalization(
+    reader: ccounts.Reader,
+    usedChroms: Sequence[str],
+    chromSizes: Mapping[str, int],
+    blacklistRanges: Mapping[str, Sequence[tuple[int, int]]] | None,
+    scaleFactor: float,
+) -> tuple[ccounts.Normalization, dict[str, Any]]:
+    binSizeBP = int(reader.grid.binSizeBP)
+    chunkStepBP = _MAX_DIRECT_READ_BINS * binSizeBP
+    collectedBlocks: list[np.ndarray] = []
+    collectedEligible = 0
+
+    for chrom in usedChroms:
+        if collectedEligible >= _SF_TARGET_ELIGIBLE_BINS:
+            break
+        chromLen = int(chromSizes[chrom])
+        ranges: list[tuple[int, int]] = []
+        for sampleID in reader.sampleIDs:
+            try:
+                start, end = reader.chromRange(sampleID, chrom)
+            except ccounts.exceptions.SourceError:
+                continue
+            if end > start:
+                ranges.append((int(start), int(end)))
+        if not ranges:
+            continue
+        startBP = (min(s for s, _ in ranges) // binSizeBP) * binSizeBP
+        endBP = min(
+            chromLen,
+            ((max(e for _, e in ranges) + binSizeBP - 1) // binSizeBP) * binSizeBP,
+        )
+        if endBP <= startBP:
+            continue
+
+        # thin non-blacklisted >= 1 bins in true genomic bin coordinates across chunks
+        nextValidGlobalBin = 0
+        chromBlacklist = (blacklistRanges or {}).get(chrom, ())
+        for chunkStart in range(startBP, endBP, chunkStepBP):
+            chunkEnd = min(endBP, chunkStart + chunkStepBP)
+            block = reader.readRegion(chrom, chunkStart, chunkEnd)
+            nChunkBins = int(block.values.shape[1])
+            intervalsVec = chunkStart + np.arange(nChunkBins, dtype=np.int64) * binSizeBP
+            blMask = _buildBlacklistMask(
+                intervalsVec,
+                binSizeBP,
+                chromLen,
+                chromBlacklist,
+            )
+            valsMat = np.asarray(block.values, dtype=np.float64)
+            eligibleLocalVec = np.flatnonzero((~blMask) & np.all(valsMat >= 1.0, axis=0))
+            if eligibleLocalVec.size == 0:
+                continue
+
+            chunkOffset = (chunkStart - startBP) // binSizeBP
+            selectedLocal: list[int] = []
+            for localIdx in eligibleLocalVec.tolist():
+                globalIdx = chunkOffset + localIdx
+                if globalIdx >= nextValidGlobalBin:
+                    selectedLocal.append(localIdx)
+                    nextValidGlobalBin = globalIdx + _SF_MIN_REF_DIST
+            if not selectedLocal:
+                continue
+
+            collectedBlocks.append(valsMat[:, selectedLocal])
+            collectedEligible += len(selectedLocal)
+            if collectedEligible >= _SF_TARGET_ELIGIBLE_BINS:
+                break
+
+    if not collectedBlocks:
+        raise ValueError(
+            "No non-blacklisted bins with >= 1.0 count across all samples were available for SF normalization"
+        )
+    sampleMat = np.concatenate(collectedBlocks, axis=1)
+    if sampleMat.shape[1] > _SF_TARGET_ELIGIBLE_BINS:
+        sampleMat = sampleMat[:, :_SF_TARGET_ELIGIBLE_BINS]
+    # columns are already spaced by _SF_MIN_REF_DIST in genomic coordinates
+    factorsVec = ccounts.estimateSizeFactors(sampleMat, minRefDist=1)
+    norm = ccounts.Normalization.fromFactors(
+        reader.sampleIDs,
+        factorsVec * float(scaleFactor),
+    )
+    meta = {
+        "method": "SF",
+        "usedChromosomes": tuple(usedChroms),
+        "scaleFactor": float(scaleFactor),
+        "sampledBins": int(sampleMat.shape[1]),
+        "sourceFactors": norm.sourceFactors.tolist(),
     }
-    _BAM_COUNT_METADATA_CACHE[cache_key] = metadata
-    return metadata
+    return norm, meta
 
-def get_chroms_and_sizes(chrom_sizes_file):
-    r"""Parse a chromosome sizes file and return a dictionary of chromosome names and sizes.
-    :param chrom_sizes_file: Path to the chromosome sizes file.
-    :type chrom_sizes_file: str
 
-    :return: A dictionary of chromosome names and sizes.
-    :rtype: dict
+def buildNormalization(
+    reader: ccounts.Reader,
+    config: RoccoConfig,
+    chromSizes: Mapping[str, int],
+    blacklistRanges: Mapping[str, Sequence[tuple[int, int]]] | None = None,
+) -> tuple[ccounts.Normalization | None, dict[str, Any]]:
+    """Build a ccounts.Normalization object over the shared normalization territory."""
+    counting = config.countingParams
+    normMethod = counting.normMethod
+    scaleFactor = float(counting.scaleFactor)
 
-    :raises FileNotFoundError: If the chromosome sizes file is not found.
-    """
-    if not os.path.exists(chrom_sizes_file):
-        raise FileNotFoundError(
-            f"Sizes file, {chrom_sizes_file}, not found or is `None`"
+    if config.inputParams.trackRole == "prescored" or normMethod == "NONE":
+        return None, {
+            "method": "NONE",
+            "scaleFactor": scaleFactor,
+            "usedChromosomes": (),
+        }
+
+    normChroms = list(config.genomeParams.normalizationChromosomes)
+    if not normChroms:
+        raise ValueError(
+            "No normalization chromosomes remain after applying `genomeParams.excludeForNorm`"
         )
-    try:
-        chrom_sizes_df = pd.read_csv(chrom_sizes_file, sep="\t", header=None)
-    except Exception as e:
+    territory = reader.commonFeatureTerritory(chromosomes=normChroms)
+    usedChroms = tuple(territory["usedChromosomes"])
+    if not usedChroms:
+        raise ValueError(
+            "No normalization chromosomes are shared by the input sources and requested territory"
+        )
+    if set(usedChroms) != set(normChroms):
         logger.info(
-            f"Error reading chromosome sizes file: {chrom_sizes_file}.\
-            \nExpected format is tab-separated with two columns, e.g.,\
-            \nchr1\t248956422\nchr2\t242193529\n..."
-        )
-        raise
-    return dict(zip(chrom_sizes_df[0], chrom_sizes_df[1]))
-
-
-def get_bam_chrom_reads(
-    bam_file: str,
-    chromosome: str,
-    chrom_sizes_file: str,
-    step: int,
-    effective_genome_size: float = -1,
-    norm_method: str = "RPGC",
-    min_mapping_score: int = 10,
-    flag_include: int | None = None,
-    flag_exclude: int = 3844,
-    extend_reads: int = -1,
-    center_reads: bool = False,
-    ignore_for_norm: list | None = None,
-    scale_factor: float = 1.0,
-    num_processors: int = -1,
-    const_scale: float = 1.0,
-    round_digits: int = 5,
-    scale_by_step: bool = False,
-):
-    r"""Count signal directly from a BAM file for one chromosome."""
-
-    if not os.path.exists(bam_file):
-        raise FileNotFoundError(f"BAM file not found: {bam_file}")
-    if not os.path.exists(chrom_sizes_file):
-        raise FileNotFoundError(f"Chromosome sizes file not found: {chrom_sizes_file}")
-
-    native = _require_native_counter()
-    chrom_sizes_dict = get_chroms_and_sizes(chrom_sizes_file)
-    if chromosome not in chrom_sizes_dict:
-        raise ValueError(
-            f"Chromosome {chromosome} not found in chromosome sizes file: {chrom_sizes_file}"
+            "Normalization territory restricted to shared contigs: used=%d of %d requested",
+            len(usedChroms),
+            len(normChroms),
         )
 
-    if ignore_for_norm is None:
-        ignore_for_norm = ["chrX", "chrY", "chrM"]
-
-    chrom_size = int(chrom_sizes_dict[chromosome])
-    metadata = _get_bam_count_metadata(
-        bam_file,
-        step=step,
-        norm_method=norm_method,
-        effective_genome_size=effective_genome_size,
-        ignore_for_norm=ignore_for_norm,
-        flag_exclude=flag_exclude,
-        extend_reads=extend_reads,
-        num_processors=num_processors,
-        scale_factor=scale_factor,
-    )
-    threads = int(metadata["threads"])
-    fragment_smooth_bins = int(
-        max(
-            1,
-            np.ceil(float(metadata["fragment_length"]) / float(max(int(step), 1))),
+    if normMethod == "SF":
+        return _estimateSizeFactorNormalization(
+            reader,
+            usedChroms,
+            chromSizes,
+            blacklistRanges,
+            scaleFactor,
         )
-    )
-    smooth_left = int(fragment_smooth_bins // 2)
-    smooth_right = int(fragment_smooth_bins - smooth_left - 1)
 
-    try:
-        chrom_start, chrom_end = native.get_alignment_chrom_range(
-            bam_file,
-            chromosome,
-            chrom_size,
-            thread_count=threads,
-            flag_exclude=max(0, int(flag_exclude)),
-        )
-    except RuntimeError as exc:
-        if "chromosome not found" in str(exc):
-            logger.warning(
-                "Chromosome %s not found in BAM file: %s. Returning (None,None).",
-                chromosome,
-                bam_file,
-            )
-            return None, None
-        raise
-
-    chrom_start = int(chrom_start)
-    chrom_end = int(chrom_end)
-    if chrom_end <= chrom_start:
-        logger.warning(
-            "No mapped reads found in BAM file: %s for chromosome: %s. Returning (None,None).",
-            bam_file,
-            chromosome,
-        )
-        return None, None
-
-    count_start = max(0, (chrom_start // step) * step)
-    count_end = min(
-        chrom_size,
-        int(np.ceil(max(chrom_end, count_start + 1) / float(step)) * step),
-    )
-    count_start = max(0, count_start - (smooth_left * int(step)))
-    count_end = min(chrom_size, count_end + (smooth_right * int(step)))
-    if count_end <= count_start:
-        count_end = min(chrom_size, count_start + step)
-
-    counts = native.count_alignment_region(
-        bam_file,
-        chromosome,
-        count_start,
-        count_end,
-        int(step),
-        int(metadata["read_length"]),
-        one_read_per_bin=1 if center_reads else 0,
-        thread_count=threads,
-        flag_include=max(0, int(flag_include or 0)),
-        flag_exclude=max(0, int(flag_exclude)),
-        extend_bp=max(0, int(metadata["resolved_extend_bp"])),
-        paired_end_mode=1 if bool(metadata["paired_end_mode"]) else 0,
-        min_mapping_quality=max(0, int(min_mapping_score)),
-        count_mode="coverage",
-    )
-
-    vals = np.asarray(counts, dtype=np.float64)
-    intervals = count_start + (np.arange(vals.size, dtype=np.int64) * int(step))
-
-    vals = vals * float(metadata["norm_scale"])
-    vals = _smooth_track_by_bins(vals, fragment_smooth_bins)
-    if scale_by_step:
-        vals = vals / float(step)
-        logger.info(f"Dividing `vals` by step size (bp): {step}")
-
-    if const_scale >= 0:
-        if const_scale == 0:
-            logger.warning("You are scaling the values by 0.")
-        vals = vals * const_scale
-
-    positive_idx = np.flatnonzero(vals > 0.0)
-    if positive_idx.size == 0:
-        logger.warning(
-            "No non-zero values found in BAM file: %s for chromosome: %s. Returning (None,None).",
-            bam_file,
-            chromosome,
-        )
-        return None, None
-
-    first_idx = int(positive_idx[0])
-    last_idx = int(positive_idx[-1]) + 1
-    intervals = intervals[first_idx:last_idx]
-    vals = np.round(vals[first_idx:last_idx], round_digits)
-    return intervals.astype(int), vals
-
-
-def generate_chrom_matrix(
-    chromosome: str,
-    input_files: list,
-    chrom_sizes_file: str,
-    step: int,
-    const_scale: float = 1.0,
-    round_digits: int = 5,
-    scale_by_step: bool = False,
-    effective_genome_size: float = -1,
-    norm_method: str = "RPGC",
-    min_mapping_score: int = 10,
-    flag_include: int | None = None,
-    flag_exclude: int = 3844,
-    extend_reads: int = -1,
-    center_reads: bool = False,
-    ignore_for_norm: list | None = None,
-    scale_factor: float = 1.0,
-    num_processors: int = -1,
-    low_memory: bool = False,
-):
-    r"""Create a matrix of values for a given chromosome from BAM or bigWig files."""
-
-    interval_matrix = []
-    track_types = {get_track_type(input_file) for input_file in input_files}
-    if len(track_types) != 1:
-        raise ValueError("All input files must share the same type.")
-    track_type = next(iter(track_types))
-    count_processes, bam_threads = _resolve_parallel_bam_counting(
-        len(input_files),
-        num_processors,
-    )
-    count_args = []
-    if track_type == "bam":
-        for input_file in input_files:
-            count_args.append(
-                (
-                    input_file,
-                    chromosome,
-                    chrom_sizes_file,
-                    step,
-                    effective_genome_size,
-                    norm_method,
-                    min_mapping_score,
-                    flag_include,
-                    flag_exclude,
-                    extend_reads,
-                    center_reads,
-                    ignore_for_norm,
-                    scale_factor,
-                    bam_threads,
-                    const_scale,
-                    round_digits,
-                    scale_by_step,
-                )
-            )
-        if count_processes > 1:
-            ctx = multiprocessing.get_context("fork")
-            with ctx.Pool(processes=count_processes) as pool:
-                count_results = pool.starmap(get_bam_chrom_reads, count_args)
-        else:
-            count_results = [get_bam_chrom_reads(*args_) for args_ in count_args]
-    else:
-        for input_file in input_files:
-            count_args.append(
-                (
-                    input_file,
-                    chromosome,
-                    chrom_sizes_file,
-                )
-            )
-        if count_processes > 1:
-            ctx = multiprocessing.get_context("fork")
-            with ctx.Pool(processes=count_processes) as pool:
-                count_results = pool.starmap(get_bigwig_chrom_scores, count_args)
-        else:
-            count_results = [get_bigwig_chrom_scores(*args_) for args_ in count_args]
-
-    for input_file, (intervals_, vals_) in zip(input_files, count_results):
-        if intervals_ is None or vals_ is None:
-            logger.warning(
-                f"No data found for {input_file} in chromosome {chromosome}. Retaining an empty row for this track."
-            )
-            continue
-        interval_matrix.append(intervals_)
-    if len(interval_matrix) == 0:
-        logger.warning(
-            f"No data found in the files {str(input_files)} for chromosome {chromosome}. Returning (None,None)."
-        )
-        return None, None
-    common_intervals = np.sort(np.unique(np.concatenate(interval_matrix, axis=0)))
-    if track_type == "bigwig" and common_intervals.size > 1:
-        interval_diffs = np.diff(common_intervals)
-        if np.unique(interval_diffs).size != 1:
+    totals = reader.libraryTotals(chromosomes=usedChroms)
+    for sampleID, record in totals.records.items():
+        if record.get("selectedCellCount") == 0:
             raise ValueError(
-                f"bigWig inputs for {chromosome} do not share one fixed binning scheme"
+                f"Sample {sampleID!r} matched 0 cells after applying barcode/group selection"
             )
-        common_step = int(interval_diffs[0])
-        for intervals_ in interval_matrix:
-            if intervals_.size > 1 and np.any(np.diff(intervals_) != common_step):
+        eventMass = record.get("eventMass")
+        if eventMass is None or not np.isfinite(float(eventMass)) or float(eventMass) <= 0.0:
+            raise ValueError(
+                f"Sample {sampleID!r} has zero post-filter count mass over normalization chromosomes"
+            )
+        if normMethod == "RPGC" and record.get("countMode") == "coverage":
+            spanBP = record.get("spanBP")
+            if spanBP is None or not np.isfinite(float(spanBP)) or float(spanBP) <= 0.0:
                 raise ValueError(
-                    f"bigWig inputs for {chromosome} do not share one fixed bin width"
+                    f"Sample {sampleID!r} has zero coverage span over normalization chromosomes"
                 )
-    if track_type == "bigwig":
-        matrix_dtype = np.float64
-    else:
-        matrix_dtype = np.float32 if low_memory else np.float64
-    fill_value = np.nan if track_type == "bigwig" else 0.0
-    count_matrix = np.full(
-        (len(input_files), len(common_intervals)),
-        fill_value,
-        dtype=matrix_dtype,
-    )
-    for i, (intervals_, vals_) in enumerate(count_results):
-        if intervals_ is None or vals_ is None:
-            continue
-        idx = np.searchsorted(common_intervals, intervals_)
-        count_matrix[i, idx] = np.asarray(vals_, dtype=matrix_dtype)
-
-    return np.array(common_intervals).astype(int), count_matrix
-
-
-def check_type_bam_files(bam_files):
-    if isinstance(bam_files, str):
-        with open(bam_files, "r") as f:
-            bam_files_ = [line.strip() for line in f if line.strip()]
-        for file_ in bam_files_:
-            if not os.path.exists(file_):
-                raise FileNotFoundError(f"File in `bam_files_` not found: {file_}")
-    elif isinstance(bam_files, list):
-        bam_files_ = bam_files
-        for file_ in bam_files_:
-            if not os.path.exists(file_):
-                raise FileNotFoundError(f"File in `bam_files` not found: {file_}")
-    else:
-        raise ValueError(
-            "`bam_files` must be either a list or a path to a text file containing a list of BAM file paths."
+    if normMethod == "RPGC":
+        egsBP = int(config.genomeParams.effectiveGenomeSizeBP)
+        norm = ccounts.Normalization.fromTotals(
+            totals,
+            method="RPGC",
+            effectiveGenomeSizeBP=egsBP,
+            effectiveGenomeSizeChromosomes=usedChroms,
         )
-    return bam_files_
+    else:
+        norm = ccounts.Normalization.fromTotals(totals, method=normMethod)
+
+    norm = _scaleNormalization(norm, scaleFactor)
+    meta = {
+        "method": normMethod,
+        "usedChromosomes": usedChroms,
+        "scaleFactor": scaleFactor,
+        "effectiveGenomeSizeBP": (
+            int(config.genomeParams.effectiveGenomeSizeBP)
+            if normMethod == "RPGC"
+            else None
+        ),
+        "sourceFactors": norm.sourceFactors.tolist(),
+    }
+    return norm, meta
+
+
+def readChromosomeTrack(
+    reader: ccounts.Reader,
+    normalization: ccounts.Normalization | None,
+    chrom: str,
+    chromSizes: Mapping[str, int],
+    blacklistRanges: Mapping[str, Sequence[tuple[int, int]]] | None = None,
+    *,
+    scaleFactor: float = 1.0,
+    lowMemory: bool = False,
+    retainRawCounts: bool = False,
+) -> dict[str, Any] | None:
+    """Read, normalize, and blacklist-mask one chromosome track from a ccounts.Reader."""
+    if chrom not in chromSizes or chrom not in reader.grid.chromosomeSizes:
+        logger.warning("Skipping %s: chromosome not in grid", chrom)
+        return None
+
+    # guard against missing H5AD var contigs or absent BAM contigs before calling chromRange
+    territory = reader.commonFeatureTerritory(chromosomes=[chrom])
+    if chrom not in territory["usedChromosomes"]:
+        logger.warning(
+            "Skipping %s: absent from one or more input sources", chrom
+        )
+        return None
+
+    chromLen = int(chromSizes[chrom])
+    binSizeBP = int(reader.grid.binSizeBP)
+    validRanges: list[tuple[int, int]] = []
+    for sampleID in reader.sampleIDs:
+        try:
+            start, end = reader.chromRange(sampleID, chrom)
+        except ccounts.exceptions.SourceError:
+            logger.warning(
+                "Skipping %s: source %s has no feature range", chrom, sampleID
+            )
+            return None
+        if int(end) > int(start):
+            validRanges.append((int(start), int(end)))
+
+    if not validRanges:
+        logger.warning("Skipping %s: no data found in any input source", chrom)
+        return None
+
+    rawStart = min(s for s, _ in validRanges)
+    rawEnd = max(e for _, e in validRanges)
+    startBP = (rawStart // binSizeBP) * binSizeBP
+    endBP = min(chromLen, ((rawEnd + binSizeBP - 1) // binSizeBP) * binSizeBP)
+    if endBP <= startBP:
+        logger.warning("Skipping %s: snapped interval is empty", chrom)
+        return None
+
+    nBins = (endBP - startBP + binSizeBP - 1) // binSizeBP
+    nSamples = len(reader.sampleIDs)
+    normDtype = np.float32 if lowMemory else np.float64
+    rawDtype = np.float32
+    scale = float(scaleFactor)
+
+    if nBins <= _MAX_DIRECT_READ_BINS:
+        block = reader.readRegion(chrom, startBP, endBP)
+        rawMat = block.values.astype(rawDtype, copy=True) if retainRawCounts else None
+        if normalization is not None:
+            appliedMat = normalization.apply(block)
+            normMat = appliedMat.astype(normDtype, copy=False)
+            sampleMultipliersVec = np.asarray(
+                [
+                    normalization.multipliers(block, sampleID=sampleID)
+                    for sampleID in reader.sampleIDs
+                ],
+                dtype=np.float64,
+            )
+        else:
+            normMat = block.values.astype(normDtype, copy=True)
+            if scale != 1.0:
+                normMat *= normDtype(scale)
+            sampleMultipliersVec = np.full(nSamples, scale, dtype=np.float64)
+    else:
+        normMat = np.empty((nSamples, nBins), dtype=normDtype)
+        rawMat = (
+            np.empty((nSamples, nBins), dtype=rawDtype) if retainRawCounts else None
+        )
+        sampleMultipliersVec = None
+        chunkStepBP = _MAX_DIRECT_READ_BINS * binSizeBP
+        for chunkStart in range(startBP, endBP, chunkStepBP):
+            chunkEnd = min(endBP, chunkStart + chunkStepBP)
+            block = reader.readRegion(chrom, chunkStart, chunkEnd)
+            dstStart = (chunkStart - startBP) // binSizeBP
+            dstEnd = dstStart + int(block.values.shape[1])
+
+            if rawMat is not None:
+                rawMat[:, dstStart:dstEnd] = block.values.astype(
+                    rawDtype, copy=False
+                )
+            if normalization is not None:
+                appliedMat = normalization.apply(block)
+                normMat[:, dstStart:dstEnd] = appliedMat.astype(
+                    normDtype, copy=False
+                )
+                if sampleMultipliersVec is None:
+                    sampleMultipliersVec = np.asarray(
+                        [
+                            normalization.multipliers(block, sampleID=sampleID)
+                            for sampleID in reader.sampleIDs
+                        ],
+                        dtype=np.float64,
+                    )
+            else:
+                sliceMat = block.values.astype(normDtype, copy=True)
+                if scale != 1.0:
+                    sliceMat *= normDtype(scale)
+                normMat[:, dstStart:dstEnd] = sliceMat
+                if sampleMultipliersVec is None:
+                    sampleMultipliersVec = np.full(nSamples, scale, dtype=np.float64)
+        if sampleMultipliersVec is None:
+            return None
+
+    intervalsVec = startBP + np.arange(nBins, dtype=np.int64) * binSizeBP
+    blacklistMaskVec = _buildBlacklistMask(
+        intervalsVec,
+        binSizeBP,
+        chromLen,
+        (blacklistRanges or {}).get(chrom, ()),
+    )
+    if np.all(blacklistMaskVec):
+        logger.warning(
+            "Skipping %s: all %d bins are masked by blacklist",
+            chrom,
+            nBins,
+        )
+        return None
+    if np.any(blacklistMaskVec):
+        normMat[:, blacklistMaskVec] = 0.0
+        if rawMat is not None:
+            rawMat[:, blacklistMaskVec] = 0.0
+
+    return {
+        "intervals": intervalsVec,
+        "normMatrix": normMat,
+        "rawMatrix": rawMat,
+        "sampleMultipliers": sampleMultipliersVec,
+        "blacklistMask": blacklistMaskVec,
+        "binSizeBP": binSizeBP,
+        "startBP": startBP,
+        "endBP": endBP,
+    }
+
+
+__all__ = [
+    "buildNormalization",
+    "buildSourceSpecs",
+    "openCcountsReader",
+    "openSourceSpecsReader",
+    "readChromosomeTrack",
+]

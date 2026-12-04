@@ -25,12 +25,10 @@ jobs:
       run: |
         python -m pip install --upgrade pip
         pip install build
-        sudo apt-get update
-        sudo apt-get install -y samtools zlib1g-dev libbz2-dev liblzma-dev
         python -m build --sdist --wheel
-        pip install -e .[pytest,bigwig]
+        pip install -e .[pytest]
 
-    - name: run test_rocco.py
+    - name: run pytest suite
       working-directory: ./tests
       run: |
-        pytest -v -rPA -l test_rocco.py
+        pytest -v -rPA -l test_rocco.py test_dependence.py

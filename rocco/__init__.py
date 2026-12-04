@@ -1,16 +1,26 @@
 import importlib as _importlib
 
 from ._version import __version__
-from .constants import GENOME_DICT
+from .config import (
+    applyConfigOverrides,
+    loadConfig,
+    resolveConfig,
+)
+from .constants import (
+    DEFAULT_EFFECTIVE_GENOME_SIZES,
+    resolveBlacklistRanges,
+    resolveEffectiveGenomeSizeBP,
+    resolveGenomeSizes,
+)
+from .dependence import (
+    choose_dependence_span,
+    estimate_dependence_radius_for_window,
+)
 from .dp import (
     build_switch_costs,
     objective_value,
     solve_chrom_exact,
     solve_penalized_chain,
-)
-from .dependence import (
-    choose_dependence_span,
-    estimate_dependence_radius_for_window,
 )
 from .inference import (
     candidate_mask_from_wls,
@@ -20,32 +30,28 @@ from .inference import (
     score_loci_wls,
 )
 from .readtracks import (
-    check_type_bam_files,
-    generate_chrom_matrix,
-    get_bam_chrom_reads,
-    get_bigwig_chrom_scores,
-    get_chroms_and_sizes,
-    get_track_type,
+    buildNormalization,
+    buildSourceSpecs,
+    openCcountsReader,
+    readChromosomeTrack,
 )
 from .scores import (
     EmpiricalNull,
-    get_ecdf,
-    get_read_length,
-    multi_ecdf,
     raw_count_matrix,
     score_peaks,
+    score_peaks_from_tracks,
 )
 
 _ROCCO_EXPORTS = {
     "chrom_solution_to_bed",
     "combine_chrom_results",
     "cscores_quantiles",
-    "json_config",
     "main",
-    "resolve_config",
+    "run_rocco",
     "score_central_tendency_chrom",
 }
 _SUBMODULES = {
+    "config",
     "constants",
     "dependence",
     "dp",
@@ -56,36 +62,37 @@ _SUBMODULES = {
 }
 
 __all__ = [
+    "DEFAULT_EFFECTIVE_GENOME_SIZES",
     "EmpiricalNull",
-    "GENOME_DICT",
     "__version__",
+    "applyConfigOverrides",
+    "buildNormalization",
+    "buildSourceSpecs",
     "build_switch_costs",
     "candidate_mask_from_wls",
-    "check_type_bam_files",
-    "chrom_solution_to_bed",
     "choose_dependence_span",
+    "chrom_solution_to_bed",
     "combine_chrom_results",
     "cscores_quantiles",
     "estimateStationaryBootstrapBudget",
     "estimate_dependence_radius_for_window",
     "estimate_empirical_bayes_budgets",
     "fit_beta_prior_mle",
-    "generate_chrom_matrix",
-    "get_bam_chrom_reads",
-    "get_bigwig_chrom_scores",
-    "get_chroms_and_sizes",
-    "get_ecdf",
-    "get_read_length",
-    "get_track_type",
-    "json_config",
+    "loadConfig",
     "main",
-    "multi_ecdf",
     "objective_value",
+    "openCcountsReader",
     "raw_count_matrix",
-    "resolve_config",
+    "readChromosomeTrack",
+    "resolveBlacklistRanges",
+    "resolveConfig",
+    "resolveEffectiveGenomeSizeBP",
+    "resolveGenomeSizes",
+    "run_rocco",
     "score_central_tendency_chrom",
     "score_loci_wls",
     "score_peaks",
+    "score_peaks_from_tracks",
     "solve_chrom_exact",
     "solve_penalized_chain",
 ]
@@ -96,15 +103,7 @@ def __getattr__(name):
         rocco_module = _importlib.import_module(".rocco", __name__)
         value = getattr(rocco_module, name)
         globals()[name] = value
-        for module_name in (
-            "constants",
-            "dependence",
-            "dp",
-            "inference",
-            "readtracks",
-            "rocco",
-            "scores",
-        ):
+        for module_name in _SUBMODULES:
             globals().pop(module_name, None)
         return value
     if name in _SUBMODULES:
@@ -116,13 +115,6 @@ def __dir__():
     return sorted(__all__)
 
 
-for _module_name in (
-    "constants",
-    "dependence",
-    "dp",
-    "inference",
-    "readtracks",
-    "scores",
-):
+for _module_name in _SUBMODULES - {"rocco"}:
     globals().pop(_module_name, None)
 del _module_name
