@@ -9,7 +9,7 @@ ROCCO is an assay-flexible algorithm for detection of 'consensus peaks' in repli
 
 * ... The de facto standard for multi-sample studies is then to call peaks independently in each sample and reconcile the resulting intervals post hoc (e.g., via merging, union/intersection, or overlap voting)
 
-But these geometric heuristics, applied *post hoc*, can be problematic:
+But this *post hoc* collapsing / merging, can be problematic for downstream analyses:
 
   * weak-but-replicated peaks can be ignored
   * unreplicated, one-off peaks can be retained
@@ -20,7 +20,9 @@ Likewise, without a model, users are forced into discretionary thresholding on t
 ROCCO aims to side-step *post hoc* peak merging by (i) scalarizing enrichment vs. cross-sample dispersion and then (ii) selecting an optimal, model-implied set of peaks
 that rewards cumulative enrichment and controls total genomic coverage + spatial fragmentation.
 
-### Input/Output
+ROCCO peak outputs can be used for downstream analyses like motif discovery or differential analysis.
+
+## Input/Output
 
 * *Input*: [Sequence alignment files (BAM)](https://samtools.github.io/hts-specs/SAMv1.pdf), [single-cell fragments](https://www.10xgenomics.com/support/software/cell-ranger/latest/analysis/outputs/cr-output-atac-fragments), [AnnData H5AD](https://anndata.readthedocs.io/en/stable/fileformat-prose.html)
   * $m \geq 3$ replicates
