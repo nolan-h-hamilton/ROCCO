@@ -2,4 +2,6 @@ include LICENSE
 include README.md
 include THIRD_PARTY_LICENSES.md
 include rocco/_gls.pyx
+include rocco/_budget.pyx
 exclude rocco/_gls.c
+exclude rocco/_budget.c

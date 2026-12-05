@@ -5,6 +5,8 @@ on:
   push:
     paths:
       - rocco/**/*.py
+      - rocco/**/*.pyx
+      - rocco/**/*.c
     branches:
       - main
       - develop

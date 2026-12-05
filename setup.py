@@ -42,14 +42,13 @@ extensions = [
         extra_compile_args=BASE_COMPILE_ARGS,
     ),
     Extension(
-        "rocco._wls",
-        sources=["rocco/_wls.c"],
-        include_dirs=[get_numpy_include()],
+        "rocco._gls",
+        sources=["rocco/_gls.pyx"],
         extra_compile_args=BASE_COMPILE_ARGS,
     ),
     Extension(
-        "rocco._gls",
-        sources=["rocco/_gls.pyx"],
+        "rocco._budget",
+        sources=["rocco/_budget.pyx"],
         extra_compile_args=BASE_COMPILE_ARGS,
     ),
 ]

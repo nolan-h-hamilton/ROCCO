@@ -43,7 +43,7 @@ jobs:
           CIBW_BUILD: "cp310-* cp311-* cp312-* cp313-* cp314-*"
           CIBW_ARCHS_LINUX: ${{ matrix.cibw_archs_linux }}
           CIBW_ARCHS_MACOS: ${{ matrix.cibw_archs_macos }}
-          CIBW_TEST_COMMAND: "python -c \"import ccounts, rocco, rocco.config, rocco.readtracks, rocco.scores, rocco._chain_dp, rocco._wls\""
+          CIBW_TEST_COMMAND: "python -c \"import ccounts, rocco, rocco.config, rocco.readtracks, rocco.scores, rocco._chain_dp, rocco._gls, rocco._budget\""
 
       - if: matrix.name == 'linux-x86_64'
         name: Build source distribution

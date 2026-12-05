@@ -20,11 +20,9 @@ from .dp import (
 )
 from .inference import (
     candidate_mask_from_wls,
+    estimateDawidSkeneBudget,
     estimateGaussianEmpiricalNull,
     estimateGaussianEmpiricalNullFdrThreshold,
-    estimateStationaryBootstrapBudget,
-    estimate_empirical_bayes_budgets,
-    fit_beta_prior_mle,
     score_loci_wls,
 )
 from .readtracks import (
@@ -72,13 +70,11 @@ __all__ = [
     "chrom_solution_to_bed",
     "combine_chrom_results",
     "cscores_quantiles",
+    "estimateDawidSkeneBudget",
     "estimateGaussianEmpiricalNull",
     "estimateGaussianEmpiricalNullFdrThreshold",
     "estimateLengthScale",
     "estimateLengthScaleFromTracks",
-    "estimateStationaryBootstrapBudget",
-    "estimate_empirical_bayes_budgets",
-    "fit_beta_prior_mle",
     "loadConfig",
     "main",
     "objective_value",

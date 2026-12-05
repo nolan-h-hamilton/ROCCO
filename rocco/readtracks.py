@@ -974,6 +974,32 @@ def _buildLengthScaleOptions(
     return ccounts.LengthScaleOptions(**optDict)
 
 
+def _coveredRangeFullyBlacklisted(
+    startBP: int,
+    endBP: int,
+    binSizeBP: int,
+    chromLen: int,
+    chromBlacklist: Sequence[tuple[int, int]] | None,
+) -> bool:
+    if not chromBlacklist or endBP <= startBP:
+        return False
+    nBins = (endBP - startBP + binSizeBP - 1) // binSizeBP
+    if nBins <= 0:
+        return True
+    snapped: list[tuple[int, int]] = []
+    for startRaw, endRaw in chromBlacklist:
+        start = max(0, int(startRaw))
+        end = min(int(chromLen), int(endRaw))
+        if end <= start:
+            continue
+        k0 = max(0, min(nBins, (start - startBP) // binSizeBP))
+        k1 = max(0, min(nBins, (end - startBP + binSizeBP - 1) // binSizeBP))
+        if k1 > k0:
+            snapped.append((k0, k1))
+    merged = _mergeExclusionIntervals(snapped, nBins)
+    return len(merged) == 1 and merged[0][0] == 0 and merged[0][1] >= nBins
+
+
 def estimateLengthScale(
     reader: ccounts.Reader,
     config: RoccoConfig,
@@ -1015,12 +1041,7 @@ def estimateLengthScale(
             chrom for chrom in chromosomes if chrom in reader.grid.chromosomeSizes
         ]
 
-    excludeForNorm = set(config.genomeParams.excludeForNorm)
-    scaleChroms = [c for c in candidateChroms if c not in excludeForNorm]
-    if not scaleChroms:
-        scaleChroms = candidateChroms
-
-    if not scaleChroms:
+    if not candidateChroms:
         return _summarizeCcountsLengthScale(
             None,
             intervalBP=intervalBP,
@@ -1055,34 +1076,52 @@ def estimateLengthScale(
         explicitBinSizeBP = None
         effectiveBinSizeBP = _CCOUNTS_DEFAULT_LENGTH_SCALE_BIN_BP
 
-    resolvedCovered: dict[str, tuple[int, int]] = {}
-    for chrom in scaleChroms:
-        chromLen = int(reader.grid.chromosomeSizes[chrom])
-        if coveredRanges is not None and chrom in coveredRanges:
-            startBP, endBP = coveredRanges[chrom]
-            startBP = max(0, min(chromLen, int(startBP)))
-            endBP = max(0, min(chromLen, int(endBP)))
-        else:
-            ranges: list[tuple[int, int]] = []
-            missingSample = False
-            for sampleID in reader.sampleIDs:
-                try:
-                    startRaw, endRaw = reader.chromRange(sampleID, chrom)
-                except ccounts.exceptions.SourceError:
-                    missingSample = True
-                    break
-                if int(endRaw) > int(startRaw):
-                    ranges.append((int(startRaw), int(endRaw)))
-            if missingSample or not ranges:
+    def _resolveCoveredForChroms(
+        chromList: Sequence[str],
+    ) -> dict[str, tuple[int, int]]:
+        out: dict[str, tuple[int, int]] = {}
+        for chrom in chromList:
+            chromLen = int(reader.grid.chromosomeSizes[chrom])
+            if coveredRanges is not None and chrom in coveredRanges:
+                startBP, endBP = coveredRanges[chrom]
+                startBP = max(0, min(chromLen, int(startBP)))
+                endBP = max(0, min(chromLen, int(endBP)))
+            else:
+                ranges: list[tuple[int, int]] = []
+                missingSample = False
+                for sampleID in reader.sampleIDs:
+                    try:
+                        startRaw, endRaw = reader.chromRange(sampleID, chrom)
+                    except ccounts.exceptions.SourceError:
+                        missingSample = True
+                        break
+                    if int(endRaw) > int(startRaw):
+                        ranges.append((int(startRaw), int(endRaw)))
+                if missingSample or not ranges:
+                    continue
+                startBP = (min(s for s, _ in ranges) // intervalBP) * intervalBP
+                endBP = min(
+                    chromLen,
+                    ((max(e for _, e in ranges) + intervalBP - 1) // intervalBP)
+                    * intervalBP,
+                )
+            if endBP <= startBP:
                 continue
-            startBP = (min(s for s, _ in ranges) // intervalBP) * intervalBP
-            endBP = min(
-                chromLen,
-                ((max(e for _, e in ranges) + intervalBP - 1) // intervalBP)
-                * intervalBP,
-            )
-        if endBP > startBP:
-            resolvedCovered[chrom] = (startBP, endBP)
+            blEntries = blacklistRanges.get(chrom) if blacklistRanges else None
+            if _coveredRangeFullyBlacklisted(
+                startBP, endBP, intervalBP, chromLen, blEntries
+            ):
+                continue
+            out[chrom] = (startBP, endBP)
+        return out
+
+    # check non-excluded contigs for usable unmasked coverage before falling back to excludeForNorm
+    excludeForNorm = set(config.genomeParams.excludeForNorm)
+    primaryChroms = [c for c in candidateChroms if c not in excludeForNorm]
+    fallbackChroms = [c for c in candidateChroms if c in excludeForNorm]
+    resolvedCovered = _resolveCoveredForChroms(primaryChroms)
+    if not resolvedCovered and fallbackChroms:
+        resolvedCovered = _resolveCoveredForChroms(fallbackChroms)
 
     if not resolvedCovered:
         return _summarizeCcountsLengthScale(

@@ -25,7 +25,7 @@ ROCCO formulates consensus peak calling as a penalized chain optimization proble
 * Empirical-Bayes moderated weighted least squares scores combine replicate signal magnitude and consistency
 * Assembly blacklists (defaulting to `ccounts.assemblyBlacklistRanges` when available) mask artifactual loci from scoring, DP selection, and empirical-null sampling
 * Feature length scale and dependence span are estimated via `ccounts` (`peakParams.lengthScaleOptions`), or overridden directly with `peakParams.lengthScaleBP`
-* Stationary-bootstrap chromosome/block budgets calibrate selection penalties
+* Scale-adaptive Dawid–Skene two-class Binomial replicate-agreement budgets (requiring at least 3 replicates) calibrate per-chromosome selection penalties without storing normalized replicate matrices across chromosomes
 * Spatial fragmentation is penalized via total variation ($\gamma \sum_i |x_{i+1} - x_i|$) and solved exactly by dynamic programming
 
 ## CLI Usage
@@ -94,6 +94,9 @@ inputParams:
     - name: donor2
       path: donor2.fragments.tsv.gz
       selectGroups: [T_cell]
+    - name: donor3
+      path: donor3.fragments.tsv.gz
+      selectGroups: [T_cell]
 
 countingParams:
   intervalSizeBP: 100
@@ -131,6 +134,10 @@ inputParams:
       path: rep2.h5ad
       matrixRows: cells
       selectGroups: [B_cell]
+    - name: rep3
+      path: rep3.h5ad
+      matrixRows: cells
+      selectGroups: [B_cell]
 
 countingParams:
   intervalSizeBP: 100
@@ -158,6 +165,7 @@ inputParams:
   files:
     - track1.bedgraph
     - track2.bedgraph
+    - track3.bedgraph
 
 countingParams:
   intervalSizeBP: 100

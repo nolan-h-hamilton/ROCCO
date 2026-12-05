@@ -2,22 +2,24 @@ r"""
 ROCCO: Inference
 ==================================================================================
 
-Functions for scoring loci and setting chromosome-specific budgets.
+Functions for scoring loci and estimating chromosome-specific peak budgets.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import logging
 from typing import Any, Dict, Tuple
 
 import numpy as np
-from scipy import optimize, special, stats
+from scipy import stats
 
-from . import _gls, _wls
+from . import _budget, _gls
 
 logger = logging.getLogger(__name__)
 _CENTERING_WINDOW_BP = 1_250_000
 _TINY = float(np.finfo(np.float64).tiny)
+_DEFAULT_DAWID_SKENE_QUANTILES: tuple[float, ...] = (0.82, 0.87, 0.92)
 
 
 def _robust_scale(values: np.ndarray, floor: float = 1.0e-6) -> float:
@@ -227,9 +229,7 @@ def _standardize_wls_z_scores(
         else _robust_scale(z_scores_finite)
     )
     standardized = np.zeros_like(z_scores_, dtype=np.float64)
-    # we standardize by empirical null scale, where null scale is
-    # from the negative residuals so the null is always centered
-    # at zero and the standardized scores are one-sided pos. exceedances
+    # standardize by empirical null scale from negative residuals so exceedances are one-sided
     standardized[finite] = z_scores_[finite] / max(null_scale, 1.0e-6)
     return standardized, float(null_scale)
 
@@ -251,64 +251,6 @@ def candidate_mask_from_wls(
     if min_signal > 0:
         mask &= z_scores_ > float(min_signal)
     return mask
-
-
-def _estimate_effective_sample_size(
-    values: np.ndarray,
-    max_lag: int,
-) -> tuple[float, float, int]:
-    r"""Estimate ESS from the integrated autocorrelation time of a 1D series.
-
-    ROCCO uses
-
-    .. math::
-
-       n_{\mathrm{eff}} = n / \tau_{\mathrm{int}},
-       \qquad
-       \tau_{\mathrm{int}} = 1 + 2 \sum_{k \ge 1} \rho_k
-
-    with Geyer's initial-positive-sequence truncation so the variance inflation
-    factor stays nonnegative.
-    """
-    values_ = np.asarray(values, dtype=np.float64)
-    if values_.ndim != 1:
-        raise ValueError("`values` must be one-dimensional")
-    n_loci = int(values_.size)
-    if n_loci < 4:
-        return float(max(1, n_loci)), 1.0, 0
-
-    centered = values_ - float(np.mean(values_))
-    var0 = float(np.mean(centered * centered))
-    if not np.isfinite(var0) or var0 <= 1.0e-12:
-        return float(n_loci), 1.0, 0
-
-    max_lag_ = int(min(max(2, max_lag), n_loci - 1))
-    n_fft = 1 << int(np.ceil(np.log2((2 * n_loci) - 1)))
-    spectrum = np.fft.rfft(centered, n=n_fft)
-    acov = np.fft.irfft(
-        spectrum * np.conjugate(spectrum),
-        n=n_fft,
-    )[: max_lag_ + 1]
-    acov /= np.arange(n_loci, n_loci - max_lag_ - 1, -1, dtype=np.float64)
-    if not np.isfinite(acov[0]) or acov[0] <= 1.0e-12:
-        return float(n_loci), 1.0, 0
-
-    acf = np.clip(acov[1:] / acov[0], -1.0, 1.0)
-    tau_int = 1.0
-    lags_used = 0
-    # Geyer keeps :math:`\tau_{\mathrm{int}}` on the valid side by
-    # summing adjacent autocorrelation pairs until the first nonpositive pair
-    for lag_idx in range(0, int(acf.size), 2):
-        rho_k = float(acf[lag_idx])
-        rho_k1 = float(acf[lag_idx + 1]) if (lag_idx + 1) < acf.size else 0.0
-        pair_sum = rho_k + rho_k1
-        if not np.isfinite(pair_sum) or pair_sum <= 0.0:
-            break
-        tau_int += 2.0 * pair_sum
-        lags_used = int(min(max_lag_, lag_idx + 2))
-
-    effective_n = float(np.clip(n_loci / max(tau_int, 1.0), 1.0, n_loci))
-    return effective_n, float(tau_int), int(lags_used)
 
 
 def _halfSampleMode(sortedValues: np.ndarray) -> float:
@@ -381,63 +323,6 @@ def _estimateStationaryNull(scoreTrack: np.ndarray) -> tuple[float, float]:
     return float(nullCenter), float(nullScale)
 
 
-def _prepareStationaryNullTemplate(
-    scoreTrack: np.ndarray,
-    nullCenter: float,
-) -> tuple[np.ndarray, dict[str, float | int]]:
-    centered = np.asarray(scoreTrack, dtype=np.float64) - float(nullCenter)
-    lowerMagnitudes = -centered[centered < 0.0]
-    if lowerMagnitudes.size < 8:
-        raise ValueError("Stationary null template requires eight lower residuals")
-    lowerScale = float(np.median(lowerMagnitudes) / stats.norm.ppf(0.75))
-    if lowerScale <= _TINY:
-        raise ValueError("Stationary lower-residual scale must be positive")
-
-    template = centered.copy()
-    positiveMask = centered > 0.0
-    positiveCount = int(np.count_nonzero(positiveMask))
-    if positiveCount:
-        positiveRanks = stats.rankdata(centered[positiveMask], method="average")
-        positiveQuantiles = (positiveRanks - 0.5) / float(positiveCount)
-        sortedLowerMagnitudes = np.sort(lowerMagnitudes)
-        virtualIndices = positiveQuantiles * float(lowerMagnitudes.size) - 1.0
-        lowerIndices = np.floor(virtualIndices).astype(np.int64)
-        fractions = virtualIndices - lowerIndices
-        upperIndices = np.clip(
-            lowerIndices + 1,
-            0,
-            lowerMagnitudes.size - 1,
-        )
-        lowerIndices = np.clip(
-            lowerIndices,
-            0,
-            lowerMagnitudes.size - 1,
-        )
-        template[positiveMask] = (
-            sortedLowerMagnitudes[lowerIndices] * (1.0 - fractions)
-            + sortedLowerMagnitudes[upperIndices] * fractions
-        )
-
-    lowerCap, upperCap = np.quantile(
-        template,
-        (0.001, 0.999),
-        method="interpolated_inverted_cdf",
-    )
-    template = np.clip(template, lowerCap, upperCap)
-    template -= float(np.mean(template))
-    templateRMS = float(np.sqrt(np.mean(template * template)))
-    if templateRMS <= _TINY:
-        raise ValueError("Stationary null template scale must be positive")
-    template *= lowerScale / templateRMS
-
-    metadata: dict[str, float | int] = {
-        "templateLowerSize": int(lowerMagnitudes.size),
-        "templateClipLower": float(lowerCap),
-        "templateClipUpper": float(upperCap),
-    }
-    return np.ascontiguousarray(template, dtype=np.float64), metadata
-
-
 def estimateGaussianEmpiricalNull(
     scoreTrack: np.ndarray,
     *,
@@ -445,8 +330,8 @@ def estimateGaussianEmpiricalNull(
 ) -> tuple[float, float, dict[str, Any]]:
     """Estimate central-bulk Gaussian empirical null location, scale, and null fraction.
 
-    Used by genome-wide budget calibration and Gaussian-FDR thresholding to fit a
-    common empirical null around the lower mode of a score track, guarding against
+    Used by auto-gamma scaling and Gaussian-FDR thresholding to fit a common
+    empirical null around the lower mode of a score track, guarding against
     zero-wall tie collapse with a 75th-percentile lower-residual scale bound.
     """
     scoreVec = np.asarray(scoreTrack, dtype=np.float64)
@@ -610,475 +495,106 @@ def estimateGaussianEmpiricalNullFdrThreshold(
     return thresholdZ, details
 
 
-def estimateStationaryBootstrapBudget(
-    scoreTrack: np.ndarray,
-    bootstrapBlockLength: int,
+def estimateDawidSkeneBudget(
+    trackMatrix: np.ndarray,
     *,
     stepBP: int = 50,
-    thresholdZ: float = 2.0,
-    numBootstrap: int = 64,
-    randomSeed: int = 42,
-    useLocalBootstrapRadius: bool = True,
+    scaleBP: float = 3000.0,
     validMask: np.ndarray | None = None,
-    minThreshold: float | None = None,
-    nullCenter: float | None = None,
-    nullScale: float | None = None,
+    applyLog2p1: bool = True,
+    quantiles: Sequence[float] = _DEFAULT_DAWID_SKENE_QUANTILES,
+    maxBudget: float = 0.50,
+    minLogLikGain: float = 5.0e-4,
+    minClassSeparation: float = 0.25,
     returnDetails: bool = False,
 ) -> float | tuple[float, dict[str, Any]]:
-    """Estimate excess right-tail locus budget against a central-bulk Gaussian empirical null.
+    """Estimate chromosome peak occupancy from multi-replicate tracks via a Dawid-Skene Binomial mixture.
 
-    Uses optional pre-fitted genome-wide `(nullCenter, nullScale)` when provided or fits
-    them on the valid loci of `scoreTrack`, subtracts the exact Gaussian right-tail null
-    occupancy from the observed exceedance rate, and scales counts by the tail ESS.
+    Used during per-chromosome track loading to calibrate the DP selection budget without
+    retaining replicate matrices across chromosomes. Requires at least 3 replicates so the
+    two-class Binomial mixture P(K = k) = (1 - pi1) Binom(m, p0) + pi1 Binom(m, p1) is
+    identifiable from the (m + 1)-bin cross-replicate exceedance histogram.
     """
-    scoresVec = np.asarray(scoreTrack, dtype=np.float64)
-    if scoresVec.ndim != 1:
-        raise ValueError("`scoreTrack` must be one-dimensional")
-    if scoresVec.size == 0:
-        raise ValueError("`scoreTrack` must be non-empty")
-    if np.any(~np.isfinite(scoresVec)):
-        raise ValueError("`scoreTrack` values must be finite")
-    if isinstance(bootstrapBlockLength, (bool, np.bool_)) or not isinstance(
-        bootstrapBlockLength,
-        (int, np.integer),
-    ):
-        raise ValueError("`bootstrapBlockLength` must be a positive integer")
-    blockLength = int(bootstrapBlockLength)
-    if blockLength <= 0:
-        raise ValueError("`bootstrapBlockLength` must be a positive integer")
-    if isinstance(stepBP, (bool, np.bool_)) or not isinstance(
-        stepBP,
-        (int, np.integer),
-    ):
+    arrMat = np.asarray(trackMatrix)
+    if arrMat.ndim != 2:
+        raise ValueError("`trackMatrix` must be two-dimensional")
+    if arrMat.shape[0] < 3:
+        raise ValueError("Dawid-Skene budget estimation requires at least 3 replicates")
+    if arrMat.shape[1] == 0:
+        raise ValueError("`trackMatrix` must be non-empty")
+
+    if isinstance(stepBP, (bool, np.bool_)) or not isinstance(stepBP, (int, np.integer)):
         raise ValueError("`stepBP` must be a positive integer")
-    stepBPValue = int(stepBP)
-    if stepBPValue <= 0:
+    stepBPVal = int(stepBP)
+    if stepBPVal <= 0:
         raise ValueError("`stepBP` must be a positive integer")
-    if isinstance(thresholdZ, (bool, np.bool_)):
-        raise ValueError("`thresholdZ` must be finite and non-negative")
-    thresholdZValue = float(thresholdZ)
-    if not np.isfinite(thresholdZValue) or thresholdZValue < 0.0:
-        raise ValueError("`thresholdZ` must be finite and non-negative")
-    if isinstance(numBootstrap, (bool, np.bool_)) or not isinstance(
-        numBootstrap,
-        (int, np.integer),
+
+    if isinstance(scaleBP, (bool, np.bool_)) or not isinstance(
+        scaleBP, (int, float, np.integer, np.floating)
     ):
-        raise ValueError("`numBootstrap` must be an integer of at least 8")
-    numBootstrapValue = int(numBootstrap)
-    if numBootstrapValue < 8:
-        raise ValueError("`numBootstrap` must be an integer of at least 8")
-    if isinstance(randomSeed, (bool, np.bool_)) or not isinstance(
-        randomSeed,
-        (int, np.integer),
-    ):
-        raise ValueError("`randomSeed` must be a non-negative integer")
-    randomSeedValue = int(randomSeed)
-    if randomSeedValue < 0:
-        raise ValueError("`randomSeed` must be a non-negative integer")
-    if not isinstance(useLocalBootstrapRadius, (bool, np.bool_)):
-        raise ValueError("`useLocalBootstrapRadius` must be boolean")
+        raise ValueError("`scaleBP` must be a positive finite number")
+    scaleBPVal = float(scaleBP)
+    if not np.isfinite(scaleBPVal) or scaleBPVal <= 0.0:
+        raise ValueError("`scaleBP` must be a positive finite number")
+
+    if not isinstance(applyLog2p1, (bool, np.bool_)):
+        raise ValueError("`applyLog2p1` must be boolean")
     if not isinstance(returnDetails, (bool, np.bool_)):
         raise ValueError("`returnDetails` must be boolean")
 
-    minThresholdValue: float | None = None
-    if minThreshold is not None:
-        if isinstance(minThreshold, (bool, np.bool_)) or not isinstance(
-            minThreshold,
-            (int, float, np.integer, np.floating),
-        ):
-            raise ValueError("`minThreshold` must be a finite number")
-        minThresholdValue = float(minThreshold)
-        if not np.isfinite(minThresholdValue):
-            raise ValueError("`minThreshold` must be finite")
+    qVec = np.asarray(quantiles, dtype=np.float64)
+    if qVec.ndim != 1 or qVec.size == 0 or np.any(~np.isfinite(qVec)):
+        raise ValueError("`quantiles` must be a non-empty sequence of finite probabilities")
+    if np.any((qVec <= 0.0) | (qVec >= 1.0)):
+        raise ValueError("`quantiles` entries must lie strictly between 0 and 1")
 
-    if (nullCenter is None) != (nullScale is None):
-        raise ValueError(
-            "`nullCenter` and `nullScale` must both be provided or both omitted"
-        )
-    providedCenter: float | None = None
-    providedScale: float | None = None
-    if nullCenter is not None and nullScale is not None:
-        if isinstance(nullCenter, (bool, np.bool_)) or not isinstance(
-            nullCenter,
-            (int, float, np.integer, np.floating),
-        ):
-            raise ValueError("`nullCenter` must be a finite number")
-        providedCenter = float(nullCenter)
-        if not np.isfinite(providedCenter):
-            raise ValueError("`nullCenter` must be finite")
-        if isinstance(nullScale, (bool, np.bool_)) or not isinstance(
-            nullScale,
-            (int, float, np.integer, np.floating),
-        ):
-            raise ValueError("`nullScale` must be a positive finite number")
-        providedScale = float(nullScale)
-        if not np.isfinite(providedScale) or providedScale <= 0.0:
-            raise ValueError("`nullScale` must be a positive finite number")
+    maxBudgetVal = float(maxBudget)
+    if not np.isfinite(maxBudgetVal) or not (0.0 < maxBudgetVal <= 1.0):
+        raise ValueError("`maxBudget` must lie in (0, 1]")
+    minGainVal = float(minLogLikGain)
+    if not np.isfinite(minGainVal) or minGainVal < 0.0:
+        raise ValueError("`minLogLikGain` must be finite and non-negative")
+    minSepVal = float(minClassSeparation)
+    if not np.isfinite(minSepVal) or not (0.0 <= minSepVal < 1.0):
+        raise ValueError("`minClassSeparation` must lie in [0, 1)")
 
-    validMaskVec: np.ndarray | None = None
+    maskArg: np.ndarray | None = None
     if validMask is not None:
-        validMaskVec = np.asarray(validMask, dtype=bool)
-        if validMaskVec.shape != scoresVec.shape:
-            raise ValueError("`validMask` must have the same shape as `scoreTrack`")
+        maskArg = np.asarray(validMask, dtype=bool)
+        if maskArg.shape != (arrMat.shape[1],):
+            raise ValueError("`validMask` must have length matching locus count")
 
-    nTotal = int(scoresVec.size)
-    nValid = int(np.count_nonzero(validMaskVec)) if validMaskVec is not None else nTotal
-    useValidMask = validMaskVec is not None and nValid >= 64
-    fitScoresVec = scoresVec[validMaskVec] if useValidMask else scoresVec
-    validFraction = float(nValid / nTotal) if useValidMask else 1.0
-
-    nullMeta: dict[str, Any] | None = None
-    if providedCenter is not None and providedScale is not None:
-        resolvedNullCenter = providedCenter
-        resolvedNullScale = providedScale
-        nullSource = "provided"
-    else:
-        resolvedNullCenter, resolvedNullScale, nullMeta = estimateGaussianEmpiricalNull(
-            fitScoresVec
-        )
-        nullSource = "local"
-
-    tailAlpha = float(stats.norm.sf(thresholdZValue))
-    thresholdOffset = float(thresholdZValue * resolvedNullScale)
-    threshold = float(resolvedNullCenter + thresholdOffset)
-    if minThresholdValue is not None and threshold < minThresholdValue:
-        threshold = float(minThresholdValue)
-    effectiveOffset = float(threshold - resolvedNullCenter)
-    tailTrackVec = fitScoresVec > threshold
-    trackTailOccupancy = float(np.mean(tailTrackVec))
-
-    useLocalRadius = bool(useLocalBootstrapRadius)
-    maxLocalRadiusIntervals = int(1_000_000 // stepBPValue) if useLocalRadius else -1
-    if useLocalRadius:
-        if blockLength >= fitScoresVec.size:
-            localRadiusIntervals = int(fitScoresVec.size - 1)
-        else:
-            localRadiusIntervals = int(
-                min(
-                    np.ceil(np.sqrt(float(blockLength * fitScoresVec.size))),
-                    fitScoresVec.size - 1,
-                )
-            )
-        localRadiusIntervals = min(
-            localRadiusIntervals,
-            maxLocalRadiusIntervals,
-        )
-    else:
-        localRadiusIntervals = None
-
-    # exact Gaussian right-tail occupancy with pi0=1 stays unbiased on autocorrelated null tracks
-    nullTailOccupancy = float(stats.norm.sf(effectiveOffset / resolvedNullScale))
-    nullTailOccupancySD = 0.0
-    nullTailMCSE = 0.0
-    signedTailExcess = float(trackTailOccupancy - nullTailOccupancy)
-    budgetFraction = float(max(signedTailExcess, 0.0))
-
-    essMaxLag = int(min(fitScoresVec.size - 1, blockLength))
-    effectiveTotalCount, autocorrelationTime, essLagsUsed = (
-        _estimate_effective_sample_size(
-            tailTrackVec.astype(np.float64),
-            max_lag=essMaxLag,
-        )
+    core = _budget.estimateDawidSkeneBudgetC(
+        arrMat,
+        maskArg,
+        stepBPVal,
+        scaleBPVal,
+        1 if bool(applyLog2p1) else 0,
+        qVec,
+        maxBudget=maxBudgetVal,
+        minLogLikGain=minGainVal,
+        minClassSeparation=minSepVal,
     )
-    effectiveCount = float(budgetFraction * effectiveTotalCount)
-
+    budgetFraction = float(core["budgetFraction"])
     if not bool(returnDetails):
         return budgetFraction
 
     details: dict[str, Any] = {
-        "bootstrapMethod": "gaussian_empirical_null",
-        "nullSource": nullSource,
-        "bootstrapBlockLength": int(blockLength),
-        "numBootstrap": int(numBootstrapValue),
-        "randomSeed": int(randomSeedValue),
-        "stepBP": int(stepBPValue),
-        "useLocalBootstrapRadius": bool(useLocalRadius),
-        "localRadiusLimitBP": 1_000_000,
-        "maxLocalRadiusIntervals": int(maxLocalRadiusIntervals),
-        "localRadiusIntervals": localRadiusIntervals,
-        "nullCenter": float(resolvedNullCenter),
-        "nullScale": float(resolvedNullScale),
-        "thresholdZ": float(thresholdZValue),
-        "tailAlpha": float(tailAlpha),
-        "thresholdOffset": float(thresholdOffset),
-        "threshold": float(threshold),
-        "minThreshold": minThresholdValue,
-        "trackTailOccupancy": float(trackTailOccupancy),
-        "nullTailOccupancy": float(nullTailOccupancy),
-        "nullTailOccupancySD": float(nullTailOccupancySD),
-        "nullTailMCSE": float(nullTailMCSE),
-        "signedTailExcess": float(signedTailExcess),
-        "budgetFraction": float(budgetFraction),
-        "validFraction": float(validFraction),
-        "effectiveCount": float(effectiveCount),
-        "effectiveTotalCount": float(effectiveTotalCount),
-        "autocorrelationTime": float(autocorrelationTime),
-        "essMaxLag": int(essMaxLag),
-        "essLagsUsed": int(essLagsUsed),
-        "numLoci": int(nTotal),
-        "numValidLoci": int(fitScoresVec.size),
+        "budgetMethod": "dawid_skene_binomial",
+        "budgetFraction": budgetFraction,
+        "validFraction": float(core["validFraction"]),
+        "numLoci": int(core["numLoci"]),
+        "numValidLoci": int(core["numValidLoci"]),
+        "numReplicates": int(core["numReplicates"]),
+        "stepBP": int(stepBPVal),
+        "scaleBP": float(scaleBPVal),
+        "smoothBins": int(core["smoothBins"]),
+        "applyLog2p1": bool(applyLog2p1),
+        "quantiles": tuple(core["quantiles"]),
+        "quantileBudgets": list(core["quantileBudgets"]),
+        "quantilePi1": list(core["quantilePi1"]),
+        "quantileP0": list(core["quantileP0"]),
+        "quantileP1": list(core["quantileP1"]),
+        "quantileLogLikGain": list(core["quantileLogLikGain"]),
     }
-    if nullMeta is not None:
-        details["nullScaleMedian"] = float(nullMeta["nullScaleMedian"])
-        details["nullScaleQ75"] = float(nullMeta["nullScaleQ75"])
-        details["nullPi0"] = float(nullMeta["pi0"])
     return budgetFraction, details
-
-
-def fit_beta_prior_mle(
-    successes: np.ndarray,
-    totals: np.ndarray,
-    init_center: float = 0.05,
-    init_strength: float = 10.0,
-) -> Tuple[float, float]:
-    successes_ = np.asarray(successes, dtype=np.float64)
-    totals_ = np.asarray(totals, dtype=np.float64)
-    if successes_.shape != totals_.shape:
-        raise ValueError("`successes` and `totals` must have the same shape")
-    if successes_.size == 0:
-        return 1.0, 1.0
-
-    init_center_ = min(max(float(init_center), 1.0e-6), 1.0 - 1.0e-6)
-    raw_rates = successes_ / np.maximum(totals_, 1.0)
-    pooled_rate = float(
-        np.clip(
-            np.sum(successes_) / max(np.sum(totals_), 1.0),
-            1.0e-6,
-            1.0 - 1.0e-6,
-        )
-    )
-    observed_raw_rate_var = (
-        float(np.var(raw_rates, ddof=1)) if raw_rates.size > 1 else 0.0
-    )
-    # Beta-binomial: the minimum structural dispersion is the
-    # binomial boundary :math:`\rho = 0`, which gives
-    # :math:`\operatorname{Var}(x_c/n_c) = p(1-p)/n_c`, but we use an ESS s.t. this becomes the following floor
-    # on the observed variance of raw rates across chromosomes.
-
-    theoretical_min_raw_rate_var = float(
-        pooled_rate * (1.0 - pooled_rate) * np.mean(1.0 / np.maximum(totals_, 1.0))
-    )
-    if observed_raw_rate_var <= theoretical_min_raw_rate_var + 1.0e-12:
-        boundary_strength = float(min(max(1.0e5, 100.0 * np.max(totals_)), 1.0e6))
-        return (
-            pooled_rate * boundary_strength,
-            (1.0 - pooled_rate) * boundary_strength,
-        )
-
-    def objective(theta: np.ndarray) -> float:
-        alpha = float(np.exp(theta[0]))
-        beta = float(np.exp(theta[1]))
-        loglik = np.sum(
-            special.betaln(successes_ + alpha, totals_ - successes_ + beta)
-            - special.betaln(alpha, beta)
-        )
-        return float(-loglik)
-
-    init = np.log(
-        np.array(
-            [
-                init_center_ * float(init_strength),
-                (1.0 - init_center_) * float(init_strength),
-            ],
-            dtype=np.float64,
-        )
-    )
-    result = optimize.minimize(
-        objective,
-        init,
-        method="L-BFGS-B",
-        bounds=[(-12.0, 12.0), (-12.0, 12.0)],
-    )
-    if not result.success:
-        logger.warning(
-            "Falling back to a weak beta prior while fitting EB budgets: %s",
-            result.message,
-        )
-        return (
-            init_center_ * float(init_strength),
-            (1.0 - init_center_) * float(init_strength),
-        )
-    alpha_hat = float(np.exp(result.x[0]))
-    beta_hat = float(np.exp(result.x[1]))
-    return alpha_hat, beta_hat
-
-
-def _beta_posterior_budget_quantile(
-    successes: float,
-    total: float,
-    alpha: float,
-    beta: float,
-    posterior_quantile: float,
-    min_budget: float,
-    max_budget: float,
-) -> float:
-    posterior_alpha = float(max(1.0e-12, successes + alpha))
-    posterior_beta = float(max(1.0e-12, (total - successes) + beta))
-    posterior_quantile_ = float(np.clip(posterior_quantile, 1.0e-6, 1.0 - 1.0e-6))
-    posterior_budget = float(
-        stats.beta.ppf(
-            posterior_quantile_,
-            posterior_alpha,
-            posterior_beta,
-        )
-    )
-    return float(
-        np.clip(
-            posterior_budget,
-            min_budget,
-            max_budget,
-        )
-    )
-
-
-def estimate_empirical_bayes_budgets(
-    chrom_candidate_counts: Dict[str, float],
-    chrom_total_counts: Dict[str, float],
-    min_budget: float = 1.0e-4,
-    max_budget: float = 0.5,
-    init_center: float = 0.05,
-    init_strength: float = 10.0,
-    posterior_quantile: float = 0.01,
-) -> Tuple[Dict[str, float], Dict[str, float]]:
-    r"""Estimate per-chromosome budgets with beta-binomial EB shrinkage."""
-    chroms = list(chrom_candidate_counts.keys())
-    if chroms != list(chrom_total_counts.keys()):
-        raise ValueError(
-            "`chrom_candidate_counts` and `chrom_total_counts` must share keys in the same order"
-        )
-
-    successes = np.array(
-        [chrom_candidate_counts[chrom] for chrom in chroms],
-        dtype=np.float64,
-    )
-    totals = np.array(
-        [chrom_total_counts[chrom] for chrom in chroms],
-        dtype=np.float64,
-    )
-    raw_budgets = successes / np.maximum(totals, 1.0)
-    pooled_rate = float(
-        np.clip(
-            np.sum(successes) / max(np.sum(totals), 1.0),
-            1.0e-6,
-            1.0 - 1.0e-6,
-        )
-    )
-    observed_raw_budget_var = (
-        float(np.var(raw_budgets, ddof=1)) if raw_budgets.size > 1 else 0.0
-    )
-    theoretical_min_raw_budget_var = float(
-        pooled_rate * (1.0 - pooled_rate) * np.mean(1.0 / np.maximum(totals, 1.0))
-    )
-    dispersion_at_floor = bool(
-        observed_raw_budget_var <= theoretical_min_raw_budget_var + 1.0e-12
-    )
-
-    posterior_quantile_ = float(posterior_quantile)
-    if not (0.0 < posterior_quantile_ < 1.0):
-        raise ValueError("`posterior_quantile` must lie strictly between 0 and 1")
-
-    if len(chroms) <= 1:
-        alpha0 = float(init_center) * float(init_strength)
-        beta0 = (1.0 - float(init_center)) * float(init_strength)
-        shrunk = {
-            chrom: float(
-                _beta_posterior_budget_quantile(
-                    successes[idx],
-                    totals[idx],
-                    alpha0,
-                    beta0,
-                    posterior_quantile_,
-                    min_budget,
-                    max_budget,
-                )
-            )
-            for idx, chrom in enumerate(chroms)
-        }
-        return shrunk, {
-            "alpha": float(alpha0),
-            "beta": float(beta0),
-            "genomeWideBudgetFraction": float(init_center),
-            "priorStrength": float(init_strength),
-            "priorDispersion": float(1.0 / (1.0 + alpha0 + beta0)),
-            "minimumPriorDispersion": 0.0,
-            "observedRawBudgetVariance": float(observed_raw_budget_var),
-            "theoreticalMinimumRawBudgetVariance": float(
-                theoretical_min_raw_budget_var
-            ),
-            "priorDispersionAtFloor": bool(False),
-            "posteriorSummary": "beta_quantile",
-            "posteriorQuantile": float(posterior_quantile_),
-            "priorFitMethod": "single_chrom_default",
-        }
-
-    if len(chroms) <= 3:
-        alpha_hat = float(pooled_rate) * float(init_strength)
-        beta_hat = (1.0 - float(pooled_rate)) * float(init_strength)
-        shrunk = {
-            chrom: _beta_posterior_budget_quantile(
-                successes[idx],
-                totals[idx],
-                alpha_hat,
-                beta_hat,
-                posterior_quantile_,
-                min_budget,
-                max_budget,
-            )
-            for idx, chrom in enumerate(chroms)
-        }
-        prior_strength = float(alpha_hat + beta_hat)
-        return shrunk, {
-            "alpha": float(alpha_hat),
-            "beta": float(beta_hat),
-            "genomeWideBudgetFraction": float(pooled_rate),
-            "priorStrength": float(prior_strength),
-            "priorDispersion": float(max(0.0, 1.0 / (1.0 + prior_strength))),
-            "minimumPriorDispersion": 0.0,
-            "observedRawBudgetVariance": float(observed_raw_budget_var),
-            "theoreticalMinimumRawBudgetVariance": float(
-                theoretical_min_raw_budget_var
-            ),
-            "priorDispersionAtFloor": bool(
-                observed_raw_budget_var <= theoretical_min_raw_budget_var + 1.0e-12
-            ),
-            "posteriorSummary": "beta_quantile",
-            "posteriorQuantile": float(posterior_quantile_),
-            "priorFitMethod": "weak_pooled_prior",
-        }
-
-    alpha_hat, beta_hat = fit_beta_prior_mle(
-        successes,
-        totals,
-        init_center=init_center,
-        init_strength=init_strength,
-    )
-    shrunk = {}
-    for idx, chrom in enumerate(chroms):
-        shrunk[chrom] = _beta_posterior_budget_quantile(
-            successes[idx],
-            totals[idx],
-            alpha_hat,
-            beta_hat,
-            posterior_quantile_,
-            min_budget,
-            max_budget,
-        )
-    prior_strength = float(alpha_hat + beta_hat)
-    prior_dispersion = float(max(0.0, 1.0 / (1.0 + prior_strength)))
-
-    return shrunk, {
-        "alpha": float(alpha_hat),
-        "beta": float(beta_hat),
-        "genomeWideBudgetFraction": float(alpha_hat / (alpha_hat + beta_hat)),
-        "priorStrength": float(prior_strength),
-        "priorDispersion": float(prior_dispersion),
-        "minimumPriorDispersion": 0.0,
-        "observedRawBudgetVariance": float(observed_raw_budget_var),
-        "theoreticalMinimumRawBudgetVariance": float(
-            theoretical_min_raw_budget_var
-        ),
-        "priorDispersionAtFloor": bool(dispersion_at_floor),
-        "posteriorSummary": "beta_quantile",
-        "posteriorQuantile": float(posterior_quantile_),
-        "priorFitMethod": "beta_binomial_mle",
-    }

@@ -107,13 +107,7 @@ _configOverrideKeys: frozenset[str] = (
             "peakParams.budget",
             "peakParams.thresholdMode",
             "peakParams.fdrAlpha",
-            "peakParams.budgetBootstrapDraws",
-            "peakParams.budgetThresholdZ",
-            "peakParams.budgetBootstrapSeed",
-            "peakParams.localBootstrapRadius",
-            "peakParams.numNullBlocks",
             "peakParams.scaleChromBudgets",
-            "peakParams.budgetPosteriorQuantile",
             "peakParams.gamma",
             "peakParams.gammaMode",
             "peakParams.selectionPenalty",
@@ -226,13 +220,7 @@ class PeakConfig:
     budget: float | None
     thresholdMode: str
     fdrAlpha: float
-    budgetBootstrapDraws: int
-    budgetThresholdZ: float
-    budgetBootstrapSeed: int
-    localBootstrapRadius: bool
-    numNullBlocks: int
     scaleChromBudgets: float
-    budgetPosteriorQuantile: float
     gamma: float
     gammaMode: str
     selectionPenalty: float | None
@@ -972,6 +960,11 @@ def _parseSamples(
             )
         )
 
+    if len(parsedSamples) < 3:
+        raise ValueError(
+            f"ROCCO requires at least 3 replicates/samples, got {len(parsedSamples)}"
+        )
+
     kinds = {sample.sourceKind for sample in parsedSamples}
     if "BEDGRAPH" in kinds and len(kinds) > 1:
         raise ValueError(
@@ -1312,8 +1305,6 @@ def _parseCountingConfig(
                     f"Cell selection options cannot be used with BEDGRAPH sample {sample.name!r}"
                 )
     else:
-        if normMethod == "SF" and len(inputCfg.samples) < 2:
-            raise ValueError("`countingParams.normMethod: SF` requires at least 2 samples")
         if normMethod == "RPGC":
             if hasH5AD:
                 raise ValueError(
@@ -1489,43 +1480,11 @@ def _parsePeakConfig(
         maxVal=1.0,
         maxStrict=True,
     )
-    budgetBootstrapDraws = _checkInt(
-        _cfgGet(configMap, "peakParams.budgetBootstrapDraws", 64),
-        "peakParams.budgetBootstrapDraws",
-        minVal=8,
-    )
-    budgetThresholdZ = _checkFloat(
-        _cfgGet(configMap, "peakParams.budgetThresholdZ", 2.0),
-        "peakParams.budgetThresholdZ",
-        minVal=0.0,
-    )
-    budgetBootstrapSeed = _checkInt(
-        _cfgGet(configMap, "peakParams.budgetBootstrapSeed", 42),
-        "peakParams.budgetBootstrapSeed",
-        minVal=0,
-    )
-    localBootstrapRadius = _checkBool(
-        _cfgGet(configMap, "peakParams.localBootstrapRadius", True),
-        "peakParams.localBootstrapRadius",
-    )
-    numNullBlocks = _checkInt(
-        _cfgGet(configMap, "peakParams.numNullBlocks", 1),
-        "peakParams.numNullBlocks",
-        minVal=1,
-    )
     scaleChromBudgets = _checkFloat(
         _cfgGet(configMap, "peakParams.scaleChromBudgets", 1.0),
         "peakParams.scaleChromBudgets",
         minVal=0.0,
         minStrict=True,
-    )
-    budgetPosteriorQuantile = _checkFloat(
-        _cfgGet(configMap, "peakParams.budgetPosteriorQuantile", 0.1),
-        "peakParams.budgetPosteriorQuantile",
-        minVal=0.0,
-        minStrict=True,
-        maxVal=1.0,
-        maxStrict=True,
     )
     rawGammaMode = _cfgGet(configMap, "peakParams.gammaMode", None)
     rawGamma = _cfgGet(configMap, "peakParams.gamma", None)
@@ -1676,13 +1635,7 @@ def _parsePeakConfig(
         budget=budget,
         thresholdMode=thresholdMode,
         fdrAlpha=fdrAlpha,
-        budgetBootstrapDraws=budgetBootstrapDraws,
-        budgetThresholdZ=budgetThresholdZ,
-        budgetBootstrapSeed=budgetBootstrapSeed,
-        localBootstrapRadius=localBootstrapRadius,
-        numNullBlocks=numNullBlocks,
         scaleChromBudgets=scaleChromBudgets,
-        budgetPosteriorQuantile=budgetPosteriorQuantile,
         gamma=gamma,
         gammaMode=gammaMode,
         selectionPenalty=selectionPenalty,
