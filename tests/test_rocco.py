@@ -519,14 +519,47 @@ def test_gaussian_empirical_null_zero_wall_and_cpm_floor():
 
 @pytest.mark.correctness
 def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
-    from scipy import ndimage, special
+    from scipy import ndimage, special, stats
 
-    def _pyRefDawidSkene(normMat, validMask, stepBP, scaleBP, applyLog2p1=True):
+    def _pyRefDawidSkene(
+        normMat,
+        validMask,
+        stepBP,
+        scaleBP,
+        applyLog2p1=True,
+        priorVariance=None,
+        sampleScales=None,
+        deadReplicates=None,
+        zThresholds=(1.75, 2.25, 2.75),
+    ):
         m, n = normMat.shape
+        if deadReplicates is not None:
+            liveIdxVec = np.flatnonzero(~np.asarray(deadReplicates, dtype=bool))
+            activeIdxVec = liveIdxVec if liveIdxVec.size >= 3 else np.arange(m, dtype=np.int64)
+        else:
+            activeIdxVec = np.arange(m, dtype=np.int64)
+        mAct = int(activeIdxVec.size)
+        if sampleScales is not None:
+            rawScalesVec = np.asarray(sampleScales, dtype=np.float64)[activeIdxVec]
+            scalesActVec = np.maximum(np.where(np.isfinite(rawScalesVec), rawScalesVec, 1.0), 0.05)
+        else:
+            scalesActVec = np.ones(mAct, dtype=np.float64)
+
+        subMat = normMat[activeIdxVec]
+        logDivisor = 1.0
+        if applyLog2p1:
+            validIdxVec = np.flatnonzero(validMask)
+            probeStride = max(1, (mAct * int(validIdxVec.size)) // 200_000)
+            probeMat = subMat[:, validIdxVec[::probeStride]]
+            posValsVec = probeMat[probeMat > 0.0]
+            if float(np.mean(probeMat <= 0.0)) >= 0.05 and posValsVec.size >= 32:
+                q10Val = float(np.quantile(posValsVec, 0.10))
+                if q10Val > 2.0:
+                    logDivisor = q10Val
         logMat = (
-            np.log2(np.maximum(normMat, 0.0) + 1.0)
+            np.log2((np.maximum(subMat, 0.0) / logDivisor) + 1.0)
             if applyLog2p1
-            else normMat.astype(np.float64, copy=True)
+            else subMat.astype(np.float64, copy=True)
         )
         tileBins = max(1, int(5_000 // max(stepBP, 1)))
         nTiles = max(1, (n + tileBins - 1) // tileBins)
@@ -535,8 +568,8 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
         idxGrid = np.arange(n, dtype=np.float64)
         win = min(41, nTiles if (nTiles % 2 == 1) else max(1, nTiles - 1))
         outMat = np.empty_like(logMat)
-        for j in range(m):
-            row = logMat[j]
+        for a in range(mAct):
+            row = logMat[a]
             tileVals = np.full(nTiles, np.nan, dtype=np.float64)
             for t in range(nTiles):
                 i0 = t * tileBins
@@ -546,7 +579,7 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
                     tileVals[t] = float(np.median(row[i0:i1][mSub]))
             fin = np.isfinite(tileVals)
             if not np.any(fin):
-                outMat[j] = row - float(np.median(row[validMask]))
+                outMat[a] = row - float(np.median(row[validMask]))
                 continue
             interpT = np.interp(
                 np.arange(nTiles, dtype=np.float64),
@@ -558,38 +591,81 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
                 if win >= 3
                 else interpT
             )
-            outMat[j] = row - np.interp(idxGrid, tileCentersVec, smoothT)
+            outMat[a] = row - np.interp(idxGrid, tileCentersVec, smoothT)
         dMat = outMat[:, validMask]
+        nValid = int(dMat.shape[1])
         smoothBins = (
             1
             if scaleBP < 2600.0
             else int(np.clip(round((scaleBP / 12.0) / float(stepBP)), 1, 7))
         )
+        smoothBins = min(smoothBins, nValid)
         if smoothBins > 1:
             dMat = ndimage.uniform_filter1d(dMat, size=smoothBins, axis=1, mode="nearest")
-        qBars = (0.82, 0.87, 0.92)
-        threshMat = np.quantile(dMat, qBars, axis=1)
-        kGrid = np.arange(m + 1, dtype=np.float64)
+
+        stride = max(1, nValid // 200_000)
+        dSubMat = dMat[:, ::stride]
+        meanSmSubVec = np.mean(dSubMat, axis=0)
+        empCrossVarSubVec = np.var(dSubMat, axis=0, ddof=1)
+        medsVec = np.median(dMat, axis=1)
+
+        _, bulkSig, _ = estimateGaussianEmpiricalNull(meanSmSubVec, maxFitLoci=None)
+        q75Mean = float(np.quantile(meanSmSubVec, 0.75))
+        lowMeanVec = meanSmSubVec[meanSmSubVec <= q75Mean]
+        lowSdMean = float(np.std(lowMeanVec)) * 1.40 if lowMeanVec.size > 16 else float(bulkSig)
+        bgSigAvg = max(float(bulkSig), lowSdMean, 1.0e-4)
+
+        bgMaskSubVec = meanSmSubVec <= float(np.quantile(meanSmSubVec, 0.70))
+        if priorVariance is not None and logDivisor == 1.0:
+            pvSubVec = np.asarray(priorVariance, dtype=np.float64)[validMask][::stride]
+            medPriorVar = (
+                float(np.median(pvSubVec[bgMaskSubVec]))
+                if np.any(bgMaskSubVec)
+                else float(np.median(pvSubVec))
+            )
+            smFactor = 1.0 / np.sqrt(float(smoothBins)) if (smoothBins > 1 and nValid > 100) else 1.0
+            repVarGlsVec = scalesActVec * medPriorVar * smFactor
+        else:
+            medPriorVar = (
+                float(np.median(empCrossVarSubVec[bgMaskSubVec]))
+                if np.any(bgMaskSubVec)
+                else float(np.median(empCrossVarSubVec))
+            )
+            repVarGlsVec = scalesActVec * medPriorVar
+
+        tauBgSq = max(0.0, bgSigAvg * bgSigAvg - float(np.mean(repVarGlsVec)) / float(mAct))
+        sigOutVec = np.empty(mAct, dtype=np.float64)
+        for a in range(mAct):
+            row = dMat[a]
+            neg = medsVec[a] - row[row < medsVec[a]]
+            sLow = float(np.quantile(neg, 0.75) / stats.norm.ppf(0.875)) if neg.size >= 32 else 0.0
+            lowR = row[row <= float(np.quantile(row, 0.80))]
+            sTrim = float(np.std(lowR)) * 1.35 if lowR.size >= 32 else 0.0
+            sigOutVec[a] = max(float(np.sqrt(repVarGlsVec[a] + tauBgSq)), sLow, sTrim, 1.0e-3)
+
+        zSortedVec = np.sort(np.asarray(zThresholds, dtype=np.float64))
+        threshMat = medsVec[None, :] + zSortedVec[:, None] * sigOutVec[None, :]
+        kGrid = np.arange(mAct + 1, dtype=np.float64)
         logCombVec = (
-            special.gammaln(m + 1)
+            special.gammaln(mAct + 1)
             - special.gammaln(kGrid + 1)
-            - special.gammaln(m - kGrid + 1)
+            - special.gammaln(mAct - kGrid + 1)
         )
         ests = []
-        for qi in range(len(qBars)):
-            kCountsVec = np.sum(dMat > threshMat[qi, :, None], axis=0)
-            histVec = np.bincount(kCountsVec, minlength=m + 1).astype(np.float64)
+        for zi in range(zSortedVec.size):
+            kCountsVec = np.sum(dMat > threshMat[zi, :, None], axis=0)
+            histVec = np.bincount(kCountsVec, minlength=mAct + 1).astype(np.float64)
             nTot = max(float(np.sum(histVec)), 1.0)
-            pObs = float(np.dot(kGrid, histVec) / (float(m) * nTot))
-            if pObs <= 1.0e-9 or pObs >= 1.0 - 1.0e-9:
+            pObs = float(np.dot(kGrid, histVec) / (float(mAct) * nTot))
+            if pObs <= 1.0e-7 or pObs >= 1.0 - 1.0e-7:
                 ests.append(0.0)
                 continue
-            p0 = float(np.clip(pObs * 0.85, 0.005, 0.50))
-            p1 = float(np.clip(max(0.75, pObs * 3.0), p0 + 0.15, 0.995))
-            pi1 = 0.03
+            p0 = float(np.clip(pObs * 0.60, 0.001, 0.45))
+            p1 = float(np.clip(max(0.75, pObs * 3.0), p0 + 0.25, 0.995))
+            pi1 = float(np.clip(pObs, 0.005, 0.15))
             for _ in range(80):
-                lp0 = logCombVec + kGrid * np.log(p0) + (m - kGrid) * np.log(1.0 - p0)
-                lp1 = logCombVec + kGrid * np.log(p1) + (m - kGrid) * np.log(1.0 - p1)
+                lp0 = logCombVec + kGrid * np.log(p0) + (mAct - kGrid) * np.log(1.0 - p0)
+                lp1 = logCombVec + kGrid * np.log(p1) + (mAct - kGrid) * np.log(1.0 - p1)
                 a0 = np.log(max(1.0 - pi1, 1.0e-6)) + lp0
                 a1 = np.log(max(pi1, 1.0e-6)) + lp1
                 mx = np.maximum(a0, a1)
@@ -599,21 +675,18 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
                 s0 = max(float(np.dot(histVec, r0)), 1.0e-9)
                 s1 = max(float(np.dot(histVec, r1)), 1.0e-9)
                 pi1 = float(np.clip(s1 / nTot, 1.0e-6, 0.45))
-                p0 = float(np.clip(np.dot(histVec * r0, kGrid) / (float(m) * s0), 0.002, 0.45))
+                p0 = float(np.clip(np.dot(histVec * r0, kGrid) / (float(mAct) * s0), 1.0e-4, 0.45))
                 p1 = float(
                     np.clip(
-                        np.dot(histVec * r1, kGrid) / (float(m) * s1),
+                        np.dot(histVec * r1, kGrid) / (float(mAct) * s1),
                         max(p0 + 0.25, 0.45),
                         0.998,
                     )
                 )
-            lpSingle = (
-                logCombVec
-                + kGrid * np.log(max(pObs, 1.0e-6))
-                + (m - kGrid) * np.log(max(1.0 - pObs, 1.0e-6))
-            )
-            lp0 = logCombVec + kGrid * np.log(p0) + (m - kGrid) * np.log(1.0 - p0)
-            lp1 = logCombVec + kGrid * np.log(p1) + (m - kGrid) * np.log(1.0 - p1)
+            pObsC = float(np.clip(pObs, 1.0e-6, 1.0 - 1.0e-6))
+            lpSingle = logCombVec + kGrid * np.log(pObsC) + (mAct - kGrid) * np.log(1.0 - pObsC)
+            lp0 = logCombVec + kGrid * np.log(p0) + (mAct - kGrid) * np.log(1.0 - p0)
+            lp1 = logCombVec + kGrid * np.log(p1) + (mAct - kGrid) * np.log(1.0 - p1)
             llMix = float(
                 np.dot(
                     histVec,
@@ -630,7 +703,7 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
 
     rng = np.random.default_rng(20261206)
 
-    # exact numerical parity vs scipy/numpy reference across narrow, broad, zero-inflated, prescored, and f32/strided
+    # exact numerical parity vs scipy/numpy reference across narrow, broad, zero-inflated, prescored, GLS, and f32/strided
     for m, n, stepBP, scaleBP, applyLog, zeroInfl, expSmooth in (
         (3, 18_000, 50, 2100.0, True, False, 1),
         (4, 18_000, 50, 6200.0, True, False, 7),
@@ -690,6 +763,35 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
         assert cyMeta["smoothBins"] == expSmooth
         assert cyMeta["budgetMethod"] == "dawid_skene_binomial"
 
+        if applyLog:
+            _, glsMeta = score_loci_wls(
+                mat,
+                interval_bp=stepBP,
+                valid_mask=mask,
+                return_details=True,
+            )
+            refGlsBudget = _pyRefDawidSkene(
+                mat,
+                mask,
+                stepBP,
+                scaleBP,
+                applyLog2p1=True,
+                priorVariance=glsMeta["prior_variance"],
+                sampleScales=glsMeta["sample_scales"],
+                deadReplicates=glsMeta["dead_replicates"],
+            )
+            cyGlsBudget = estimateDawidSkeneBudget(
+                mat,
+                stepBP=stepBP,
+                scaleBP=scaleBP,
+                validMask=mask,
+                applyLog2p1=True,
+                priorVariance=glsMeta["prior_variance"],
+                sampleScales=glsMeta["sample_scales"],
+                deadReplicates=glsMeta["dead_replicates"],
+            )
+            assert cyGlsBudget == pytest.approx(refGlsBudget, abs=1.0e-10)
+
     # dose-response calibration (0%, 2%, 8%, 15%) under a 750 kb GC/CNV wave (above 205 kb median window)
     nBins = 30_000
     waveVec = np.exp(0.35 * np.sin(2.0 * np.pi * np.arange(nBins) / 15_000.0))
@@ -712,6 +814,53 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
     for dose, est in zip(doses[1:], estByDose[1:]):
         assert dose / 1.5 <= est <= dose * 1.5
 
+    # mesoscale 25 kb shared genomic background must not trigger fixed-quantile pinning
+    nShared = 40_000
+    gFieldVec = ndimage.gaussian_filter1d(rng.normal(0.0, 1.0, size=nShared), sigma=125.0, mode="reflect")
+    gFieldVec = (gFieldVec - np.mean(gFieldVec)) / max(float(np.std(gFieldVec)), 1.0e-6)
+    sharedRateVec = 1.6 * np.exp(0.32 * gFieldVec)
+    sharedNullMat = rng.poisson(sharedRateVec[None, :], size=(4, nShared)).astype(np.float64)
+    _, sharedNullGls = score_loci_wls(sharedNullMat, interval_bp=50, return_details=True)
+    sharedNullEst, sharedNullMeta = estimateDawidSkeneBudget(
+        sharedNullMat,
+        stepBP=50,
+        scaleBP=2000.0,
+        priorVariance=sharedNullGls["prior_variance"],
+        sampleScales=sharedNullGls["sample_scales"],
+        deadReplicates=sharedNullGls["dead_replicates"],
+        returnDetails=True,
+    )
+    assert sharedNullEst <= 0.015
+    assert sharedNullMeta["sharedBackgroundSd"] > 0.05
+
+    sharedPeakMat = sharedNullMat.copy()
+    for s in np.linspace(200, nShared - 250, 32, dtype=int):
+        sharedPeakMat[:, s : s + 25] += rng.poisson(14.0, size=(4, 25))
+    _, sharedPeakGls = score_loci_wls(sharedPeakMat, interval_bp=50, return_details=True)
+    sharedPeakEst = estimateDawidSkeneBudget(
+        sharedPeakMat,
+        stepBP=50,
+        scaleBP=2000.0,
+        priorVariance=sharedPeakGls["prior_variance"],
+        sampleScales=sharedPeakGls["sample_scales"],
+        deadReplicates=sharedPeakGls["dead_replicates"],
+    )
+    assert 0.01 <= sharedPeakEst <= 0.045
+
+    # high-multiplier sparse CPM/RPKM tracks match unit-count occupancy without zero-cliff inflation
+    cpmBaseMat = rng.poisson(0.75, size=(3, 12_000)).astype(np.float64)
+    cpmNullEst = estimateDawidSkeneBudget(cpmBaseMat * 140.0, stepBP=100, scaleBP=1200.0)
+    assert cpmNullEst == 0.0
+    cpmPeakMat = cpmBaseMat.copy()
+    for start in range(200, 11_600, 400):
+        cpmPeakMat[:, start : start + 24] += rng.poisson(40.0, size=(3, 24))
+    unitBud = estimateDawidSkeneBudget(cpmPeakMat, stepBP=100, scaleBP=1200.0)
+    scaledCpmBud, scaledCpmMeta = estimateDawidSkeneBudget(
+        cpmPeakMat * 140.0, stepBP=100, scaleBP=1200.0, returnDetails=True
+    )
+    assert scaledCpmMeta["logDivisor"] == pytest.approx(140.0, rel=1.0e-6)
+    assert scaledCpmBud == pytest.approx(unitBud, abs=1.0e-10)
+
     # broad 30 kb Polycomb-like domains (10% occupancy, 3x enrichment) preserved by 205 kb median filter
     broadMat = rng.poisson(1.5, size=(4, 40_000)).astype(np.float64) + rng.uniform(
         0.0, 0.2, size=(4, 40_000)
@@ -729,13 +878,41 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
     artMat[0, :2500] += 30.0
     assert estimateDawidSkeneBudget(artMat, stepBP=50, scaleBP=2000.0) == 0.0
 
-    # dead all-zero replicate in 4-rep cohort still recovers true 5% consensus occupancy
+    # dead all-zero replicate in 4-rep cohort recovers true 5% consensus occupancy standalone and via GLS metadata
     deadMat = rng.poisson(1.5, size=(4, 20_000)).astype(np.float64) + rng.uniform(0.0, 0.2, size=(4, 20_000))
     for s in range(200, 19_800, 500):
         deadMat[:3, s : s + 25] += rng.poisson(15.0, size=(3, 25))
     deadMat[3, :] = 0.0
     deadEst = estimateDawidSkeneBudget(deadMat, stepBP=50, scaleBP=2000.0)
     assert 0.03 <= deadEst <= 0.08
+    _, deadGls = score_loci_wls(deadMat, interval_bp=50, return_details=True)
+    assert bool(deadGls["dead_replicates"][3])
+    deadGlsEst, deadGlsMeta = estimateDawidSkeneBudget(
+        deadMat,
+        stepBP=50,
+        scaleBP=2000.0,
+        priorVariance=deadGls["prior_variance"],
+        sampleScales=deadGls["sample_scales"],
+        deadReplicates=deadGls["dead_replicates"],
+        returnDetails=True,
+    )
+    assert deadGlsMeta["numActiveReplicates"] == 3
+    assert 0.03 <= deadGlsEst <= 0.08
+
+    # 3-replicate cohort with one dead replicate keeps all 3 replicates and handles infinite GLS scale
+    dead3Mat = deadMat[[0, 1, 3], :]
+    _, dead3Gls = score_loci_wls(dead3Mat, interval_bp=50, return_details=True)
+    dead3Est, dead3Meta = estimateDawidSkeneBudget(
+        dead3Mat,
+        stepBP=50,
+        scaleBP=2000.0,
+        priorVariance=dead3Gls["prior_variance"],
+        sampleScales=dead3Gls["sample_scales"],
+        deadReplicates=dead3Gls["dead_replicates"],
+        returnDetails=True,
+    )
+    assert dead3Meta["numActiveReplicates"] == 3
+    assert np.isfinite(dead3Est) and 0.02 <= dead3Est <= 0.09
 
     # degenerate zero/constant/short-valid tracks and masked NaN handling
     assert estimateDawidSkeneBudget(np.zeros((3, 4000)), stepBP=50, scaleBP=2000.0) == 0.0
@@ -769,27 +946,43 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
     with pytest.raises(ValueError, match="non-finite"):
         estimateDawidSkeneBudget(nanUnmasked, validMask=nanMask, applyLog2p1=False)
 
-    # input validation guards on wrapper and direct Cython entry point
+    # input validation guards on wrapper and direct Cython entry points
     with pytest.raises(ValueError, match="at least 3"):
         estimateDawidSkeneBudget(np.ones((2, 100)))
     for badKw in (
         {"stepBP": 0},
         {"scaleBP": 0.0},
         {"scaleBP": np.nan},
-        {"quantiles": ()},
-        {"quantiles": (0.0, 0.9)},
+        {"zThresholds": ()},
+        {"zThresholds": (0.0, 2.0)},
+        {"zThresholds": (1.75, np.nan)},
         {"maxBudget": 0.0},
         {"validMask": np.ones(50, dtype=bool)},
+        {"priorVariance": np.ones(50, dtype=np.float64)},
+        {"priorVariance": np.full(100, -0.1, dtype=np.float64)},
+        {"sampleScales": np.ones(2, dtype=np.float64)},
+        {"sampleScales": np.array([1.0, 0.0, 1.0], dtype=np.float64)},
+        {"sampleScales": np.array([1.0, np.inf, 1.0], dtype=np.float64)},
+        {"deadReplicates": np.zeros(2, dtype=bool)},
     ):
         with pytest.raises(ValueError):
             estimateDawidSkeneBudget(np.ones((3, 100)), **badKw)
-    for badArgs in (
-        (np.ones((3, 100)), None, 0, 2000.0, 1, np.array([0.85])),
-        (np.ones((3, 100)), None, 50, -1.0, 1, np.array([0.85])),
-        (np.ones((3, 100)), None, 50, 2000.0, 1, np.array([np.nan])),
+    act3Vec = np.arange(3, dtype=np.int64)
+    for badSumArgs in (
+        (np.ones((3, 100)), None, act3Vec, 0, 2000.0, 1),
+        (np.ones((3, 100)), None, act3Vec, 50, -1.0, 1),
+        (np.ones((3, 100)), None, np.array([0, 1], dtype=np.int64), 50, 2000.0, 1),
+        (np.ones((3, 100)), None, np.array([0, 1, 5], dtype=np.int64), 50, 2000.0, 1),
     ):
         with pytest.raises(ValueError):
-            ROCCO_INFERENCE._budget.estimateDawidSkeneBudgetC(*badArgs)
+            ROCCO_INFERENCE._budget.summarizeDawidSkeneNullC(*badSumArgs)
+    for badFitArgs in (
+        (np.ones((3, 100)), None, act3Vec, np.ones((2, 2)), 50, 2000.0, 1),
+        (np.ones((3, 100)), None, act3Vec, np.array([[1.0, np.nan, 1.0]]), 50, 2000.0, 1),
+        (np.ones((3, 100)), None, act3Vec, np.ones((2, 3)), 0, 2000.0, 1),
+    ):
+        with pytest.raises(ValueError):
+            ROCCO_INFERENCE._budget.fitDawidSkeneThresholdsC(*badFitArgs)
 
 
 @pytest.mark.correctness

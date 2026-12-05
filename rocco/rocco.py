@@ -564,6 +564,9 @@ def _build_chrom_cache(
                         scaleBP=float(lengthScaleMeta["scaleBP"]),
                         validMask=mappableMask,
                         applyLog2p1=True,
+                        priorVariance=scoreDetails["prior_variance"],
+                        sampleScales=scoreDetails["sample_scales"],
+                        deadReplicates=scoreDetails["dead_replicates"],
                         returnDetails=True,
                     )
                 linearMat = None

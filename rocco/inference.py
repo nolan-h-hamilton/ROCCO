@@ -19,7 +19,7 @@ from . import _budget, _gls
 logger = logging.getLogger(__name__)
 _CENTERING_WINDOW_BP = 1_250_000
 _TINY = float(np.finfo(np.float64).tiny)
-_DEFAULT_DAWID_SKENE_QUANTILES: tuple[float, ...] = (0.82, 0.87, 0.92)
+_DEFAULT_DAWID_SKENE_Z_THRESHOLDS: tuple[float, ...] = (1.75, 2.25, 2.75)
 
 
 def _robust_scale(values: np.ndarray, floor: float = 1.0e-6) -> float:
@@ -502,25 +502,31 @@ def estimateDawidSkeneBudget(
     scaleBP: float = 3000.0,
     validMask: np.ndarray | None = None,
     applyLog2p1: bool = True,
-    quantiles: Sequence[float] = _DEFAULT_DAWID_SKENE_QUANTILES,
+    zThresholds: Sequence[float] = _DEFAULT_DAWID_SKENE_Z_THRESHOLDS,
+    priorVariance: np.ndarray | None = None,
+    sampleScales: np.ndarray | None = None,
+    deadReplicates: np.ndarray | None = None,
     maxBudget: float = 0.50,
     minLogLikGain: float = 5.0e-4,
     minClassSeparation: float = 0.25,
     returnDetails: bool = False,
 ) -> float | tuple[float, dict[str, Any]]:
-    """Estimate chromosome peak occupancy from multi-replicate tracks via a Dawid-Skene Binomial mixture.
+    """Estimate chromosome peak occupancy via variance-anchored Dawid-Skene Binomial EM.
 
     Used during per-chromosome track loading to calibrate the DP selection budget without
-    retaining replicate matrices across chromosomes. Requires at least 3 replicates so the
-    two-class Binomial mixture P(K = k) = (1 - pi1) Binom(m, p0) + pi1 Binom(m, p1) is
-    identifiable from the (m + 1)-bin cross-replicate exceedance histogram.
+    retaining replicate matrices across chromosomes. Combines per-replicate GLS variance
+    with shared genomic background variance from the lower bulk of the replicate-averaged
+    detrended track to set amplitude thresholds med_a + z * sigma_a, then fits the two-class
+    Binomial mixture P(K = k) = (1 - pi1) Binom(m, p0) + pi1 Binom(m, p1) over active replicates.
     """
     arrMat = np.asarray(trackMatrix)
     if arrMat.ndim != 2:
         raise ValueError("`trackMatrix` must be two-dimensional")
-    if arrMat.shape[0] < 3:
+    m = int(arrMat.shape[0])
+    n = int(arrMat.shape[1])
+    if m < 3:
         raise ValueError("Dawid-Skene budget estimation requires at least 3 replicates")
-    if arrMat.shape[1] == 0:
+    if n == 0:
         raise ValueError("`trackMatrix` must be non-empty")
 
     if isinstance(stepBP, (bool, np.bool_)) or not isinstance(stepBP, (int, np.integer)):
@@ -542,11 +548,13 @@ def estimateDawidSkeneBudget(
     if not isinstance(returnDetails, (bool, np.bool_)):
         raise ValueError("`returnDetails` must be boolean")
 
-    qVec = np.asarray(quantiles, dtype=np.float64)
-    if qVec.ndim != 1 or qVec.size == 0 or np.any(~np.isfinite(qVec)):
-        raise ValueError("`quantiles` must be a non-empty sequence of finite probabilities")
-    if np.any((qVec <= 0.0) | (qVec >= 1.0)):
-        raise ValueError("`quantiles` entries must lie strictly between 0 and 1")
+    zVec = np.asarray(zThresholds, dtype=np.float64)
+    if zVec.ndim != 1 or zVec.size == 0 or np.any(~np.isfinite(zVec)):
+        raise ValueError("`zThresholds` must be a non-empty sequence of finite positive numbers")
+    if np.any(zVec <= 0.0):
+        raise ValueError("`zThresholds` entries must be strictly positive")
+    zSortedVec = np.sort(zVec)
+    nZ = int(zSortedVec.size)
 
     maxBudgetVal = float(maxBudget)
     if not np.isfinite(maxBudgetVal) or not (0.0 < maxBudgetVal <= 1.0):
@@ -561,16 +569,144 @@ def estimateDawidSkeneBudget(
     maskArg: np.ndarray | None = None
     if validMask is not None:
         maskArg = np.asarray(validMask, dtype=bool)
-        if maskArg.shape != (arrMat.shape[1],):
+        if maskArg.shape != (n,):
             raise ValueError("`validMask` must have length matching locus count")
 
-    core = _budget.estimateDawidSkeneBudgetC(
+    deadMaskVec: np.ndarray | None = None
+    if deadReplicates is not None:
+        deadMaskVec = np.asarray(deadReplicates, dtype=bool)
+        if deadMaskVec.shape != (m,):
+            raise ValueError("`deadReplicates` must have length matching replicate count")
+        liveIdxVec = np.flatnonzero(~deadMaskVec).astype(np.int64, copy=False)
+        activeIdxVec = liveIdxVec if liveIdxVec.size >= 3 else np.arange(m, dtype=np.int64)
+    else:
+        activeIdxVec = np.arange(m, dtype=np.int64)
+    mAct = int(activeIdxVec.size)
+
+    if sampleScales is not None:
+        scaleFullVec = np.asarray(sampleScales, dtype=np.float64)
+        if scaleFullVec.shape != (m,):
+            raise ValueError("`sampleScales` must have length matching replicate count")
+        if np.any(np.isnan(scaleFullVec)) or np.any(scaleFullVec <= 0.0):
+            raise ValueError("`sampleScales` must be positive")
+        if deadMaskVec is None:
+            if not np.all(np.isfinite(scaleFullVec)):
+                raise ValueError("`sampleScales` must be finite and positive")
+            scalesActVec = np.maximum(scaleFullVec[activeIdxVec], 0.05)
+        else:
+            # dead replicates carry infinite GLS scales while live replicates must stay finite and positive
+            liveScalesVec = scaleFullVec[~deadMaskVec]
+            if liveScalesVec.size > 0 and not np.all(np.isfinite(liveScalesVec)):
+                raise ValueError("`sampleScales` must be finite and positive on active replicates")
+            rawActScalesVec = scaleFullVec[activeIdxVec]
+            safeActScalesVec = np.where(np.isfinite(rawActScalesVec), rawActScalesVec, 1.0)
+            scalesActVec = np.maximum(safeActScalesVec, 0.05)
+    else:
+        scalesActVec = np.ones(mAct, dtype=np.float64)
+
+    priorVarVec: np.ndarray | None = None
+    if priorVariance is not None:
+        priorVarVec = np.asarray(priorVariance, dtype=np.float64)
+        if priorVarVec.shape != (n,):
+            raise ValueError("`priorVariance` must have length matching locus count")
+        pvCheckVec = priorVarVec if maskArg is None else priorVarVec[maskArg]
+        if pvCheckVec.size > 0 and (np.any(~np.isfinite(pvCheckVec)) or np.any(pvCheckVec < 0.0)):
+            raise ValueError("`priorVariance` must be finite and non-negative on valid loci")
+
+    nullSummary = _budget.summarizeDawidSkeneNullC(
         arrMat,
         maskArg,
+        activeIdxVec,
         stepBPVal,
         scaleBPVal,
         1 if bool(applyLog2p1) else 0,
-        qVec,
+    )
+    nValid = int(nullSummary["numValidLoci"])
+    smoothBins = int(nullSummary["smoothBins"])
+    logDivisor = float(nullSummary["logDivisor"])
+
+    if nValid < 16:
+        if not bool(returnDetails):
+            return 0.0
+        zeroList = [0.0] * nZ
+        return 0.0, {
+            "budgetMethod": "dawid_skene_binomial",
+            "budgetFraction": 0.0,
+            "validFraction": float(nValid / n),
+            "numLoci": int(n),
+            "numValidLoci": int(nValid),
+            "numReplicates": int(m),
+            "numActiveReplicates": int(mAct),
+            "stepBP": int(stepBPVal),
+            "scaleBP": float(scaleBPVal),
+            "smoothBins": int(smoothBins),
+            "applyLog2p1": bool(applyLog2p1),
+            "logDivisor": float(logDivisor),
+            "zThresholds": tuple(float(z) for z in zSortedVec),
+            "thresholdBudgets": zeroList,
+            "thresholdPi1": list(zeroList),
+            "thresholdP0": list(zeroList),
+            "thresholdP1": list(zeroList),
+            "thresholdLogLikGain": list(zeroList),
+            "sharedBackgroundSd": 0.0,
+            "replicateNullSds": [0.0] * mAct,
+        }
+
+    stride = int(nullSummary["stride"])
+    meanSmSubVec = np.asarray(nullSummary["meanSmSubVec"], dtype=np.float64)
+    empCrossVarSubVec = np.asarray(nullSummary["empCrossVarSubVec"], dtype=np.float64)
+    medsVec = np.asarray(nullSummary["medsVec"], dtype=np.float64)
+    sLowVec = np.asarray(nullSummary["sLowVec"], dtype=np.float64)
+    sTrimVec = np.asarray(nullSummary["sTrimVec"], dtype=np.float64)
+
+    # anchor per-replicate exceedance bars to GLS variance plus shared genomic background variance
+    _, bulkSig, _ = estimateGaussianEmpiricalNull(meanSmSubVec, maxFitLoci=None)
+    q75Mean = float(np.quantile(meanSmSubVec, 0.75))
+    lowMeanVec = meanSmSubVec[meanSmSubVec <= q75Mean]
+    lowSdMean = float(np.std(lowMeanVec)) * 1.40 if lowMeanVec.size > 16 else float(bulkSig)
+    bgSigAvg = float(max(float(bulkSig), lowSdMean, 1.0e-4))
+
+    bgMaskSubVec = meanSmSubVec <= float(np.quantile(meanSmSubVec, 0.70))
+    if priorVarVec is not None and logDivisor == 1.0:
+        pvValidVec = priorVarVec if maskArg is None else priorVarVec[maskArg]
+        pvSubVec = pvValidVec[::stride]
+        medPriorVar = (
+            float(np.median(pvSubVec[bgMaskSubVec]))
+            if np.any(bgMaskSubVec)
+            else float(np.median(pvSubVec))
+        )
+        smFactor = (
+            1.0 / float(np.sqrt(float(smoothBins)))
+            if (smoothBins > 1 and nValid > 100)
+            else 1.0
+        )
+        repVarGlsVec = scalesActVec * medPriorVar * smFactor
+    else:
+        # standalone or rescaled tracks measure smoothed replicate variance directly from pass 1
+        medPriorVar = (
+            float(np.median(empCrossVarSubVec[bgMaskSubVec]))
+            if np.any(bgMaskSubVec)
+            else float(np.median(empCrossVarSubVec))
+        )
+        repVarGlsVec = scalesActVec * medPriorVar
+
+    avgRepVarGls = float(np.mean(repVarGlsVec)) / float(mAct)
+    tauBgSq = float(max(0.0, bgSigAvg * bgSigAvg - avgRepVarGls))
+    glsTotSdVec = np.sqrt(repVarGlsVec + tauBgSq)
+    sigOutVec = np.maximum.reduce(
+        [glsTotSdVec, sLowVec, sTrimVec, np.full(mAct, 1.0e-3, dtype=np.float64)]
+    )
+    threshMat = medsVec[None, :] + zSortedVec[:, None] * sigOutVec[None, :]
+
+    core = _budget.fitDawidSkeneThresholdsC(
+        arrMat,
+        maskArg,
+        activeIdxVec,
+        threshMat,
+        stepBPVal,
+        scaleBPVal,
+        1 if bool(applyLog2p1) else 0,
+        logDivisor=logDivisor,
         maxBudget=maxBudgetVal,
         minLogLikGain=minGainVal,
         minClassSeparation=minSepVal,
@@ -586,15 +722,19 @@ def estimateDawidSkeneBudget(
         "numLoci": int(core["numLoci"]),
         "numValidLoci": int(core["numValidLoci"]),
         "numReplicates": int(core["numReplicates"]),
+        "numActiveReplicates": int(core["numActiveReplicates"]),
         "stepBP": int(stepBPVal),
         "scaleBP": float(scaleBPVal),
         "smoothBins": int(core["smoothBins"]),
         "applyLog2p1": bool(applyLog2p1),
-        "quantiles": tuple(core["quantiles"]),
-        "quantileBudgets": list(core["quantileBudgets"]),
-        "quantilePi1": list(core["quantilePi1"]),
-        "quantileP0": list(core["quantileP0"]),
-        "quantileP1": list(core["quantileP1"]),
-        "quantileLogLikGain": list(core["quantileLogLikGain"]),
+        "logDivisor": float(logDivisor),
+        "zThresholds": tuple(float(z) for z in zSortedVec),
+        "thresholdBudgets": list(core["thresholdBudgets"]),
+        "thresholdPi1": list(core["thresholdPi1"]),
+        "thresholdP0": list(core["thresholdP0"]),
+        "thresholdP1": list(core["thresholdP1"]),
+        "thresholdLogLikGain": list(core["thresholdLogLikGain"]),
+        "sharedBackgroundSd": float(np.sqrt(tauBgSq)),
+        "replicateNullSds": [float(s) for s in sigOutVec],
     }
     return budgetFraction, details

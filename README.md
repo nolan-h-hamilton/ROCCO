@@ -5,202 +5,123 @@
 
 ## What
 
-ROCCO is an algorithm for detecting consensus peaks across multisample high-throughput sequencing datasets where signal enrichment recurs across replicates or cell groups.
+ROCCO is an efficient algorithm for detection of 'consensus peaks' in replicated epigenomic sequencing datasets with multiple samples..
 
 ### Input/Output
 
-* **Inputs** (powered by [`ccounts`](https://pypi.org/project/ccounts/)):
-  * Bulk or barcoded `BAM` alignments
-  * Coordinate-sorted, tabix-indexed `FRAGMENTS` tables (`.tsv.gz` / `.bed.gz`)
-  * Binned single-cell or pseudobulk `H5AD` count matrices
-  * Pre-scored `BEDGRAPH` continuous signal tracks
-* **Outputs**:
-  * Consensus BED3 intervals (`outputParams.outputFile`)
-  * Optional `narrowPeak`, `gappedPeak`, and peak raw count matrix sidecars (`peakParams.peakMode: narrow | broad | both`) with empirical-null $p$-values and Benjamini–Hochberg $q$-values for count inputs (`BAM`, `FRAGMENTS`, `H5AD`)
+* *Input*: Samples' `.bam` alignments (`-i`) and a reference genome assembly (`-g`) for chromosome sizes
+* *Output*: BED file of consensus peak regions (Default format is BED3: `chrom,start,end`). narrowPeak and gappedPeak outputs are supported for BAM inputs. Use `--peak_mode both`.
 
 ## How
 
-ROCCO formulates consensus peak calling as a penalized chain optimization problem over genomic bins:
+ROCCO models consensus peak calling as a constrained optimization problem: over genomic bins $i = 1, 2, \ldots, n$, select the most-enriched regions as peaks while **(i) penalizing total variation** and **(ii) controlling total genomic coverage** to avoid
+spurious calls.
 
-* Empirical-Bayes moderated weighted least squares scores combine replicate signal magnitude and consistency
-* Assembly blacklists (defaulting to `ccounts.assemblyBlacklistRanges` when available) mask artifactual loci from scoring, DP selection, and empirical-null sampling
-* Feature length scale and dependence span are estimated via `ccounts` (`peakParams.lengthScaleOptions`), or overridden directly with `peakParams.lengthScaleBP`
-* Scale-adaptive Dawid–Skene two-class Binomial replicate-agreement budgets (requiring at least 3 replicates) calibrate per-chromosome selection penalties without storing normalized replicate matrices across chromosomes
-* Spatial fragmentation is penalized via total variation ($\gamma \sum_i |x_{i+1} - x_i|$) and solved exactly by dynamic programming
+## Basic Usage
 
-## CLI Usage
+Run `rocco --help` for the complete command-line reference.
 
-ROCCO uses a YAML configuration file with optional repeatable `--set KEY=VALUE` overrides:
+ROCCO is configured via a YAML file (`--config`) and accepts at least three replicates/samples in BAM (`.bam`), fragment (`.fragments.tsv.gz`, `.bed.gz`), pre-scored bedGraph (`.bedgraph`, `.bdg`, `.bg`, optionally `.gz`/`.bgz`), or `.h5ad` format (auto-detected from file extensions).
 
 ```shell
 rocco --config run.yaml
-rocco --config run.yaml --set countingParams.intervalSizeBP=50
-rocco --config run.yaml --set 'genomeParams.chromosomes=[chr21, chr22]' --set peakParams.peakMode=both
 ```
 
-Run `rocco --help` for the CLI reference (`--config`, `--set`, `--verbose`, `--version`).
-
-## YAML Configuration Examples
-
-### Bulk BAM (`RPGC` normalization, default assembly blacklist, narrow + broad sidecars)
+A minimal `run.yaml`:
 
 ```yaml
-experimentName: atacDemo
-
 genomeParams:
-  name: hg38
-  chromosomes: [chr6, chr7, chr11, chr16, chr17, chr18, chr21, chr22]
-  excludeChroms: []
-  excludeForNorm: [chrX, chrY, chrM]
-  useBlacklist: true
-
+  name: hg19, hg38, mm10, ... see assembly resources below
 inputParams:
-  bamFiles:
+  files:
+    - <SAMPLE_1>
+    - <SAMPLE_2>
+    - <SAMPLE_3>
+outputParams:
+  outputFile: <OUTPUT.bed>
+```
+
+Built-in genome assemblies `hg38`, `hg19`, `hs1`, `mm10`, `mm39`, `dm6`, `dm3`, `ce10`, `ce11`, `sacCer2`, `sacCer3`, `rn6`, `rn7`, `rn8`, and `danRer11` can be used with `genomeParams.name` to supply chromosome sizes (canonical chromosomes only), effective genome size, and default blacklists where available.
+
+If using ROCCO with another assembly, just provide the chromosome sizes file and effective genome size explicitly under `genomeParams`:
+
+* `chromSizesFile`: chromosome names and sizes.
+* `effectiveGenomeSizeBP`: [effective genome size](https://deeptools.readthedocs.io/en/latest/content/feature/effectiveGenomeSize.html), used for RPGC normalization (optional; derived from `chromSizesFile` if omitted).
+
+For example:
+
+```yaml
+genomeParams:
+  chromSizesFile: assemblyName.chrom.sizes
+  effectiveGenomeSizeBP: <BASES>
+inputParams:
+  files:
     - sample1.bam
     - sample2.bam
     - sample3.bam
-
-countingParams:
-  intervalSizeBP: 100
-  normMethod: RPGC
-  countMode: conservedFractionalOverlap
-  bamInputMode: auto
-  flagExclude: 3844
-  minMappingQuality: 20
-  threads: auto
-
-peakParams:
-  peakMode: both
-  ecdfSamples: 2000
-
 outputParams:
-  outputFile: rocco_peaks.bed
+  outputFile: consensus_peaks.bed
 ```
 
-### Single-Cell `FRAGMENTS` or `H5AD`
+When troubleshooting or tuning, consider processing a subset of
+the genome for faster evaluation using `--set` overrides (or `genomeParams.chromosomes` in YAML):
 
-```yaml
-experimentName: scAtacGroup
-
-genomeParams:
-  name: hg38
-  chromosomes: [chr21, chr22]
-
-inputParams:
-  samples:
-    - name: donor1
-      path: donor1.fragments.tsv.gz
-      selectGroups: [T_cell]
-    - name: donor2
-      path: donor2.fragments.tsv.gz
-      selectGroups: [T_cell]
-    - name: donor3
-      path: donor3.fragments.tsv.gz
-      selectGroups: [T_cell]
-
-countingParams:
-  intervalSizeBP: 100
-  normMethod: RPGC
-  fragmentsUseReadSupport: false
-  cellMetadata:
-    path: cell_metadata.tsv
-    barcodeColumn: barcode
-    sampleColumn: sample
-    groupColumn: cell_type
-
-peakParams:
-  peakMode: narrow
-
-outputParams:
-  outputFile: tcell_peaks.bed
+```shell
+rocco --config run.yaml \
+  --set 'genomeParams.chromosomes=[chr11, chr20, chr21, chr22]'
 ```
 
-For `H5AD` inputs, `normMethod` defaults to `CPM` (use `CPM` or `RPKM`; `RPGC` is restricted to `BAM`/`FRAGMENTS`):
+### Example
+
+Call consensus peaks from three BAM files and generate both narrowPeak and gappedPeak outputs:
 
 ```yaml
-experimentName: h5adPseudobulk
-
 genomeParams:
   name: hg38
-  chromosomes: [chr21, chr22]
-
-inputParams:
-  samples:
-    - name: rep1
-      path: rep1.h5ad
-      matrixRows: cells
-      selectGroups: [B_cell]
-    - name: rep2
-      path: rep2.h5ad
-      matrixRows: cells
-      selectGroups: [B_cell]
-    - name: rep3
-      path: rep3.h5ad
-      matrixRows: cells
-      selectGroups: [B_cell]
-
-countingParams:
-  intervalSizeBP: 100
-  normMethod: CPM
-  cellMetadata:
-    groupColumn: cell_type
-
-peakParams:
-  peakMode: narrow
-
-outputParams:
-  outputFile: bcell_peaks.bed
-```
-
-### Pre-Scored `BEDGRAPH`
-
-```yaml
-experimentName: bedgraphDirect
-
-genomeParams:
-  name: hg38
-  chromosomes: [chr21, chr22]
-
 inputParams:
   files:
-    - track1.bedgraph
-    - track2.bedgraph
-    - track3.bedgraph
-
-countingParams:
-  intervalSizeBP: 100
-  normMethod: NONE
-
+    - sample1.bam
+    - sample2.bam
+    - sample3.bam
 peakParams:
-  peakMode: null
-
+  peakMode: both
 outputParams:
-  outputFile: direct_peaks.bed
+  outputFile: consensus_peaks.bed
 ```
 
-Built-in chromosome sizes from `ccounts` cover 15 assemblies (`ce10`, `ce11`, `danRer11`, `dm3`, `dm6`, `hg19`, `hg38`, `hs1`, `mm10`, `mm39`, `rn6`, `rn7`, `rn8`, `sacCer2`, `sacCer3`), with built-in blacklists for 10 assemblies (`ce10`, `ce11`, `dm3`, `dm6`, `hg19`, `hg38`, `hs1`, `mm10`, `mm39`, `sacCer3`). For custom genomes, provide `genomeParams.chromSizesFile` and optionally `genomeParams.blacklistFile` and `genomeParams.effectiveGenomeSizeBP`.
+```shell
+rocco --config run.yaml
+```
 
 ## Paper/Citation
 
-If using ROCCO in your research, please cite the [original paper](https://doi.org/10.1093/bioinformatics/btad725) in *Bioinformatics* (DOI: `btad725`):
+If using ROCCO in your research, please cite the [original paper](https://doi.org/10.1093/bioinformatics/btad725) in *Bioinformatics* (DOI: `btad725`)
 
-```plaintext
-Nolan H Hamilton, Terrence S Furey, ROCCO: a robust method for detection of open chromatin via convex optimization,
-Bioinformatics, Volume 39, Issue 12, December 2023
-```
+   ```plaintext
+    Nolan H Hamilton, Terrence S Furey, ROCCO: a robust method for detection of open chromatin via convex optimization,
+    Bioinformatics, Volume 39, Issue 12, December 2023
+   ```
 
 ## Installation
 
 ### PyPI (`pip`)
 
-```shell
-python -m pip install rocco --upgrade
-```
+   ```shell
+   python -m pip install rocco --upgrade
+   ```
+
+If lacking administrative control, you may need to append `--user` to the above.
+
 
 ### Build from Source
 
-```shell
-git clone https://github.com/nolan-h-hamilton/ROCCO.git
-cd ROCCO
-python -m pip install -e .
-```
+If preferred, ROCCO can easily be built from source:
+
+* Clone or download this repository
+
+  ```shell
+  git clone https://github.com/nolan-h-hamilton/ROCCO.git
+  cd ROCCO
+  python setup.py sdist bdist_wheel
+  python -m pip install -e .
+  ```
