@@ -14,10 +14,10 @@ from typing import Any, Dict, Tuple
 import numpy as np
 from scipy import stats
 
-from . import _budget, _gls
+from . import _budget, _chain_dp, _gls
 
 logger = logging.getLogger(__name__)
-_CENTERING_WINDOW_BP = 1_250_000
+_CENTERING_WINDOW_BP = 400_000
 _TINY = float(np.finfo(np.float64).tiny)
 _DEFAULT_DAWID_SKENE_Z_THRESHOLDS: tuple[float, ...] = (1.75, 2.25, 2.75)
 
@@ -46,55 +46,20 @@ def _resolve_centering_window_bins(n_loci: int, interval_bp: int) -> int:
     return int(max(1, target_bins))
 
 
-def _savgol_order_zero_baseline(
+def _rolling_median_baseline(
     values: np.ndarray,
     window_bins: int,
     valid_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    matrix = np.asarray(values, dtype=np.float64)
-    if matrix.ndim != 2:
-        raise ValueError("`values` must be two-dimensional")
-    n_loci = int(matrix.shape[1])
-    window_bins_ = int(window_bins)
-    if window_bins_ <= 0 or window_bins_ > n_loci or (window_bins_ % 2) == 0:
-        raise ValueError("`window_bins` must be an odd value within the track length")
-
-    if valid_mask is None:
-        prefix_sums = np.empty((matrix.shape[0], n_loci + 1), dtype=np.float64)
-        prefix_sums[:, 0] = 0.0
-        np.cumsum(matrix, axis=1, out=prefix_sums[:, 1:])
-        rolling_means = (
-            prefix_sums[:, window_bins_:] - prefix_sums[:, : n_loci - window_bins_ + 1]
-        ) / float(window_bins_)
-    else:
-        mask_vec = np.asarray(valid_mask, dtype=bool)
-        if mask_vec.shape != (n_loci,):
-            raise ValueError("`valid_mask` must have length matching locus count")
-        if not np.any(mask_vec):
-            return np.zeros_like(matrix, dtype=np.float64)
-        valid_f = mask_vec.astype(np.float64)
-        prefix_sums = np.empty((matrix.shape[0], n_loci + 1), dtype=np.float64)
-        prefix_sums[:, 0] = 0.0
-        np.cumsum(matrix * valid_f[None, :], axis=1, out=prefix_sums[:, 1:])
-        count_prefix = np.empty(n_loci + 1, dtype=np.float64)
-        count_prefix[0] = 0.0
-        np.cumsum(valid_f, out=count_prefix[1:])
-        win_sum = prefix_sums[:, window_bins_:] - prefix_sums[:, : n_loci - window_bins_ + 1]
-        win_cnt = count_prefix[window_bins_:] - count_prefix[: n_loci - window_bins_ + 1]
-        global_mean = np.mean(matrix[:, mask_vec], axis=1, keepdims=True)
-        rolling_means = np.where(
-            win_cnt[None, :] >= 1.0,
-            win_sum / np.maximum(win_cnt[None, :], 1.0),
-            global_mean,
-        )
-
-    half_window = window_bins_ // 2
-    baseline = np.empty_like(matrix, dtype=np.float64)
-    baseline[:, half_window : n_loci - half_window] = rolling_means
-    if half_window > 0:
-        baseline[:, :half_window] = rolling_means[:, :1]
-        baseline[:, n_loci - half_window :] = rolling_means[:, -1:]
-    return baseline
+    """Compute a masked sliding-window median baseline via the C dual-heap filter."""
+    return np.asarray(
+        _chain_dp.rolling_median_baseline(
+            values,
+            int(window_bins),
+            valid_mask=valid_mask,
+        ),
+        dtype=np.float64,
+    )
 
 
 def _score_centered_wls_matrix(
@@ -170,14 +135,14 @@ def score_loci_wls(
 
     window_bins = _resolve_centering_window_bins(matrix.shape[1], interval_bp)
     matrix = np.log2(np.clip(matrix, 0.0, None) + 1.0)
-    baselines = _savgol_order_zero_baseline(
+    baselines = _rolling_median_baseline(
         matrix,
         window_bins=window_bins,
         valid_mask=valid_mask,
     )
-    centered = matrix - baselines
-    del matrix
+    matrix -= baselines
     del baselines
+    centered = matrix
     scores, core_details = _score_centered_wls_matrix(
         centered,
         lower_bound_z=lower_bound_z,
@@ -190,7 +155,7 @@ def score_loci_wls(
 
     details = {
         "input_scale": "log2p1",
-        "centeringMethod": "savgolOrder0",
+        "centeringMethod": "rollingMedian",
         "centeringWindowBP": int(_CENTERING_WINDOW_BP),
         "centeringWindowBins": int(window_bins),
         "mean": np.asarray(core_details["mean"], dtype=np.float64),
@@ -330,7 +295,7 @@ def estimateGaussianEmpiricalNull(
 ) -> tuple[float, float, dict[str, Any]]:
     """Estimate central-bulk Gaussian empirical null location, scale, and null fraction.
 
-    Used by auto-gamma scaling and Gaussian-FDR thresholding to fit a common
+    Used by auto-gamma scaling and Dawid-Skene background calibration to fit a common
     empirical null around the lower mode of a score track, guarding against
     zero-wall tie collapse with a 75th-percentile lower-residual scale bound.
     """
@@ -406,93 +371,6 @@ def estimateGaussianEmpiricalNull(
         "numFitLoci": int(nFit),
     }
     return float(nullCenter), float(nullScale), details
-
-
-def estimateGaussianEmpiricalNullFdrThreshold(
-    zScoresVec: np.ndarray,
-    *,
-    fdrAlpha: float = 0.05,
-    minThresholdZ: float = 0.25,
-    maxGridPoints: int = 512,
-    maxFitLoci: int = 500_000,
-) -> tuple[float, dict[str, Any]]:
-    """Estimate a direct right-tail Z-score threshold via central-bulk Gaussian empirical null and Storey-BH FDR.
-
-    Fits the null center and spread from the central bulk around the lower mode,
-    computes the conservative null proportion pi0 and right-tail Gaussian FDP on a
-    threshold grid, and returns the smallest threshold >= minThresholdZ meeting fdrAlpha.
-    """
-    zVec = np.asarray(zScoresVec, dtype=np.float64)
-    if zVec.ndim != 1 or zVec.size == 0:
-        raise ValueError("`zScoresVec` must be a non-empty one-dimensional array")
-    finiteVec = zVec[np.isfinite(zVec)]
-    if finiteVec.size < 64:
-        raise ValueError("`zScoresVec` requires at least 64 finite values")
-    alphaVal = float(fdrAlpha)
-    if not np.isfinite(alphaVal) or not (0.0 < alphaVal < 1.0):
-        raise ValueError("`fdrAlpha` must lie strictly between 0 and 1")
-    minZVal = float(minThresholdZ)
-    if not np.isfinite(minZVal):
-        raise ValueError("`minThresholdZ` must be finite")
-
-    stride = max(1, int(finiteVec.size // max(int(maxFitLoci), 1024)))
-    fitVec = np.ascontiguousarray(finiteVec[::stride], dtype=np.float64)
-    nFit = int(fitVec.size)
-
-    nullCenter, nullScale, nullMeta = estimateGaussianEmpiricalNull(
-        fitVec,
-        maxFitLoci=None,
-    )
-    nullScaleMed = float(nullMeta["nullScaleMedian"])
-    sig75 = float(nullMeta["nullScaleQ75"])
-    pi0 = float(nullMeta["pi0"])
-
-    sortedVec = np.sort(fitVec)
-    hiVal = float(np.quantile(sortedVec, 0.9999))
-    lowVal = float(max(minZVal, nullCenter + nullScale))
-    minSupport = float(max(1.0e-4, 5.0 / float(nFit)))
-
-    noCalls = False
-    estTail = 0.0
-    estFdp = 1.0
-    if hiVal <= lowVal:
-        thresholdZ = float(sortedVec[-1] + 1.0)
-        noCalls = True
-    else:
-        gridVec = np.linspace(lowVal, hiVal, max(64, int(maxGridPoints)))
-        obsTailVec = (float(nFit) - np.searchsorted(sortedVec, gridVec, side="right")) / float(nFit)
-        nullTailVec = pi0 * stats.norm.sf((gridVec - nullCenter) / nullScale)
-        fdpVec = np.where(
-            obsTailVec > 0.0,
-            nullTailVec / np.maximum(obsTailVec, 1.0e-12),
-            1.0,
-        )
-        okIdxVec = np.flatnonzero((fdpVec <= alphaVal) & (obsTailVec >= minSupport))
-        if okIdxVec.size == 0:
-            thresholdZ = float(sortedVec[-1] + 1.0)
-            noCalls = True
-        else:
-            bestIdx = int(okIdxVec[0])
-            thresholdZ = float(gridVec[bestIdx])
-            estTail = float(obsTailVec[bestIdx])
-            estFdp = float(fdpVec[bestIdx])
-
-    details: dict[str, Any] = {
-        "thresholdMethod": "gauss_fdr",
-        "nullCenter": float(nullCenter),
-        "nullScale": float(nullScale),
-        "nullScaleMedian": float(nullScaleMed),
-        "nullScaleQ75": float(sig75),
-        "pi0": float(pi0),
-        "fdrAlpha": float(alphaVal),
-        "minThresholdZ": float(minZVal),
-        "thresholdZ": float(thresholdZ),
-        "estimatedTailFraction": float(estTail),
-        "estimatedFdp": float(estFdp),
-        "noCalls": bool(noCalls),
-        "numFitLoci": int(nFit),
-    }
-    return thresholdZ, details
 
 
 def estimateDawidSkeneBudget(

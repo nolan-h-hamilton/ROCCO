@@ -1,5 +1,6 @@
 include LICENSE
 include README.md
+include README_PYPI.md
 include THIRD_PARTY_LICENSES.md
 include rocco/_chain_dp.h
 include rocco/_chain_dp.c

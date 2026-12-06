@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""ROCCO consensus peak calling pipeline and YAML-driven CLI."""
+"""ROCCO consensus peak caller and YAML-driven CLI."""
 
 from __future__ import annotations
 
@@ -30,7 +30,6 @@ from rocco.dp import solve_chrom_exact
 from rocco.inference import (
     estimateDawidSkeneBudget,
     estimateGaussianEmpiricalNull,
-    estimateGaussianEmpiricalNullFdrThreshold,
     score_loci_wls,
 )
 from rocco.readtracks import (
@@ -425,11 +424,6 @@ def _build_chrom_cache(
     retainSummitMean = (
         inputCfg.trackRole == "counts" and peakCfg.peakMode in {"narrow", "both"}
     )
-    useGaussFdr = (
-        peakCfg.thresholdMode == "gauss_fdr"
-        and peakCfg.budget is None
-        and peakCfg.selectionPenalty is None
-    )
 
     with openCcountsReader(config, chromSizes=genomeCfg.chromSizes) as reader:
         normalization, normMeta = buildNormalization(
@@ -515,7 +509,7 @@ def _build_chrom_cache(
                 mappableMask = ~blacklistMask
                 if lengthScaleMeta is None:
                     prescoredTracks[chrom] = (normMat, blacklistMask)
-                elif not useGaussFdr:
+                else:
                     budgetValidMask = mappableMask & np.all(np.isfinite(normMat), axis=0)
                     _, budgetMeta = estimateDawidSkeneBudget(
                         normMat,
@@ -557,7 +551,7 @@ def _build_chrom_cache(
                 if not np.all(np.isfinite(chromScores)):
                     raise ValueError(f"{chrom} scores contain non-finite values")
                 scoreDetails.pop("centered_matrix", None)
-                if not useGaussFdr and lengthScaleMeta is not None:
+                if lengthScaleMeta is not None:
                     _, budgetMeta = estimateDawidSkeneBudget(
                         linearMat,
                         stepBP=intervalBP,
@@ -571,7 +565,7 @@ def _build_chrom_cache(
                     )
                 linearMat = None
                 prepMeta = {
-                    "signalPreparation": "log2p1SavgolOrder0",
+                    "signalPreparation": "log2p1RollingMedian",
                     "scoringMethod": "GLS",
                     "centeringMethod": scoreDetails["centeringMethod"],
                     "centeringWindowBP": int(scoreDetails["centeringWindowBP"]),
@@ -658,21 +652,20 @@ def _build_chrom_cache(
                 sampleIDs=tuple(reader.sampleIDs),
                 config=config,
             )
-            if not useGaussFdr:
-                for chrom, (prescoredMat, _) in prescoredTracks.items():
-                    data = chrom_cache[chrom]
-                    budgetValidMask = data["mappableMask"] & np.all(
-                        np.isfinite(prescoredMat), axis=0
-                    )
-                    _, bMeta = estimateDawidSkeneBudget(
-                        prescoredMat,
-                        stepBP=int(data["intervalBP"]),
-                        scaleBP=float(lengthScaleMeta["scaleBP"]),
-                        validMask=budgetValidMask,
-                        applyLog2p1=False,
-                        returnDetails=True,
-                    )
-                    data["budgetMetadata"] = bMeta
+            for chrom, (prescoredMat, _) in prescoredTracks.items():
+                data = chrom_cache[chrom]
+                budgetValidMask = data["mappableMask"] & np.all(
+                    np.isfinite(prescoredMat), axis=0
+                )
+                _, bMeta = estimateDawidSkeneBudget(
+                    prescoredMat,
+                    stepBP=int(data["intervalBP"]),
+                    scaleBP=float(lengthScaleMeta["scaleBP"]),
+                    validMask=budgetValidMask,
+                    applyLog2p1=False,
+                    returnDetails=True,
+                )
+                data["budgetMetadata"] = bMeta
             prescoredTracks.clear()
 
     logger.info(
@@ -734,24 +727,7 @@ def _build_chrom_cache(
 
     for chrom, data in chrom_cache.items():
         data["lengthScale"] = lengthScaleMeta
-        if useGaussFdr:
-            nLoci = int(data["scores"].shape[0])
-            chromMappableMask = data.get("mappableMask")
-            nValid = (
-                int(np.count_nonzero(chromMappableMask))
-                if chromMappableMask is not None
-                else nLoci
-            )
-            validFrac = float(nValid / nLoci) if nLoci > 0 else 1.0
-            data["budgetMetadata"] = {
-                "budgetMethod": "gauss_fdr",
-                "budgetFraction": 0.0,
-                "validFraction": validFrac,
-                "numLoci": nLoci,
-                "numValidLoci": nValid,
-            }
-        else:
-            logger.info("%s Dawid-Skene budget estimate: %s", chrom, data["budgetMetadata"])
+        logger.info("%s Dawid-Skene budget estimate: %s", chrom, data["budgetMetadata"])
 
     return chrom_cache, normMeta
 
@@ -808,8 +784,6 @@ def _extractPeakConfig(configOrPeak: RoccoConfig | PeakConfig | Mapping[str, Any
 
     return {
         "budget": cfg.budget,
-        "thresholdMode": cfg.thresholdMode,
-        "fdrAlpha": cfg.fdrAlpha,
         "scaleChromBudgets": cfg.scaleChromBudgets,
         "gamma": cfg.gamma,
         "gammaMode": cfg.gammaMode,
@@ -827,49 +801,6 @@ def _resolve_budgets(
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     cfg = _extractPeakConfig(peak_config)
     manual_selection_penalty = cfg.get("selectionPenalty") is not None
-    if (
-        cfg.get("thresholdMode") == "gauss_fdr"
-        and not manual_selection_penalty
-        and cfg.get("budget") is None
-    ):
-        # pool mappable z-scores (or direct scores for prescored inputs) for one genome-wide FDR bar
-        hasZScores = all(
-            chrom_data.get("zScores") is not None for chrom_data in chrom_cache.values()
-        )
-        scoreKey = "zScores" if hasZScores else "scores"
-        pooledZVec = _poolMappableScores(
-            chrom_cache,
-            scoreKey=scoreKey,
-            maxLoci=500_000,
-        )
-        scoreLowerZ = float(cfg.get("scoreLowerBoundZ", 0.5)) if hasZScores else 0.0
-        minThreshZ = float(cfg.get("broadScoreLowerBoundZ", 0.25)) if hasZScores else 0.0
-        tauZ, fdrMeta = estimateGaussianEmpiricalNullFdrThreshold(
-            pooledZVec,
-            fdrAlpha=float(cfg.get("fdrAlpha", 0.05)),
-            minThresholdZ=minThreshZ,
-        )
-        resolvedPen = float(tauZ - scoreLowerZ)
-        chrom_budgets: dict[str, dict[str, Any]] = {}
-        for chrom, chrom_data in chrom_cache.items():
-            arr = np.asarray(chrom_data[scoreKey], dtype=np.float64)
-            mMask = chrom_data.get("mappableMask")
-            arrMap = arr[np.asarray(mMask, dtype=bool)] if mMask is not None else arr
-            tailFrac = float(np.mean(arrMap > tauZ)) if arrMap.size > 0 else 0.0
-            validFrac = float(arrMap.size / arr.size) if arr.size > 0 else 1.0
-            budget_metadata = dict(chrom_data["budgetMetadata"])
-            budget_metadata["resolvedMappableBudgetFraction"] = tailFrac
-            budget_metadata["resolvedBudgetFraction"] = tailFrac * validFrac
-            budget_metadata["resolvedSelectionPenalty"] = resolvedPen
-            budget_metadata["resolvedThresholdZ"] = float(tauZ)
-            chrom_budgets[chrom] = budget_metadata
-        resolution_metadata = {
-            **fdrMeta,
-            "resolvedSelectionPenalty": resolvedPen,
-            "manualSelectionPenalty": False,
-        }
-        logger.info("Gaussian empirical-null FDR threshold: %s", resolution_metadata)
-        return chrom_budgets, resolution_metadata
 
     chromKeys = list(chrom_cache.keys())
     rawBudgetsVec = np.asarray(
@@ -968,17 +899,11 @@ def _solve_cached_chromosomes(
             round(chrom_gamma, 6),
         )
 
-    effectiveSelectionPenalty = peakCfg.selectionPenalty
-    if effectiveSelectionPenalty is None and len(chrom_budgets) > 0:
-        firstBudget = next(iter(chrom_budgets.values()))
-        if "resolvedSelectionPenalty" in firstBudget:
-            effectiveSelectionPenalty = float(firstBudget["resolvedSelectionPenalty"])
-
     global _CHROM_SOLVE_PROCESS_STATE
     _CHROM_SOLVE_PROCESS_STATE = {
         "chrom_cache": chrom_cache,
         "chrom_budgets": chrom_budgets,
-        "selection_penalty": effectiveSelectionPenalty,
+        "selection_penalty": peakCfg.selectionPenalty,
         "min_length_bp": peakCfg.minLengthBP,
         "run_id": run_id,
         "output_dir": output_dir,
@@ -1134,12 +1059,7 @@ def _build_broad_parent_records(
         strongPen = float(
             chrom_data.get("solveMetadata", {}).get("selectionPenalty", 0.0)
         )
-        if cfg.get("thresholdMode") == "gauss_fdr" and "resolvedThresholdZ" in chrom_budgets.get(chrom_, {}):
-            # place broad threshold halfway between broadScoreLowerBoundZ and strong GaussFDR tauZ
-            tauStrongZ = float(chrom_budgets[chrom_]["resolvedThresholdZ"])
-            weakPenalty = 0.5 * max(tauStrongZ - float(cfg["broadScoreLowerBoundZ"]), 0.0)
-        else:
-            weakPenalty = 0.5 * max(strongPen, 0.0)
+        weakPenalty = 0.5 * max(strongPen, 0.0)
         weak_solution, _, weak_meta = solve_chrom_exact(
             weak_scores,
             budget=None,

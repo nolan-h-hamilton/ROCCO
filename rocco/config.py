@@ -105,8 +105,6 @@ _configOverrideKeys: frozenset[str] = (
             "countingParams.threads",
             "countingParams.lowMemory",
             "peakParams.budget",
-            "peakParams.thresholdMode",
-            "peakParams.fdrAlpha",
             "peakParams.scaleChromBudgets",
             "peakParams.gamma",
             "peakParams.gammaMode",
@@ -218,8 +216,6 @@ class PeakConfig:
     """Validated inference, DP segmentation, and empirical-null peak settings."""
 
     budget: float | None
-    thresholdMode: str
-    fdrAlpha: float
     scaleChromBudgets: float
     gamma: float
     gammaMode: str
@@ -1463,23 +1459,6 @@ def _parsePeakConfig(
             maxStrict=False,
         )
     )
-    rawThresholdMode = _cfgGet(configMap, "peakParams.thresholdMode", "budget")
-    if not isinstance(rawThresholdMode, str) or rawThresholdMode not in {
-        "budget",
-        "gauss_fdr",
-    }:
-        raise ValueError(
-            "peakParams.thresholdMode must be 'budget' or 'gauss_fdr'"
-        )
-    thresholdMode = str(rawThresholdMode)
-    fdrAlpha = _checkFloat(
-        _cfgGet(configMap, "peakParams.fdrAlpha", 0.05),
-        "peakParams.fdrAlpha",
-        minVal=0.0,
-        minStrict=True,
-        maxVal=1.0,
-        maxStrict=True,
-    )
     scaleChromBudgets = _checkFloat(
         _cfgGet(configMap, "peakParams.scaleChromBudgets", 1.0),
         "peakParams.scaleChromBudgets",
@@ -1633,8 +1612,6 @@ def _parsePeakConfig(
 
     return PeakConfig(
         budget=budget,
-        thresholdMode=thresholdMode,
-        fdrAlpha=fdrAlpha,
         scaleChromBudgets=scaleChromBudgets,
         gamma=gamma,
         gammaMode=gammaMode,

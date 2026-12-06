@@ -5,6 +5,7 @@ from setuptools import Extension, find_packages, setup
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 VERSION_PY_PATH = os.path.join(ROOT_DIR, "rocco", "_version.py")
+README_PYPI_PATH = os.path.join(ROOT_DIR, "README_PYPI.md")
 BASE_COMPILE_ARGS = [
     "-O3",
     "-fno-trapping-math",
@@ -23,7 +24,7 @@ def get_rocco_version() -> str:
     raise RuntimeError("Could not determine ROCCO version.")
 
 
-with open("README.md", "r", encoding="utf-8") as readme_file:
+with open(README_PYPI_PATH, "r", encoding="utf-8") as readme_file:
     long_description = readme_file.read()
 
 

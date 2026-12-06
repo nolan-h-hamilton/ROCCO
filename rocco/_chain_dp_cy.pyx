@@ -26,6 +26,15 @@ cdef extern from "_chain_dp.h":
         int64_t *bestCountOut,
     ) noexcept nogil
 
+    int rollingMedianBaseline(
+        const double *valuesMat,
+        const uint8_t *validMaskVec,
+        size_t m,
+        size_t n,
+        size_t windowBins,
+        double *baselineMat,
+    ) noexcept nogil
+
 
 def solve_penalized_chain(scores, switch_costs, double selection_penalty):
     """Wrap _chain_dp solver and return solution."""
@@ -69,3 +78,48 @@ def solve_penalized_chain(scores, switch_costs, double selection_penalty):
         raise ValueError("Invalid arguments passed to `solvePenalizedChain`")
 
     return solutionVec, float(bestVal), int(bestCount)
+
+
+def rolling_median_baseline(values, Py_ssize_t window_bins, valid_mask=None):
+    """Compute a masked sliding-window median baseline for a 2D replicate matrix."""
+    valuesMat = np.ascontiguousarray(values, dtype=np.float64)
+    if valuesMat.ndim != 2:
+        raise ValueError("`values` must be two-dimensional")
+    cdef Py_ssize_t m = valuesMat.shape[0]
+    cdef Py_ssize_t n = valuesMat.shape[1]
+    if m <= 0 or n <= 0:
+        raise ValueError("`values` must be non-empty")
+    if window_bins <= 0 or window_bins > n or (window_bins % 2) == 0:
+        raise ValueError("`window_bins` must be an odd value within the track length")
+
+    cdef const uint8_t[::1] maskView
+    cdef const uint8_t *maskPtr = NULL
+    if valid_mask is not None:
+        maskBool = np.asarray(valid_mask, dtype=bool)
+        if maskBool.shape != (n,):
+            raise ValueError("`valid_mask` must have length matching locus count")
+        maskU8 = np.ascontiguousarray(maskBool, dtype=np.uint8)
+        maskView = maskU8
+        maskPtr = &maskView[0]
+
+    baselineMat = np.empty((m, n), dtype=np.float64)
+    cdef const double[:, ::1] valuesView = valuesMat
+    cdef double[:, ::1] baselineView = baselineMat
+    cdef int status
+
+    with nogil:
+        status = rollingMedianBaseline(
+            &valuesView[0, 0],
+            maskPtr,
+            <size_t>m,
+            <size_t>n,
+            <size_t>window_bins,
+            &baselineView[0, 0],
+        )
+
+    if status == CHAIN_DP_ERR_NOMEM:
+        raise MemoryError("Failed to allocate rolling median workspace")
+    if status != CHAIN_DP_OK:
+        raise ValueError("Invalid arguments passed to `rollingMedianBaseline`")
+
+    return baselineMat

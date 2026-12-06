@@ -22,7 +22,6 @@ from .inference import (
     candidate_mask_from_wls,
     estimateDawidSkeneBudget,
     estimateGaussianEmpiricalNull,
-    estimateGaussianEmpiricalNullFdrThreshold,
     score_loci_wls,
 )
 from .readtracks import (
@@ -72,7 +71,6 @@ __all__ = [
     "cscores_quantiles",
     "estimateDawidSkeneBudget",
     "estimateGaussianEmpiricalNull",
-    "estimateGaussianEmpiricalNullFdrThreshold",
     "estimateLengthScale",
     "estimateLengthScaleFromTracks",
     "loadConfig",

@@ -65,6 +65,30 @@ int solvePenalizedChain(
     double *bestValOut,
     int64_t *bestCountOut);
 
+/**
+ * @brief Compute a masked sliding-window median baseline for a 2D signal matrix.
+ *
+ * @param[in]  valuesMat     Row-major input matrix of shape (@p m, @p n).
+ * @param[in]  validMaskVec  Optional mask of length @p n (nonzero = valid,
+ *                           0 = excluded, @c NULL = all loci valid).
+ * @param[in]  m             Number of rows / replicates (must be >= 1).
+ * @param[in]  n             Number of columns / loci (must be >= 1).
+ * @param[in]  windowBins    Odd window width in bins (1 <= @p windowBins <= @p n).
+ * @param[out] baselineMat   Caller-allocated row-major output matrix of shape
+ *                           (@p m, @p n); must not alias @p valuesMat.
+ *
+ * @retval CHAIN_DP_OK        Baseline written to @p baselineMat.
+ * @retval CHAIN_DP_ERR_ARG   Invalid dimensions, parity, or aliased/NULL pointers.
+ * @retval CHAIN_DP_ERR_NOMEM Working buffer allocation failed.
+ */
+int rollingMedianBaseline(
+    const double *valuesMat,
+    const uint8_t *validMaskVec,
+    size_t m,
+    size_t n,
+    size_t windowBins,
+    double *baselineMat);
+
 #ifdef __cplusplus
 }
 #endif

@@ -275,8 +275,9 @@ def test_score_loci_wls_log_scales_input():
         return_details=True,
     )
     assert details["input_scale"] == "log2p1"
-    assert np.allclose(details["mean"], np.array([-4.0 / 3.0, -1.0 / 3.0, 5.0 / 3.0]))
-    assert details["centeringWindowBP"] == 1_250_000
+    assert details["centeringMethod"] == "rollingMedian"
+    assert np.allclose(details["mean"], np.array([-1.0, 0.0, 2.0]))
+    assert details["centeringWindowBP"] == 400_000
     assert details["centeringWindowBins"] == 3
     expectedZ = details["mean"] / (details["standard_error"] + 1.0)
     assert np.allclose(details["z_scores"], expectedZ)
@@ -396,7 +397,7 @@ def test_masked_baseline_gap_invariance():
     validMask = np.ones(1000, dtype=bool)
     validMask[400:600] = False
     sigMat[:, 400:600] = 0.0
-    maskedBaseline = ROCCO_INFERENCE._savgol_order_zero_baseline(
+    maskedBaseline = ROCCO_INFERENCE._rolling_median_baseline(
         sigMat,
         window_bins=101,
         valid_mask=validMask,
@@ -405,28 +406,66 @@ def test_masked_baseline_gap_invariance():
 
 
 @pytest.mark.correctness
-@pytest.mark.parametrize(("n_loci", "interval_bp"), [(31, 50), (32, 100), (17, 250000)])
-def test_order_zero_savgol_prefix_sum_parity(n_loci, interval_bp):
-    from scipy.signal import savgol_filter
+@pytest.mark.parametrize(("n_loci", "interval_bp"), [(31, 50), (32, 100), (17, 100_000), (64, 50_000)])
+def test_rolling_median_baseline_exact_parity_and_ties(n_loci, interval_bp):
+    from numpy.lib.stride_tricks import sliding_window_view
 
+    rng = np.random.default_rng(100 + n_loci)
     x = np.arange(n_loci, dtype=np.float64)
-    values = np.vstack((np.sin(x / 3.0), (x - 7.0) ** 2))
-    window_bins = ROCCO_INFERENCE._resolve_centering_window_bins(n_loci, interval_bp)
-    baseline = ROCCO_INFERENCE._savgol_order_zero_baseline(values, window_bins)
-    expected = savgol_filter(
-        values,
-        window_length=window_bins,
-        polyorder=0,
-        axis=1,
-        mode="interp",
+    values = np.vstack(
+        (
+            np.sin(x / 3.0),
+            (x - 7.0) ** 2,
+            rng.integers(0, 3, size=n_loci).astype(np.float64),
+            np.zeros(n_loci, dtype=np.float64),
+        )
     )
+    window_bins = ROCCO_INFERENCE._resolve_centering_window_bins(n_loci, interval_bp)
+    baseline = ROCCO_INFERENCE._rolling_median_baseline(values, window_bins)
 
-    assert np.allclose(baseline, expected, rtol=1.0e-12, atol=1.0e-12)
+    half = window_bins // 2
+    rolling = np.median(sliding_window_view(values, window_bins, axis=1), axis=-1)
+    expected = np.empty_like(values)
+    expected[:, half : n_loci - half] = rolling
+    if half > 0:
+        expected[:, :half] = rolling[:, :1]
+        expected[:, n_loci - half :] = rolling[:, -1:]
+
+    assert np.allclose(baseline, expected, rtol=0.0, atol=1.0e-13)
     assert window_bins % 2 == 1
     assert window_bins <= n_loci
 
-    assert ROCCO_INFERENCE._resolve_centering_window_bins(30000, 50) == 25001
-    assert ROCCO_INFERENCE._resolve_centering_window_bins(20000, 100) == 12501
+    # masked parity including an all-masked gap exceeding window_bins
+    validMask = rng.random(n_loci) > 0.30
+    if n_loci >= 30 and window_bins < n_loci:
+        gapLen = min(window_bins + 2, n_loci // 2)
+        validMask[n_loci // 4 : n_loci // 4 + gapLen] = False
+    if not np.any(validMask):
+        validMask[0] = True
+    maskedBaseline = ROCCO_INFERENCE._rolling_median_baseline(
+        values,
+        window_bins,
+        valid_mask=validMask,
+    )
+    expectedMasked = np.empty_like(values)
+    for rowIdx in range(values.shape[0]):
+        rowFallback = float(np.median(values[rowIdx, validMask]))
+        rowMeds = np.empty(n_loci - window_bins + 1, dtype=np.float64)
+        for start in range(n_loci - window_bins + 1):
+            subMask = validMask[start : start + window_bins]
+            rowMeds[start] = (
+                float(np.median(values[rowIdx, start : start + window_bins][subMask]))
+                if np.any(subMask)
+                else rowFallback
+            )
+        expectedMasked[rowIdx, half : n_loci - half] = rowMeds
+        if half > 0:
+            expectedMasked[rowIdx, :half] = rowMeds[0]
+            expectedMasked[rowIdx, n_loci - half :] = rowMeds[-1]
+    assert np.allclose(maskedBaseline, expectedMasked, rtol=0.0, atol=1.0e-13)
+
+    assert ROCCO_INFERENCE._resolve_centering_window_bins(30000, 50) == 8001
+    assert ROCCO_INFERENCE._resolve_centering_window_bins(20000, 100) == 4001
 
 
 @pytest.mark.correctness
@@ -3449,69 +3488,6 @@ def test_c2_gamma_scales_inversely_with_interval_size_bp(tmp_path):
 
 
 @pytest.mark.correctness
-def test_gauss_fdr_threshold_mode_null_safety_and_peak_recovery(tmp_path):
-    from rocco.inference import estimateGaussianEmpiricalNullFdrThreshold
-
-    rng = np.random.default_rng(20261204)
-    # pure Gaussian null must trigger noCalls so DP emits zero false peaks
-    pureNullVec = rng.normal(-0.02, 0.22, size=40_000)
-    tauNull, metaNull = estimateGaussianEmpiricalNullFdrThreshold(
-        pureNullVec,
-        fdrAlpha=0.05,
-        minThresholdZ=0.25,
-    )
-    assert metaNull["noCalls"] is True
-    assert tauNull > float(np.max(pureNullVec))
-
-    # peaked track recovers a finite threshold well above null center and below peak signal
-    peakedVec = pureNullVec.copy()
-    peakedVec[:1_600] = rng.normal(1.25, 0.25, size=1_600)
-    tauPeak, metaPeak = estimateGaussianEmpiricalNullFdrThreshold(
-        peakedVec,
-        fdrAlpha=0.05,
-        minThresholdZ=0.25,
-    )
-    assert metaPeak["noCalls"] is False
-    assert 0.35 <= tauPeak <= 0.85
-    assert metaPeak["estimatedFdp"] <= 0.05
-
-    # end-to-end pipeline run with thresholdMode='gauss_fdr' on planted peaks
-    chromLen = 80_000
-    sizesFile = tmp_path / "gf.sizes"
-    sizesFile.write_text(f"chr1\t{chromLen}\n", encoding="utf-8")
-    centers = (18_000, 40_000, 62_000)
-    bgPaths = []
-    for rep in range(3):
-        bgPath = tmp_path / f"gf_{rep}.bedgraph"
-        bgLines = []
-        for start in range(0, chromLen, 100):
-            mid = start + 50
-            val = float(rng.normal(0.0, 0.18))
-            for center in centers:
-                val += 7.0 * float(np.exp(-0.5 * ((mid - center) / 350.0) ** 2))
-            bgLines.append(f"chr1\t{start}\t{start + 100}\t{val:.4f}\n")
-        bgPath.write_text("".join(bgLines), encoding="utf-8")
-        bgPaths.append(str(bgPath))
-
-    cfg = resolveConfig(
-        {
-            "genomeParams": {"chromSizesFile": str(sizesFile), "useBlacklist": False},
-            "inputParams": {"files": bgPaths},
-            "countingParams": {"intervalSizeBP": 100, "normMethod": "NONE"},
-            "peakParams": {
-                "thresholdMode": "gauss_fdr",
-                "fdrAlpha": 0.05,
-                "lengthScaleOptions": {"blockCount": 64},
-            },
-            "outputParams": {"outputFile": str(tmp_path / "gf_peaks.bed")},
-        }
-    )
-    out = run_rocco(cfg)
-    records = _load_bed_records(Path(out["outputFile"]))
-    assert len(records) == len(centers)
-
-
-@pytest.mark.correctness
 def test_dawid_skene_multi_chrom_density_calibration_and_pure_null_zero_calls(tmp_path):
     rng = np.random.default_rng(20261205)
     stepBP = 100
@@ -3668,29 +3644,27 @@ def test_auto_gamma_scales_with_empirical_null_scale(tmp_path):
         np.median(scoreMat, axis=0)
     )
 
-    # gamma="auto" shorthand scales as (100 / intervalBP) * sig0 in both budget and gauss_fdr modes
-    for mode in ("budget", "gauss_fdr"):
-        cfg = resolveConfig(
-            {
-                "genomeParams": {"chromSizesFile": str(sizesFile), "useBlacklist": False},
-                "inputParams": {"files": bgPaths},
-                "countingParams": {"intervalSizeBP": stepBP, "normMethod": "NONE"},
-                "peakParams": {
-                    "thresholdMode": mode,
-                    "gamma": "auto",
-                    "lengthScaleOptions": {"blockCount": 64},
-                },
-                "outputParams": {"outputFile": str(tmp_path / f"auto_{mode}.bed")},
-            }
-        )
-        cache, _ = ROCCO_IMPL._build_chrom_cache(cfg)
-        assert cache["chr1"]["gammaMode"] == "auto"
-        assert cache["chr1"]["gammaNullScale"] == pytest.approx(expectedSig0, rel=1e-4)
-        assert cache["chr1"]["gamma"] == pytest.approx(
-            1.0 * (100.0 / stepBP) * expectedSig0, rel=1e-4
-        )
-        out = run_rocco(cfg)
-        assert len(_load_bed_records(Path(out["outputFile"]))) == 3
+    # gamma="auto" shorthand scales as (100 / intervalBP) * sig0
+    cfg = resolveConfig(
+        {
+            "genomeParams": {"chromSizesFile": str(sizesFile), "useBlacklist": False},
+            "inputParams": {"files": bgPaths},
+            "countingParams": {"intervalSizeBP": stepBP, "normMethod": "NONE"},
+            "peakParams": {
+                "gamma": "auto",
+                "lengthScaleOptions": {"blockCount": 64},
+            },
+            "outputParams": {"outputFile": str(tmp_path / "auto_budget.bed")},
+        }
+    )
+    cache, _ = ROCCO_IMPL._build_chrom_cache(cfg)
+    assert cache["chr1"]["gammaMode"] == "auto"
+    assert cache["chr1"]["gammaNullScale"] == pytest.approx(expectedSig0, rel=1e-4)
+    assert cache["chr1"]["gamma"] == pytest.approx(
+        1.0 * (100.0 / stepBP) * expectedSig0, rel=1e-4
+    )
+    out = run_rocco(cfg)
+    assert len(_load_bed_records(Path(out["outputFile"]))) == 3
 
     # explicit gamma multiplier paired with gammaMode="auto" scales proportionally
     scaledCfg = resolveConfig(
