@@ -1326,11 +1326,10 @@ def estimateLengthScaleFromTracks(
         )
 
     excludeForNorm = set(config.genomeParams.excludeForNorm)
-    scaleChroms = [c for c in chromTracks if c not in excludeForNorm]
-    if not scaleChroms:
-        scaleChroms = list(chromTracks)
+    primaryChroms = [c for c in chromTracks if c not in excludeForNorm]
+    fallbackChroms = [c for c in chromTracks if c in excludeForNorm]
 
-    if not scaleChroms or nSamples == 0:
+    if (not primaryChroms and not fallbackChroms) or nSamples == 0:
         return _summarizeCcountsLengthScale(
             None,
             intervalBP=step,
@@ -1341,45 +1340,68 @@ def estimateLengthScaleFromTracks(
             fallbackReason="no_tracks",
         )
 
-    runsByChrom: dict[str, list[tuple[int, int]]] = {}
-    maxRunBins = 0
-    sampleMinVec = np.full(nSamples, np.inf, dtype=np.float64)
-    sampleMaxVec = np.full(nSamples, -np.inf, dtype=np.float64)
-    sampleAllIntVec = np.ones(nSamples, dtype=bool)
-
-    for chrom in scaleChroms:
-        trackMat, blMaskVec = chromTracks[chrom]
-        if trackMat.ndim != 2 or trackMat.shape[0] != nSamples:
-            raise ValueError(
-                f"Track matrix for {chrom!r} must have shape ({nSamples}, nBins)"
+    def _collectTrackRuns(
+        chromList: Sequence[str],
+    ) -> tuple[
+        dict[str, list[tuple[int, int]]],
+        int,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]:
+        collectedRuns: dict[str, list[tuple[int, int]]] = {}
+        localMaxRun = 0
+        minVec = np.full(nSamples, np.inf, dtype=np.float64)
+        maxVec = np.full(nSamples, -np.inf, dtype=np.float64)
+        allIntVec = np.ones(nSamples, dtype=bool)
+        for chrom in chromList:
+            trackMat, blMaskVec = chromTracks[chrom]
+            if trackMat.ndim != 2 or trackMat.shape[0] != nSamples:
+                raise ValueError(
+                    f"Track matrix for {chrom!r} must have shape ({nSamples}, nBins)"
+                )
+            nBins = int(trackMat.shape[1])
+            if nBins == 0:
+                continue
+            validVec = (~np.asarray(blMaskVec, dtype=bool)) & np.all(
+                np.isfinite(trackMat), axis=0
             )
-        nBins = int(trackMat.shape[1])
-        if nBins == 0:
-            continue
-        validVec = (~np.asarray(blMaskVec, dtype=bool)) & np.all(
-            np.isfinite(trackMat), axis=0
-        )
-        if not np.any(validVec):
-            continue
+            if not np.any(validVec):
+                continue
 
-        paddedVec = np.empty(nBins + 2, dtype=np.int8)
-        paddedVec[0] = 0
-        paddedVec[1 : nBins + 1] = validVec
-        paddedVec[nBins + 1] = 0
-        edgesVec = np.diff(paddedVec)
-        runStartsVec = np.flatnonzero(edgesVec == 1)
-        runEndsVec = np.flatnonzero(edgesVec == -1)
-        runs = [(int(s), int(e)) for s, e in zip(runStartsVec, runEndsVec) if e > s]
-        if not runs:
-            continue
-        runsByChrom[chrom] = runs
-        maxRunBins = max(maxRunBins, max(e - s for s, e in runs))
+            validMat = np.asarray(trackMat[:, validVec], dtype=np.float64)
+            rowMinVec = np.min(validMat, axis=1)
+            rowMaxVec = np.max(validMat, axis=1)
+            # skip constant or all-zero contigs so flat tracks do not dilute block sampling or affine bounds
+            if not np.any((rowMaxVec - rowMinVec) > 1.0e-12):
+                continue
 
-        validMat = np.asarray(trackMat[:, validVec], dtype=np.float64)
-        sampleMinVec = np.minimum(sampleMinVec, np.min(validMat, axis=1))
-        sampleMaxVec = np.maximum(sampleMaxVec, np.max(validMat, axis=1))
-        sampleAllIntVec &= (sampleMinVec >= 0.0) & np.all(
-            validMat == np.rint(validMat), axis=1
+            paddedVec = np.empty(nBins + 2, dtype=np.int8)
+            paddedVec[0] = 0
+            paddedVec[1 : nBins + 1] = validVec
+            paddedVec[nBins + 1] = 0
+            edgesVec = np.diff(paddedVec)
+            runStartsVec = np.flatnonzero(edgesVec == 1)
+            runEndsVec = np.flatnonzero(edgesVec == -1)
+            runs = [(int(s), int(e)) for s, e in zip(runStartsVec, runEndsVec) if e > s]
+            if not runs:
+                continue
+            collectedRuns[chrom] = runs
+            localMaxRun = max(localMaxRun, max(e - s for s, e in runs))
+
+            minVec = np.minimum(minVec, rowMinVec)
+            maxVec = np.maximum(maxVec, rowMaxVec)
+            allIntVec &= (minVec >= 0.0) & np.all(
+                validMat == np.rint(validMat), axis=1
+            )
+        return collectedRuns, localMaxRun, minVec, maxVec, allIntVec
+
+    runsByChrom, maxRunBins, sampleMinVec, sampleMaxVec, sampleAllIntVec = (
+        _collectTrackRuns(primaryChroms)
+    )
+    if not runsByChrom and fallbackChroms:
+        runsByChrom, maxRunBins, sampleMinVec, sampleMaxVec, sampleAllIntVec = (
+            _collectTrackRuns(fallbackChroms)
         )
 
     gridChoice = _resolveLengthScaleGrid(

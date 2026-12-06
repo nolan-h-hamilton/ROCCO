@@ -28,9 +28,13 @@ from rocco.config import (
 )
 from rocco.dp import solve_chrom_exact
 from rocco.inference import (
-    estimateDawidSkeneBudget,
+    _DEFAULT_BUDGET_SUBSAMPLE,
+    _DEFAULT_MAX_BUDGET,
+    _DEFAULT_MIN_BUDGET,
     estimateGaussianEmpiricalNull,
+    finalizeChromosomeBudgets,
     score_loci_wls,
+    summarizeChromosomeNullScale,
 )
 from rocco.readtracks import (
     buildNormalization,
@@ -455,6 +459,14 @@ def _build_chrom_cache(
             )
 
         prescoredTracks: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        budgetSummaries: dict[str, dict[str, Any]] = {}
+        budgetMaxSubsample = _DEFAULT_BUDGET_SUBSAMPLE
+        if lowMemory:
+            # cap cached subsampled tracks near 128 MB across chromosomes while keeping 200k for small cohorts
+            perChromSub = 32_000_000 // max(
+                1, len(genomeCfg.chromosomes) * len(inputCfg.samples)
+            )
+            budgetMaxSubsample = max(32_768, min(_DEFAULT_BUDGET_SUBSAMPLE, perChromSub))
 
         for chromIndex, chrom in enumerate(genomeCfg.chromosomes):
             logger.info("Reading chromosome track: %s", chrom)
@@ -486,7 +498,6 @@ def _build_chrom_cache(
             if intervalBP <= 0:
                 raise ValueError(f"{chrom} bin width must be positive")
 
-            budgetMeta: dict[str, Any] | None = None
             if inputCfg.trackRole == "prescored":
                 if np.any(np.isinf(normMat)):
                     raise ValueError(f"{chrom} BEDGRAPH matrix contains infinite values")
@@ -511,13 +522,13 @@ def _build_chrom_cache(
                     prescoredTracks[chrom] = (normMat, blacklistMask)
                 else:
                     budgetValidMask = mappableMask & np.all(np.isfinite(normMat), axis=0)
-                    _, budgetMeta = estimateDawidSkeneBudget(
+                    budgetSummaries[chrom] = summarizeChromosomeNullScale(
                         normMat,
                         stepBP=intervalBP,
                         scaleBP=float(lengthScaleMeta["scaleBP"]),
                         validMask=budgetValidMask,
                         applyLog2p1=False,
-                        returnDetails=True,
+                        maxSubsample=budgetMaxSubsample,
                     )
                 prepMeta = {
                     "signalPreparation": "asProvided",
@@ -552,7 +563,7 @@ def _build_chrom_cache(
                     raise ValueError(f"{chrom} scores contain non-finite values")
                 scoreDetails.pop("centered_matrix", None)
                 if lengthScaleMeta is not None:
-                    _, budgetMeta = estimateDawidSkeneBudget(
+                    budgetSummaries[chrom] = summarizeChromosomeNullScale(
                         linearMat,
                         stepBP=intervalBP,
                         scaleBP=float(lengthScaleMeta["scaleBP"]),
@@ -561,7 +572,7 @@ def _build_chrom_cache(
                         priorVariance=scoreDetails["prior_variance"],
                         sampleScales=scoreDetails["sample_scales"],
                         deadReplicates=scoreDetails["dead_replicates"],
-                        returnDetails=True,
+                        maxSubsample=budgetMaxSubsample,
                     )
                 linearMat = None
                 prepMeta = {
@@ -592,8 +603,6 @@ def _build_chrom_cache(
                 ),
                 **prepMeta,
             }
-            if budgetMeta is not None:
-                cacheEntry["budgetMetadata"] = budgetMeta
 
             if retainSummitMean:
                 effectMeanVec = np.asarray(
@@ -657,16 +666,21 @@ def _build_chrom_cache(
                 budgetValidMask = data["mappableMask"] & np.all(
                     np.isfinite(prescoredMat), axis=0
                 )
-                _, bMeta = estimateDawidSkeneBudget(
+                budgetSummaries[chrom] = summarizeChromosomeNullScale(
                     prescoredMat,
                     stepBP=int(data["intervalBP"]),
                     scaleBP=float(lengthScaleMeta["scaleBP"]),
                     validMask=budgetValidMask,
                     applyLog2p1=False,
-                    returnDetails=True,
+                    maxSubsample=budgetMaxSubsample,
                 )
-                data["budgetMetadata"] = bMeta
             prescoredTracks.clear()
+
+        if budgetSummaries:
+            budgetMetaByChrom = finalizeChromosomeBudgets(budgetSummaries)
+            for chrom, bMeta in budgetMetaByChrom.items():
+                chrom_cache[chrom]["budgetMetadata"] = bMeta
+            budgetSummaries.clear()
 
     logger.info(
         "Length scale (%s, status=%s): scaleBP=%.1f, CI=(%s, %s), workingSpanBP=%.1f (%d bins)",
@@ -732,6 +746,13 @@ def _build_chrom_cache(
     return chrom_cache, normMeta
 
 
+def _isDegenerateChrom(chromData: Mapping[str, Any]) -> bool:
+    budgetMeta = chromData.get("budgetMetadata")
+    if not isinstance(budgetMeta, Mapping) or "budgetFraction" not in budgetMeta:
+        return False
+    return float(budgetMeta["budgetFraction"]) <= 0.0
+
+
 def _poolMappableScores(
     chromCache: Mapping[str, Mapping[str, Any]],
     scoreKey: str = "scores",
@@ -739,9 +760,15 @@ def _poolMappableScores(
     maxLoci: int = 500_000,
 ) -> np.ndarray:
     """Pool mappable chromosome scores with uniform striding up to `maxLoci`."""
+    activeChroms = [
+        chromData
+        for chromData in chromCache.values()
+        if not _isDegenerateChrom(chromData)
+    ]
+    poolChroms = activeChroms if activeChroms else list(chromCache.values())
     totalMappable = 0
     totalAll = 0
-    for chromData in chromCache.values():
+    for chromData in poolChroms:
         arrVec = chromData[scoreKey]
         totalAll += int(arrVec.size)
         mMask = chromData.get("mappableMask")
@@ -752,7 +779,7 @@ def _poolMappableScores(
     targetCount = totalMappable if useMappable else totalAll
     stride = max(1, targetCount // max(int(maxLoci), 1024))
     pooledPieces: list[np.ndarray] = []
-    for chromData in chromCache.values():
+    for chromData in poolChroms:
         arrVec = np.asarray(chromData[scoreKey], dtype=np.float64)
         mMask = chromData.get("mappableMask")
         selectedVec = (
@@ -825,12 +852,18 @@ def _resolve_budgets(
             weightVec[idx] = float(
                 bMeta.get("numValidLoci", bMeta.get("numLoci", 1))
             )
-    weightArg = weightVec if float(np.sum(weightVec)) > 0.0 else None
-    rawWeightedMean = (
-        float(np.average(rawBudgetsVec, weights=weightArg))
-        if rawBudgetsVec.size > 0
-        else 0.0
-    )
+    # exclude degenerate zero-budget contigs from genome-wide weighted means and explicit rescaling
+    activeMaskVec = rawBudgetsVec > 0.0
+    activeWeightVec = np.where(activeMaskVec, weightVec, 0.0)
+    activeWeightSum = float(np.sum(activeWeightVec))
+    if np.any(activeMaskVec):
+        rawWeightedMean = (
+            float(np.average(rawBudgetsVec, weights=activeWeightVec))
+            if activeWeightSum > 0.0
+            else float(np.mean(rawBudgetsVec[activeMaskVec]))
+        )
+    else:
+        rawWeightedMean = 0.0
 
     explicitBudget = cfg.get("budget")
     scale_chrom = float(cfg.get("scaleChromBudgets", 1.0))
@@ -841,10 +874,12 @@ def _resolve_budgets(
         else:
             rescale = 1.0
             useUniformExplicit = True
+        minCap = 0.0
         maxCap = 1.0
     else:
         rescale = 1.0
-        maxCap = 0.50
+        minCap = _DEFAULT_MIN_BUDGET
+        maxCap = _DEFAULT_MAX_BUDGET
 
     chrom_budgets = {}
     resolvedMappableVec = np.empty(len(chromKeys), dtype=np.float64)
@@ -852,22 +887,36 @@ def _resolve_budgets(
         budget_metadata = dict(chrom_cache[chrom]["budgetMetadata"])
         mappableFrac = float(mappableFracVec[idx])
         if useUniformExplicit:
-            mappableBudget = min(max(float(explicitBudget) * scale_chrom, 0.0), maxCap)
+            mappableBudget = min(max(float(explicitBudget) * scale_chrom, minCap), maxCap)
         else:
-            mappableBudget = min(
-                max(float(rawBudgetsVec[idx]) * rescale * scale_chrom, 0.0),
-                maxCap,
-            )
+            rawBudget = float(rawBudgetsVec[idx])
+            if rawBudget <= 0.0:
+                mappableBudget = 0.0
+            else:
+                mappableBudget = min(
+                    max(rawBudget * rescale * scale_chrom, minCap),
+                    maxCap,
+                )
         resolvedMappableVec[idx] = mappableBudget
         budget_metadata["resolvedMappableBudgetFraction"] = float(mappableBudget)
         budget_metadata["resolvedBudgetFraction"] = float(mappableBudget * mappableFrac)
         chrom_budgets[chrom] = budget_metadata
 
-    resolvedWeightedMean = (
-        float(np.average(resolvedMappableVec, weights=weightArg))
-        if resolvedMappableVec.size > 0
-        else 0.0
-    )
+    if useUniformExplicit:
+        weightArg = weightVec if float(np.sum(weightVec)) > 0.0 else None
+        resolvedWeightedMean = (
+            float(np.average(resolvedMappableVec, weights=weightArg))
+            if resolvedMappableVec.size > 0
+            else 0.0
+        )
+    elif np.any(activeMaskVec):
+        resolvedWeightedMean = (
+            float(np.average(resolvedMappableVec, weights=activeWeightVec))
+            if activeWeightSum > 0.0
+            else float(np.mean(resolvedMappableVec[activeMaskVec]))
+        )
+    else:
+        resolvedWeightedMean = 0.0
     resolution_metadata = {
         "budgetMethod": "dawid_skene_binomial",
         "manualSelectionPenalty": bool(manual_selection_penalty),

@@ -22,7 +22,10 @@ from .inference import (
     candidate_mask_from_wls,
     estimateDawidSkeneBudget,
     estimateGaussianEmpiricalNull,
+    finalizeChromosomeBudgets,
+    moderateChromosomeNullScales,
     score_loci_wls,
+    summarizeChromosomeNullScale,
 )
 from .readtracks import (
     buildNormalization,
@@ -73,8 +76,10 @@ __all__ = [
     "estimateGaussianEmpiricalNull",
     "estimateLengthScale",
     "estimateLengthScaleFromTracks",
+    "finalizeChromosomeBudgets",
     "loadConfig",
     "main",
+    "moderateChromosomeNullScales",
     "objective_value",
     "openCcountsReader",
     "raw_count_matrix",
@@ -90,6 +95,7 @@ __all__ = [
     "score_peaks_from_tracks",
     "solve_chrom_exact",
     "solve_penalized_chain",
+    "summarizeChromosomeNullScale",
 ]
 
 

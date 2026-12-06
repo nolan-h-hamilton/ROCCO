@@ -261,15 +261,28 @@ def _extractTrackMetadata(
             raise ValueError(
                 f"Prefix sum width ({prefixMat.shape[1]}) does not match nBins + 1 ({nBins + 1}) for {chrom}"
             )
+        mappableMaskRaw = track.get("mappableMask")
         blMaskRaw = track.get("blacklistMask")
-        if blMaskRaw is None:
-            blMaskVec = np.zeros(nBins, dtype=bool)
-        else:
+        if blMaskRaw is not None:
             blMaskVec = np.asarray(blMaskRaw, dtype=bool)
             if blMaskVec.shape != (nBins,):
                 raise ValueError(
                     f"blacklistMask length ({blMaskVec.size}) does not match nBins ({nBins}) for {chrom}"
                 )
+        else:
+            blMaskVec = None
+        if mappableMaskRaw is not None:
+            validMaskVec = np.asarray(mappableMaskRaw, dtype=bool)
+            if validMaskVec.shape != (nBins,):
+                raise ValueError(
+                    f"mappableMask length ({validMaskVec.size}) does not match nBins ({nBins}) for {chrom}"
+                )
+            if blMaskVec is not None:
+                validMaskVec = validMaskVec & (~blMaskVec)
+        elif blMaskVec is not None:
+            validMaskVec = ~blMaskVec
+        else:
+            validMaskVec = np.ones(nBins, dtype=bool)
         # restrict null sampling to full-width bins when chromosome length is not a multiple of step
         hasPartialEnd = (endBP - origin) < (nBins * step)
         nFullBins = nBins - 1 if (hasPartialEnd and nBins > 1) else nBins
@@ -277,11 +290,29 @@ def _extractTrackMetadata(
         # precompute sums for each gapless part of the chrom
         paddedVec = np.empty(nFullBins + 2, dtype=np.int8)
         paddedVec[0] = 0
-        paddedVec[1 : nFullBins + 1] = ~blMaskVec[:nFullBins]
+        paddedVec[1 : nFullBins + 1] = validMaskVec[:nFullBins]
         paddedVec[nFullBins + 1] = 0
         edgesVec = np.diff(paddedVec)
         runStartsVec = np.flatnonzero(edgesVec == 1).astype(np.int64, copy=False)
         runEndsVec = np.flatnonzero(edgesVec == -1).astype(np.int64, copy=False)
+
+        budgetMeta = track.get("budgetMetadata")
+        budgetDegenerate = (
+            isinstance(budgetMeta, Mapping)
+            and "budgetFraction" in budgetMeta
+            and float(budgetMeta["budgetFraction"]) <= 0.0
+        )
+        hasUnmaskedMass = bool(
+            runStartsVec.size > 0
+            and np.any(
+                (
+                    np.asarray(prefixMat[:, runEndsVec], dtype=np.float64)
+                    - np.asarray(prefixMat[:, runStartsVec], dtype=np.float64)
+                )
+                > 0.0
+            )
+        )
+        isDegenerate = bool(budgetDegenerate or not hasUnmaskedMass)
 
         resolved[str(chrom)] = {
             "origin": origin,
@@ -292,6 +323,7 @@ def _extractTrackMetadata(
             "prefixMat": prefixMat,
             "runStartsVec": runStartsVec,
             "runEndsVec": runEndsVec,
+            "isDegenerate": isDegenerate,
         }
     return resolved
 
@@ -315,6 +347,19 @@ def _fitEmpiricalNullsFromTracks(
     nullChroms = [c for c in analyzedChroms if c not in excludeSet]
     if not nullChroms:
         nullChroms = analyzedChroms
+    nonDegeneratePrimary = [
+        c for c in nullChroms if not bool(trackMeta[c].get("isDegenerate", False))
+    ]
+    if nonDegeneratePrimary:
+        nullChroms = nonDegeneratePrimary
+    else:
+        nonDegenerateAll = [
+            c
+            for c in analyzedChroms
+            if not bool(trackMeta[c].get("isDegenerate", False))
+        ]
+        if nonDegenerateAll:
+            nullChroms = nonDegenerateAll
 
     binSeedSeqs = np.random.SeedSequence(int(seed)).spawn(int(ecdfLengthsVec.size))
     ecdfDict: dict[int, EmpiricalNull] = {}

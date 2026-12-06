@@ -767,7 +767,9 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
             llOne = float(np.dot(histVec, lpSingle))
             llGain = (llMix - llOne) / nTot
             ests.append(0.0 if (llGain < 5.0e-4 or (p1 - p0) < 0.25) else pi1)
-        return float(np.clip(np.median(ests), 0.0, 0.50))
+        if not any(np.any(np.abs(dMat[a] - dMat[a, 0]) > 1.0e-12) for a in range(mAct)):
+            return 0.0
+        return float(np.clip(np.median(ests), 0.0025, 0.25))
 
     rng = np.random.default_rng(20261206)
 
@@ -877,7 +879,7 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
                 mat[:, s : s + 25] += rng.poisson(14.0, size=(4, 25))
         est = estimateDawidSkeneBudget(mat, stepBP=50, scaleBP=2000.0)
         estByDose.append(est)
-    assert estByDose[0] == 0.0
+    assert estByDose[0] == pytest.approx(0.0025)
     assert estByDose[0] < estByDose[1] < estByDose[2] < estByDose[3]
     for dose, est in zip(doses[1:], estByDose[1:]):
         assert dose / 1.5 <= est <= dose * 1.5
@@ -917,8 +919,11 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
 
     # high-multiplier sparse CPM/RPKM tracks match unit-count occupancy without zero-cliff inflation
     cpmBaseMat = rng.poisson(0.75, size=(3, 12_000)).astype(np.float64)
-    cpmNullEst = estimateDawidSkeneBudget(cpmBaseMat * 140.0, stepBP=100, scaleBP=1200.0)
-    assert cpmNullEst == 0.0
+    cpmNullEst, cpmNullMeta = estimateDawidSkeneBudget(
+        cpmBaseMat * 140.0, stepBP=100, scaleBP=1200.0, returnDetails=True
+    )
+    assert cpmNullEst == pytest.approx(0.0025)
+    assert float(np.median(cpmNullMeta["thresholdBudgets"])) == 0.0
     cpmPeakMat = cpmBaseMat.copy()
     for start in range(200, 11_600, 400):
         cpmPeakMat[:, start : start + 24] += rng.poisson(40.0, size=(3, 24))
@@ -941,10 +946,14 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
     assert broadMeta["smoothBins"] == 7
     assert 0.06 <= broadEst <= 0.13
 
-    # single-replicate artifacts (10% spikes in rep 0 only) produce zero consensus budget
+    # single-replicate artifacts fail the consensus mixture gate and floor to minBudget
     artMat = rng.poisson(1.5, size=(4, 25_000)).astype(np.float64) + rng.uniform(0.0, 0.2, size=(4, 25_000))
     artMat[0, :2500] += 30.0
-    assert estimateDawidSkeneBudget(artMat, stepBP=50, scaleBP=2000.0) == 0.0
+    artEst, artMeta = estimateDawidSkeneBudget(
+        artMat, stepBP=50, scaleBP=2000.0, returnDetails=True
+    )
+    assert float(np.median(artMeta["thresholdBudgets"])) == 0.0
+    assert artEst == pytest.approx(0.0025)
 
     # dead all-zero replicate in 4-rep cohort recovers true 5% consensus occupancy standalone and via GLS metadata
     deadMat = rng.poisson(1.5, size=(4, 20_000)).astype(np.float64) + rng.uniform(0.0, 0.2, size=(4, 20_000))
@@ -982,9 +991,13 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
     assert dead3Meta["numActiveReplicates"] == 3
     assert np.isfinite(dead3Est) and 0.02 <= dead3Est <= 0.09
 
-    # degenerate zero/constant/short-valid tracks and masked NaN handling
-    assert estimateDawidSkeneBudget(np.zeros((3, 4000)), stepBP=50, scaleBP=2000.0) == 0.0
-    assert estimateDawidSkeneBudget(np.full((3, 4000), 3.0), stepBP=50, scaleBP=2000.0) == 0.0
+    # degenerate zero/constant/short-valid tracks stay zero
+    for degMat in (
+        np.zeros((3, 4000)),
+        np.full((3, 4000), 3.0),
+        np.repeat(np.array([[0.0], [2.0], [5.0]]), 4000, axis=1),
+    ):
+        assert estimateDawidSkeneBudget(degMat, stepBP=50, scaleBP=2000.0) == 0.0
     tinyMask = np.zeros(200, dtype=bool)
     tinyMask[:10] = True
     assert estimateDawidSkeneBudget(np.ones((3, 200)), validMask=tinyMask) == 0.0
@@ -1008,7 +1021,7 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
     nanMask[100:120] = False
     nanMasked[0, 100:120] = np.nan
     maskedVal = estimateDawidSkeneBudget(nanMasked, validMask=nanMask, applyLog2p1=False)
-    assert np.isfinite(maskedVal) and maskedVal >= 0.0
+    assert np.isfinite(maskedVal) and 0.0025 <= maskedVal <= 0.25
     nanUnmasked = nanMasked.copy()
     nanUnmasked[0, 500] = np.nan
     with pytest.raises(ValueError, match="non-finite"):
@@ -1024,7 +1037,9 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
         {"zThresholds": ()},
         {"zThresholds": (0.0, 2.0)},
         {"zThresholds": (1.75, np.nan)},
+        {"minBudget": -0.01},
         {"maxBudget": 0.0},
+        {"minBudget": 0.30, "maxBudget": 0.25},
         {"validMask": np.ones(50, dtype=bool)},
         {"priorVariance": np.ones(50, dtype=np.float64)},
         {"priorVariance": np.full(100, -0.1, dtype=np.float64)},
@@ -1048,6 +1063,7 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
         (np.ones((3, 100)), None, act3Vec, np.ones((2, 2)), 50, 2000.0, 1),
         (np.ones((3, 100)), None, act3Vec, np.array([[1.0, np.nan, 1.0]]), 50, 2000.0, 1),
         (np.ones((3, 100)), None, act3Vec, np.ones((2, 3)), 0, 2000.0, 1),
+        (np.ones((3, 100)), None, act3Vec, np.ones((2, 3)), 50, 2000.0, 1, 1.0, 0.30, 0.25),
     ):
         with pytest.raises(ValueError):
             ROCCO_INFERENCE._budget.fitDawidSkeneThresholdsC(*badFitArgs)
@@ -1169,7 +1185,7 @@ def test_small_end_to_end_subset(test_setup, tmp_path):
         scaleBP=2000.0,
         returnDetails=True,
     )
-    assert 0.0 <= budget_fraction <= 0.50
+    assert 0.0025 <= budget_fraction <= 0.25
     assert budget_meta["budgetMethod"] == "dawid_skene_binomial"
     assert budget_meta["numValidLoci"] == 5000
     candidate_mask = candidate_mask_from_wls(details["z_scores"], tail_z=2.0)
@@ -1254,14 +1270,34 @@ def test_resolve_budgets_scaling_explicit_override_and_zero_preservation():
         },
     )
     assert meta["budgetMethod"] == "dawid_skene_binomial"
-    # exact zero stays zero while scaled values cap at half and scale by validFraction
+    # exact zero stays zero while scaled positive values clamp to [minBudget, maxBudget] and scale by validFraction
     assert budgets["chr1"]["resolvedMappableBudgetFraction"] == 0.0
     assert budgets["chr1"]["resolvedBudgetFraction"] == 0.0
     assert budgets["chr2"]["resolvedMappableBudgetFraction"] == pytest.approx(0.03)
     assert budgets["chr2"]["resolvedBudgetFraction"] == pytest.approx(0.03 * 0.75)
-    assert budgets["chr4"]["resolvedMappableBudgetFraction"] == pytest.approx(0.50)
+    assert budgets["chr4"]["resolvedMappableBudgetFraction"] == pytest.approx(0.25)
+    activeChroms = [
+        c for c in chrom_cache if chrom_cache[c]["budgetMetadata"]["budgetFraction"] > 0.0
+    ]
+    activeWeights = [chrom_cache[c]["budgetMetadata"]["numValidLoci"] for c in activeChroms]
+    assert meta["genomeWideMappableBudgetFraction"] == pytest.approx(
+        float(
+            np.average(
+                [budgets[c]["resolvedMappableBudgetFraction"] for c in activeChroms],
+                weights=activeWeights,
+            )
+        )
+    )
 
-    # explicit budget rescales proportionally by numValidLoci-weighted mean
+    # down-scaling floors positive chromosomes at minBudget while keeping exact zero at zero
+    budgetsDown, _ = ROCCO_IMPL._resolve_budgets(
+        chrom_cache, {"budget": None, "scaleChromBudgets": 0.05, "selectionPenalty": None}
+    )
+    assert budgetsDown["chr1"]["resolvedMappableBudgetFraction"] == 0.0
+    assert budgetsDown["chr2"]["resolvedMappableBudgetFraction"] == pytest.approx(0.0025)
+    assert budgetsDown["chr2"]["resolvedBudgetFraction"] == pytest.approx(0.0025 * 0.75)
+
+    # explicit budget rescales proportionally over active contigs without auto bounds
     targetBudget = 0.04
     budgetsExp, metaExp = ROCCO_IMPL._resolve_budgets(
         chrom_cache,
@@ -1271,16 +1307,44 @@ def test_resolve_budgets_scaling_explicit_override_and_zero_preservation():
             "selectionPenalty": None,
         },
     )
-    weights = [chrom_cache[c]["budgetMetadata"]["numValidLoci"] for c in chrom_cache]
     weightedMean = float(
         np.average(
-            [budgetsExp[c]["resolvedMappableBudgetFraction"] for c in chrom_cache],
-            weights=weights,
+            [budgetsExp[c]["resolvedMappableBudgetFraction"] for c in activeChroms],
+            weights=activeWeights,
         )
     )
     assert weightedMean == pytest.approx(targetBudget, rel=1.0e-5)
     assert budgetsExp["chr1"]["resolvedMappableBudgetFraction"] == 0.0
     assert metaExp["genomeWideMappableBudgetFraction"] == pytest.approx(targetBudget, rel=1.0e-5)
+    assert (
+        ROCCO_IMPL._resolve_budgets(
+            chrom_cache, {"budget": 0.001, "scaleChromBudgets": 1.0, "selectionPenalty": None}
+        )[0]["chr2"]["resolvedMappableBudgetFraction"]
+        < 0.0025
+    )
+    assert (
+        ROCCO_IMPL._resolve_budgets(
+            chrom_cache, {"budget": 0.35, "scaleChromBudgets": 1.0, "selectionPenalty": None}
+        )[0]["chr4"]["resolvedMappableBudgetFraction"]
+        > 0.25
+    )
+
+    # score pooling skips degenerate contigs unless all contigs are degenerate
+    activeEntry = {
+        "scores": np.arange(16, dtype=np.float64),
+        "mappableMask": np.ones(16, dtype=bool),
+        "budgetMetadata": {"budgetFraction": 0.05},
+    }
+    degEntry = {
+        "scores": np.zeros(32, dtype=np.float64),
+        "mappableMask": np.ones(32, dtype=bool),
+        "budgetMetadata": {"budgetFraction": 0.0},
+    }
+    assert np.array_equal(
+        ROCCO_IMPL._poolMappableScores({"chr1": activeEntry, "chrZero": degEntry}),
+        activeEntry["scores"],
+    )
+    assert ROCCO_IMPL._poolMappableScores({"chrZero": degEntry}).size == 32
 
     # explicit budget on all-zero Dawid-Skene cohort applies target uniformly
     zeroCache = {
@@ -3306,6 +3370,39 @@ def test_standalone_score_peaks_guards_and_unmasked_span_sampling(tmp_path):
     for null_dist in ecdf_map.values():
         assert float(np.max(null_dist.values)) == 0.0
 
+    # mappableMask gaps and degenerate contigs are excluded from ECDF null sampling
+    activeMat = np.full((1, n_bins), 4.0, dtype=np.float32)
+    mapMaskVec = np.ones(n_bins, dtype=bool)
+    mapMaskVec[50:120] = False
+    activeMat[:, ~mapMaskVec] = 0.0
+    decoyMeta = ROCCO_SCORES._extractTrackMetadata(
+        {
+            "chr1": {
+                "intervals": np.arange(n_bins, dtype=np.int64) * 100,
+                "rawMatrix": activeMat,
+                "mappableMask": mapMaskVec,
+                "budgetMetadata": {"budgetFraction": 0.05},
+            },
+            "chrEmpty": {
+                "intervals": np.arange(2000, dtype=np.int64) * 100,
+                "rawMatrix": np.zeros((1, 2000), dtype=np.float32),
+                "budgetMetadata": {"budgetFraction": 0.0},
+            },
+        }
+    )
+    ecdfValsVec = ROCCO_SCORES._fitEmpiricalNullsFromTracks(
+        np.array([300], dtype=np.int64),
+        decoyMeta,
+        np.array([1.0], dtype=np.float64),
+        excludeForNorm=(),
+        ecdfSamples=200,
+        rowScale=1000.0,
+        pc=1.0,
+        seed=99,
+    )[300].values
+    assert float(np.min(ecdfValsVec)) > 0.0
+    assert float(np.max(ecdfValsVec)) == pytest.approx(float(np.min(ecdfValsVec)))
+
 
 @pytest.mark.correctness
 def test_low_memory_spool_cleanup_on_exception(tmp_path, monkeypatch):
@@ -3561,8 +3658,9 @@ def test_dawid_skene_multi_chrom_density_calibration_and_pure_null_zero_calls(tm
     sparseBudget = chromBudgets["chrSparse"]["resolvedBudgetFraction"]
     denseBudget1 = chromBudgets["chrDense1"]["resolvedBudgetFraction"]
     denseBudget2 = chromBudgets["chrDense2"]["resolvedBudgetFraction"]
-    assert nullBudget == 0.0
-    assert 0.0 < sparseBudget < denseBudget1
+    assert float(np.median(chromCache["chrNull"]["budgetMetadata"]["thresholdBudgets"])) == 0.0
+    assert nullBudget == pytest.approx(0.0025)
+    assert nullBudget < sparseBudget < denseBudget1
     assert sparseBudget < denseBudget2
 
     out = run_rocco(cfg)
@@ -3776,16 +3874,16 @@ def test_ccounts_length_scale_tracks_narrow_vs_broad_features_and_override(
 
     # explicit lengthScaleBP bypasses ccounts estimation and feeds Dawid-Skene smoothing scaleBP
     seenScales = []
-    realBudget = ROCCO_IMPL.estimateDawidSkeneBudget
+    realBudgetSummary = ROCCO_IMPL.summarizeChromosomeNullScale
 
-    def spyBudget(trackMatrix, *args, **kwargs):
+    def spyBudgetSummary(trackMatrix, *args, **kwargs):
         seenScales.append(float(kwargs["scaleBP"]))
-        return realBudget(trackMatrix, *args, **kwargs)
+        return realBudgetSummary(trackMatrix, *args, **kwargs)
 
     def failEstimate(*args, **kwargs):
         raise AssertionError("Reader.estimateLengthScale should not run when lengthScaleBP is set")
 
-    monkeypatch.setattr(ROCCO_IMPL, "estimateDawidSkeneBudget", spyBudget)
+    monkeypatch.setattr(ROCCO_IMPL, "summarizeChromosomeNullScale", spyBudgetSummary)
     monkeypatch.setattr(ccounts.Reader, "estimateLengthScale", failEstimate)
 
     overrideCfg = resolveConfig(
@@ -3870,6 +3968,19 @@ def test_prescored_bedgraph_length_scale_affine_invariance_override_and_fallback
     assert rescaledMeta["workingSpanBP"] == pytest.approx(
         narrowMeta["workingSpanBP"], rel=1e-4
     )
+
+    # constant and all-zero contigs are ignored during length-scale block selection
+    withDegenerateMeta = ROCCO_READTRACKS.estimateLengthScaleFromTracks(
+        {
+            "chr1": (narrowMat, blMaskVec),
+            "chrZero": (np.zeros((3, nBins), dtype=np.float64), blMaskVec),
+            "chrConst": (np.full((3, nBins), 25.0, dtype=np.float64), blMaskVec),
+        },
+        binSizeBP=stepBP,
+        sampleIDs=("s1", "s2", "s3"),
+        config=cfg,
+    )
+    assert withDegenerateMeta["scaleBP"] == pytest.approx(narrowMeta["scaleBP"], rel=1e-12)
 
     # all-zero and tiny unmasked tracks fall back without failing
     zeroMeta = ROCCO_READTRACKS.estimateLengthScaleFromTracks(
@@ -4029,7 +4140,8 @@ def test_length_scale_runs_before_track_loop_without_retaining_norm_matrices(
 
     realLS = ROCCO_IMPL.estimateLengthScale
     realRead = ROCCO_IMPL.readChromosomeTrack
-    realBud = ROCCO_IMPL.estimateDawidSkeneBudget
+    realSummary = ROCCO_IMPL.summarizeChromosomeNullScale
+    realFinalize = ROCCO_IMPL.finalizeChromosomeBudgets
 
     for lowMem, expectedDtype in ((False, np.float64), (True, np.float32)):
         events = []
@@ -4043,14 +4155,19 @@ def test_length_scale_runs_before_track_loop_without_retaining_norm_matrices(
             events.append(f"read:{chrom}")
             return realRead(reader, norm, chrom, *args, **kwargs)
 
-        def spyBud(trackMatrix, *args, **kwargs):
-            events.append("budget")
+        def spySummary(trackMatrix, *args, **kwargs):
+            events.append("budgetSummary")
             seenDtypes.append(np.asarray(trackMatrix).dtype)
-            return realBud(trackMatrix, *args, **kwargs)
+            return realSummary(trackMatrix, *args, **kwargs)
+
+        def spyFinalize(*args, **kwargs):
+            events.append("budgetFinalize")
+            return realFinalize(*args, **kwargs)
 
         monkeypatch.setattr(ROCCO_IMPL, "estimateLengthScale", spyLS)
         monkeypatch.setattr(ROCCO_IMPL, "readChromosomeTrack", spyRead)
-        monkeypatch.setattr(ROCCO_IMPL, "estimateDawidSkeneBudget", spyBud)
+        monkeypatch.setattr(ROCCO_IMPL, "summarizeChromosomeNullScale", spySummary)
+        monkeypatch.setattr(ROCCO_IMPL, "finalizeChromosomeBudgets", spyFinalize)
 
         cfg = resolveConfig(
             {
@@ -4073,9 +4190,10 @@ def test_length_scale_runs_before_track_loop_without_retaining_norm_matrices(
         assert events == [
             "estimateLengthScale",
             "read:chr1",
-            "budget",
+            "budgetSummary",
             "read:chr2",
-            "budget",
+            "budgetSummary",
+            "budgetFinalize",
         ]
         assert seenDtypes == [expectedDtype, expectedDtype]
         for chrom in ("chr1", "chr2"):
@@ -4151,3 +4269,387 @@ def test_length_scale_runs_before_track_loop_without_retaining_norm_matrices(
     assert resMasked["lengthScale"]["status"] == "estimated"
     assert not resMasked["lengthScale"]["usedFallback"]
     assert resMasked["chromosomes"] == ["chrX"]
+
+
+@pytest.mark.correctness
+def test_cython_subsampled_pass2_and_folded_spatial_blocks_parity():
+    rng = np.random.default_rng(202612061)
+
+    # exact parity between subsampled pass 2 and full pass 2 whenever nValid <= maxSubsample (stride == 1)
+    for applyLog, sparse in ((True, False), (True, True), (False, False)):
+        n = 16_000
+        if applyLog and not sparse:
+            mat = rng.poisson(2.0, size=(4, n)).astype(np.float64) + rng.uniform(0.0, 0.25, size=(4, n))
+            for start in range(200, n - 200, 500):
+                mat[:, start : start + 25] += rng.poisson(14.0, size=(4, 25))
+        elif applyLog and sparse:
+            mat = np.zeros((4, n), dtype=np.float64)
+            for rep in range(4):
+                nz = rng.random(n) < 0.14
+                mat[rep, nz] = rng.exponential(1.2, size=int(np.count_nonzero(nz)))
+            for start in range(300, n - 300, 600):
+                mat[:, start : start + 20] += rng.gamma(4.0, 2.5, size=(4, 20))
+        else:
+            mat = rng.normal(-0.4, 0.5, size=(4, n))
+            for start in range(200, n - 200, 500):
+                mat[:, start : start + 25] += 3.8
+
+        exactBud, exactMeta = estimateDawidSkeneBudget(
+            mat,
+            stepBP=50,
+            scaleBP=2500.0,
+            applyLog2p1=applyLog,
+            returnDetails=True,
+        )
+        summ = summarizeChromosomeNullScale(
+            mat,
+            stepBP=50,
+            scaleBP=2500.0,
+            applyLog2p1=applyLog,
+            maxSubsample=200_000,
+        )
+        fin = finalizeChromosomeBudgets({"chr1": summ})["chr1"]
+        assert fin["ebModerationApplied"] is False
+        assert fin["budgetFraction"] == pytest.approx(exactBud, abs=1.0e-6)
+        assert fin["thresholdBudgets"] == pytest.approx(exactMeta["thresholdBudgets"], abs=1.0e-6)
+        assert fin["replicateNullSds"] == pytest.approx(exactMeta["replicateNullSds"], rel=1.0e-12)
+
+    # strided subsampling (stride > 1) stays close to full-resolution pass 2
+    nLong = 80_000
+    longMat = rng.poisson(2.0, size=(4, nLong)).astype(np.float64) + rng.uniform(0.0, 0.2, size=(4, nLong))
+    for start in range(200, nLong - 200, 500):
+        longMat[:, start : start + 25] += rng.poisson(15.0, size=(4, 25))
+    exactLong = estimateDawidSkeneBudget(longMat, stepBP=50, scaleBP=2000.0)
+    summLong = summarizeChromosomeNullScale(
+        longMat,
+        stepBP=50,
+        scaleBP=2000.0,
+        maxSubsample=10_000,
+    )
+    assert summLong["smoothedSubMat"].dtype == np.float32
+    assert summLong["smoothedSubMat"].shape[0] == 4
+    assert 9_000 <= summLong["smoothedSubMat"].shape[1] <= 12_000
+    subLong = finalizeChromosomeBudgets({"chr1": summLong})["chr1"]["budgetFraction"]
+    assert abs(subLong - exactLong) < 0.006
+
+    # folded 8-block spatial SE separates spatially uniform from block-heterogeneous background noise
+    nSp = 32_000
+    unifMat = rng.normal(0.0, 1.0, size=(4, nSp))
+    hetMat = np.empty((4, nSp), dtype=np.float64)
+    blockLen = nSp // 8
+    for b in range(8):
+        sd = 0.55 if (b % 2 == 0) else 2.1
+        hetMat[:, b * blockLen : (b + 1) * blockLen] = rng.normal(0.0, sd, size=(4, blockLen))
+    unifSumm = summarizeChromosomeNullScale(unifMat, stepBP=50, scaleBP=1500.0, applyLog2p1=False)
+    hetSumm = summarizeChromosomeNullScale(hetMat, stepBP=50, scaleBP=1500.0, applyLog2p1=False)
+    unifSpSe = float(np.sqrt(np.mean(unifSumm["spatialSeVec"] ** 2)))
+    hetSpSe = float(np.sqrt(np.mean(hetSumm["spatialSeVec"] ** 2)))
+    assert unifSpSe < 0.03
+    assert hetSpSe > 0.15
+    assert hetSpSe > 5.0 * unifSpSe
+
+    # direct Cython validation guards on fitDawidSkeneFromSubsampledC and nSpatialBlocks
+    goodSubMat = np.zeros((3, 64), dtype=np.float32)
+    goodThreshMat = np.ones((2, 3), dtype=np.float64)
+    for badArgs in (
+        (np.zeros((2, 64), dtype=np.float32), np.ones((2, 2)), 64, 64, 2, 1, 1),
+        (goodSubMat, np.ones((2, 2)), 64, 64, 3, 1, 1),
+        (goodSubMat, goodThreshMat, 0, 0, 3, 1, 1),
+        (goodSubMat, goodThreshMat, 64, 70, 3, 1, 1),
+        (goodSubMat, goodThreshMat, 64, 64, 2, 1, 1),
+        (np.array([[np.nan] * 64, [0.0] * 64, [0.0] * 64], dtype=np.float32), goodThreshMat, 64, 64, 3, 1, 1),
+    ):
+        with pytest.raises(ValueError):
+            ROCCO_INFERENCE._budget.fitDawidSkeneFromSubsampledC(*badArgs)
+    with pytest.raises(ValueError):
+        ROCCO_INFERENCE._budget.summarizeDawidSkeneNullC(
+            np.ones((3, 100)), None, np.arange(3, dtype=np.int64), 50, 2000.0, 1, nSpatialBlocks=-1
+        )
+    with pytest.raises(ValueError):
+        summarizeChromosomeNullScale(np.ones((3, 100)), nSpatialBlocks=1)
+    with pytest.raises(ValueError):
+        summarizeChromosomeNullScale(np.ones((3, 100)), maxSubsample=512)
+
+
+@pytest.mark.correctness
+def test_heavy_tail_quadrature_matches_numerical_integration_across_regimes():
+    from scipy import integrate, stats
+
+    cases = (
+        (0.08, 0.04, 0.05),
+        (0.0, 0.05, 1.0e-4),
+        (0.02, 0.05, 1.0e-4),
+        (0.50, 0.02, 1.0e-4),
+        (0.40, 0.03, 0.02),
+        (0.10, 0.002, 0.50),
+        (1.50, 0.01, 0.005),
+    )
+    for dVal, seVal, tau in cases:
+        est = ROCCO_INFERENCE._studentTPriorPosteriorMean(dVal, seVal, tau, priorDf=1.0)
+        pts = sorted(
+            {
+                -1.0e5 * tau,
+                -50.0 * tau,
+                0.0,
+                50.0 * tau,
+                1.0e5 * tau,
+                dVal - 12.0 * seVal,
+                dVal,
+                dVal + 12.0 * seVal,
+            }
+        )
+        den = sum(
+            integrate.quad(
+                lambda x: stats.norm.pdf(dVal, x, seVal) * stats.t.pdf(x, 1.0, 0.0, tau),
+                a,
+                b,
+                limit=200,
+            )[0]
+            for a, b in zip(pts[:-1], pts[1:])
+        )
+        num = sum(
+            integrate.quad(
+                lambda x: x * stats.norm.pdf(dVal, x, seVal) * stats.t.pdf(x, 1.0, 0.0, tau),
+                a,
+                b,
+                limit=200,
+            )[0]
+            for a, b in zip(pts[:-1], pts[1:])
+        )
+        exact = num / den
+        assert est == pytest.approx(exact, abs=1.0e-5)
+
+    # null zero-shift vector drives tau to grid floor while high-dispersion vector recovers large tau
+    tauNull = ROCCO_INFERENCE._fitHeavyTailPriorScale(
+        np.zeros(12, dtype=np.float64), np.full(12, 0.05, dtype=np.float64), priorDf=1.0
+    )
+    tauSpread = ROCCO_INFERENCE._fitHeavyTailPriorScale(
+        np.linspace(-0.35, 0.35, 12, dtype=np.float64),
+        np.full(12, 0.01, dtype=np.float64),
+        priorDf=1.0,
+    )
+    assert tauNull <= 1.0e-3
+    assert 0.12 <= tauSpread <= 0.40
+
+
+@pytest.mark.correctness
+def test_heavy_tail_eb_null_scale_moderation_shrinkage_outliers_and_invariance():
+    import warnings
+
+    rng = np.random.default_rng(202612062)
+    nBins = 24_000
+    summaries = {}
+    for i in range(8):
+        mat = rng.normal(0.0, 1.0, size=(4, nBins))
+        for start in range(200, nBins - 200, 600):
+            mat[:, start : start + 24] += 5.5
+        summaries[f"chrBase{i}"] = summarizeChromosomeNullScale(
+            mat, stepBP=50, scaleBP=1500.0, applyLog2p1=False
+        )
+
+    # noisy single-replicate scale inflation produces large repSE and shrinks strongly toward genome-wide baseline
+    noisyMat = rng.normal(0.0, 1.0, size=(4, nBins))
+    noisyMat[0] *= 3.5
+    for start in range(200, nBins - 200, 600):
+        noisyMat[:, start : start + 24] += 5.5
+    summaries["chrNoisyRep"] = summarizeChromosomeNullScale(
+        noisyMat, stepBP=50, scaleBP=1500.0, applyLog2p1=False
+    )
+
+    # consistent whole-chromosome background shift across all replicates and blocks has tiny combSE and survives Cauchy prior
+    shiftMat = rng.normal(0.0, 1.85, size=(4, nBins))
+    for start in range(200, nBins - 200, 600):
+        shiftMat[:, start : start + 24] += 10.0
+    summaries["chrRealShift"] = summarizeChromosomeNullScale(
+        shiftMat, stepBP=50, scaleBP=1500.0, applyLog2p1=False
+    )
+
+    ebFit = moderateChromosomeNullScales(summaries)
+    assert ebFit["moderationApplied"] is True
+    noisyRes = ebFit["perChrom"]["chrNoisyRep"]
+    shiftRes = ebFit["perChrom"]["chrRealShift"]
+    assert noisyRes["repSE"] > 0.20
+    assert abs(noisyRes["dHat"]) < 0.35 * abs(noisyRes["dBar"])
+    assert shiftRes["combSE"] < 0.04
+    assert shiftRes["dBar"] > 0.50
+    assert shiftRes["dHat"] > 0.80 * shiftRes["dBar"]
+
+    baseBudgets = finalizeChromosomeBudgets(summaries)
+
+    # degenerate zero, constant, and tiny-valid contigs stay zero and leave active chromosomes bit-for-bit identical
+    withDeg = dict(summaries)
+    withDeg["chrZero"] = summarizeChromosomeNullScale(
+        np.zeros((4, 8000)), stepBP=50, scaleBP=1500.0, applyLog2p1=False
+    )
+    withDeg["chrConst"] = summarizeChromosomeNullScale(
+        np.full((4, 8000), 2.5), stepBP=50, scaleBP=1500.0, applyLog2p1=False
+    )
+    tinyMask = np.zeros(200, dtype=bool)
+    tinyMask[:8] = True
+    withDeg["chrTiny"] = summarizeChromosomeNullScale(
+        np.ones((4, 200)), stepBP=50, scaleBP=1500.0, validMask=tinyMask, applyLog2p1=False
+    )
+    degBudgets = finalizeChromosomeBudgets(withDeg)
+    for chrom in summaries:
+        assert degBudgets[chrom]["budgetFraction"] == baseBudgets[chrom]["budgetFraction"]
+        assert degBudgets[chrom]["ebNullScaleTau"] == baseBudgets[chrom]["ebNullScaleTau"]
+        assert degBudgets[chrom]["replicateNullSds"] == baseBudgets[chrom]["replicateNullSds"]
+    for degChrom in ("chrZero", "chrConst", "chrTiny"):
+        assert degBudgets[degChrom]["budgetFraction"] == 0.0
+
+    # heterogeneous dead replicates plus a globally dead replicate emit no nanmedian RuntimeWarning
+    deadSummaries = {}
+    for i, chrom in enumerate(("chrA", "chrB", "chrC", "chrD")):
+        mat = rng.poisson(1.5, size=(5, 20_000)).astype(np.float64) + rng.uniform(0.0, 0.2, size=(5, 20_000))
+        for start in range(200, 19_500, 500 + 150 * i):
+            mat[:, start : start + 25] += rng.poisson(14.0, size=(5, 25))
+        deadVec = np.zeros(5, dtype=bool)
+        # rep 4 is dead on every chromosome while rep 0 is dead only on chrA
+        mat[4, :] = 0.0
+        deadVec[4] = True
+        if i == 0:
+            mat[0, :] = 0.0
+            deadVec[0] = True
+        deadSummaries[chrom] = summarizeChromosomeNullScale(
+            mat, stepBP=50, scaleBP=2000.0, deadReplicates=deadVec
+        )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        deadOut = finalizeChromosomeBudgets(deadSummaries)
+    runtimeWarns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert runtimeWarns == []
+    assert deadOut["chrA"]["numActiveReplicates"] == 3
+    assert deadOut["chrB"]["numActiveReplicates"] == 4
+    assert deadOut["chrA"]["budgetFraction"] > deadOut["chrD"]["budgetFraction"]
+
+    for badDf in (0.0, -1.0, np.nan, True):
+        with pytest.raises(ValueError):
+            moderateChromosomeNullScales(summaries, priorDf=badDf)
+        with pytest.raises(ValueError):
+            finalizeChromosomeBudgets(summaries, priorDf=badDf)
+
+
+@pytest.mark.correctness
+def test_run_rocco_multi_chrom_eb_budget_low_memory_and_prescored_bedgraph(tmp_path):
+    rng = np.random.default_rng(202612063)
+    chromSizes = {
+        "chrLow": 120_000,
+        "chrMid": 120_000,
+        "chrHigh": 120_000,
+        "chrEmpty": 120_000,
+    }
+    sizesFile = tmp_path / "eb_multi.sizes"
+    sizesFile.write_text(
+        "".join(f"{c}\t{sz}\n" for c, sz in chromSizes.items()),
+        encoding="utf-8",
+    )
+
+    centersByChrom = {
+        "chrLow": (35_000, 85_000),
+        "chrMid": (20_000, 45_000, 70_000, 95_000),
+        "chrHigh": (15_000, 30_000, 45_000, 60_000, 75_000, 90_000, 105_000),
+        "chrEmpty": (),
+    }
+    bamPaths = []
+    for rep in range(3):
+        fragsByChrom = {}
+        for chrom, centers in centersByChrom.items():
+            if chrom == "chrEmpty":
+                fragsByChrom[chrom] = []
+                continue
+            frags = []
+            for pos in range(0, 119_800, 200):
+                for _ in range(int(rng.poisson(1.4))):
+                    frags.append((pos + int(rng.integers(0, 140)), 150, 60, 0))
+            for center in centers:
+                for _ in range(320):
+                    frags.append((int(center + rng.normal(0.0, 120.0)) - 75, 150, 60, 0))
+            fragsByChrom[chrom] = frags
+        bp = tmp_path / f"eb_{rep}.bam"
+        _write_paired_bam(bp, chromSizes, fragsByChrom)
+        bamPaths.append(str(bp))
+
+    budgetsByMem = {}
+    callsByMem = {}
+    for lowMem in (False, True):
+        cfg = resolveConfig(
+            {
+                "genomeParams": {
+                    "chromSizesFile": str(sizesFile),
+                    "useBlacklist": False,
+                    "excludeForNorm": [],
+                },
+                "inputParams": {"bamFiles": bamPaths},
+                "countingParams": {
+                    "intervalSizeBP": 100,
+                    "normMethod": "RPGC",
+                    "lowMemory": lowMem,
+                },
+                "peakParams": {"lengthScaleBP": 1000},
+                "outputParams": {"outputFile": str(tmp_path / f"eb_out_{lowMem}.bed")},
+            }
+        )
+        chromCache, _ = ROCCO_IMPL._build_chrom_cache(cfg)
+        chromBudgets, _ = ROCCO_IMPL._resolve_budgets(chromCache, cfg)
+        budgetsByMem[lowMem] = chromBudgets
+        res = run_rocco(cfg)
+        callsByMem[lowMem] = _load_bed_records(Path(res["outputFile"]))
+
+    for lowMem, cb in budgetsByMem.items():
+        assert "chrEmpty" not in cb or cb["chrEmpty"]["budgetFraction"] == 0.0
+        for chrom in ("chrLow", "chrMid", "chrHigh"):
+            bm = cb[chrom]
+            assert bm["ebModerationApplied"] is True
+            assert np.isfinite(bm["ebNullScaleTau"]) and bm["ebNullScaleTau"] >= 0.0
+            assert np.isfinite(bm["ebSpatialSe"]) and np.isfinite(bm["ebCombinedSe"])
+            assert len(bm["rawReplicateNullSds"]) == 3
+        assert (
+            cb["chrLow"]["budgetFraction"]
+            < cb["chrMid"]["budgetFraction"]
+            < cb["chrHigh"]["budgetFraction"]
+        )
+
+    for chrom in ("chrLow", "chrMid", "chrHigh"):
+        assert budgetsByMem[True][chrom]["budgetFraction"] == pytest.approx(
+            budgetsByMem[False][chrom]["budgetFraction"],
+            abs=1.0e-3,
+        )
+    assert len(callsByMem[True]) == len(callsByMem[False]) and len(callsByMem[False]) >= 10
+
+    # prescored BEDGRAPH runs through EB moderation on both deferred auto length-scale and explicit lengthScaleBP paths
+    stepBP = 100
+    nBins = 800
+    bgSizes = tmp_path / "eb_bg.sizes"
+    bgSizes.write_text(f"chrA\t{nBins * stepBP}\nchrB\t{nBins * stepBP}\n", encoding="utf-8")
+    idxVec = np.arange(nBins, dtype=np.float64)
+    bgPaths = []
+    for rep in range(3):
+        bgPath = tmp_path / f"eb_{rep}.bedgraph"
+        with bgPath.open("w", encoding="utf-8") as fh:
+            for chrom, centers in (("chrA", (200, 600)), ("chrB", (120, 260, 400, 540, 680))):
+                vec = rng.normal(-0.5, 0.35, size=nBins)
+                for ctr in centers:
+                    vec += 4.5 * np.exp(-0.5 * ((idxVec - ctr) / 5.0) ** 2)
+                for i in range(nBins):
+                    fh.write(f"{chrom}\t{i * stepBP}\t{(i + 1) * stepBP}\t{vec[i]:.4f}\n")
+        bgPaths.append(str(bgPath))
+
+    for tag, peakExtra in (
+        ("deferred_ls", {"lengthScaleOptions": {"blockCount": 32}}),
+        ("explicit_ls", {"lengthScaleBP": 1200}),
+    ):
+        bgCfg = resolveConfig(
+            {
+                "genomeParams": {"chromSizesFile": str(bgSizes), "useBlacklist": False},
+                "inputParams": {"files": bgPaths},
+                "countingParams": {"intervalSizeBP": stepBP, "normMethod": "NONE"},
+                "peakParams": peakExtra,
+                "outputParams": {"outputFile": str(tmp_path / f"eb_bg_{tag}.bed")},
+            }
+        )
+        bgCache, _ = ROCCO_IMPL._build_chrom_cache(bgCfg)
+        cb, _ = ROCCO_IMPL._resolve_budgets(bgCache, bgCfg)
+        assert cb["chrA"]["ebModerationApplied"] is True
+        assert cb["chrB"]["ebModerationApplied"] is True
+        assert cb["chrB"]["budgetFraction"] > cb["chrA"]["budgetFraction"]
+
