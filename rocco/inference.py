@@ -17,7 +17,7 @@ from scipy import stats
 from . import _budget, _chain_dp, _gls
 
 logger = logging.getLogger(__name__)
-_CENTERING_WINDOW_BP = 400_000
+_CENTERING_WINDOW_BP = 500_000
 _TINY = float(np.finfo(np.float64).tiny)
 _DEFAULT_DAWID_SKENE_Z_THRESHOLDS: tuple[float, ...] = (1.75, 2.25, 2.75)
 

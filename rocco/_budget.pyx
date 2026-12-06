@@ -13,6 +13,7 @@ import numpy as np
 cdef double _NORM_PPF_875 = 1.1503493803760079
 cdef double _SOLO_TAIL_Z = 2.25
 cdef double _SOLO_TAIL_ALPHA = 0.0122244726550447
+cdef int _TILE_BASELINE_WINDOW_BP = 500000
 
 
 cdef inline double _logAddExpC(double logA, double logB) noexcept nogil:
@@ -295,6 +296,30 @@ cdef int _loadRowF32C(
     return 0
 
 
+cdef int _resolveTileSmoothWindowC(
+    int tileBins,
+    int stepBP,
+    Py_ssize_t numTiles,
+) noexcept nogil:
+    cdef double tileBP = <double>tileBins * <double>stepBP
+    cdef double rawTiles
+    cdef int targetTiles
+
+    if numTiles <= 1:
+        return 1
+    if tileBP < 1.0:
+        tileBP = 1.0
+    rawTiles = floor((<double>_TILE_BASELINE_WINDOW_BP / tileBP) + 0.5)
+    targetTiles = 1 if rawTiles < 1.0 else <int>rawTiles
+    if (targetTiles & 1) == 0:
+        targetTiles += 1
+    if targetTiles > numTiles:
+        targetTiles = <int>(numTiles if (numTiles & 1) == 1 else numTiles - 1)
+    if targetTiles < 1:
+        targetTiles = 1
+    return targetTiles
+
+
 cdef void _tileMedianCenterRowC(
     double *rowPtr,
     const unsigned char *validMaskPtr,
@@ -303,6 +328,7 @@ cdef void _tileMedianCenterRowC(
     int tileBins,
     Py_ssize_t numTiles,
     int minValidPerTile,
+    int smoothTileWindow,
     double *tileBufPtr,
     double *tileValsPtr,
     unsigned char *tileValidPtr,
@@ -315,7 +341,6 @@ cdef void _tileMedianCenterRowC(
     cdef Py_ssize_t tileValidCount, numValidTiles = 0
     cdef Py_ssize_t firstValidTileIdx = -1, lastValidTileIdx = -1
     cdef Py_ssize_t prevValidTileIdx, tileSpan, stepIdx, leftTileIdx
-    cdef int smoothWindow
     cdef double globalMedian, prevTileVal, currTileVal, invTileSpan
     cdef double invTileBins, tilePos, tileFrac, baselineVal, binVal
 
@@ -375,11 +400,8 @@ cdef void _tileMedianCenterRowC(
     for tileIdx in range(lastValidTileIdx + 1, numTiles):
         interpTilesPtr[tileIdx] = tileValsPtr[lastValidTileIdx]
 
-    smoothWindow = <int>(numTiles if (numTiles & 1) == 1 else (numTiles - 1 if numTiles > 1 else 1))
-    if smoothWindow > 41:
-        smoothWindow = 41
-    if smoothWindow >= 3:
-        _rollingMedianNearestC(interpTilesPtr, smoothTilesPtr, numTiles, smoothWindow, windowBufPtr)
+    if smoothTileWindow >= 3:
+        _rollingMedianNearestC(interpTilesPtr, smoothTilesPtr, numTiles, smoothTileWindow, windowBufPtr)
     else:
         for tileIdx in range(numTiles):
             smoothTilesPtr[tileIdx] = interpTilesPtr[tileIdx]
@@ -760,6 +782,7 @@ def summarizeDawidSkeneNullC(
     cdef Py_ssize_t numTiles = (numLoci + tileBins - 1) // tileBins
     cdef int halfTileBins = (tileBins + 1) >> 1
     cdef int minValidPerTile = 16 if halfTileBins >= 16 else halfTileBins
+    cdef int smoothTileWindow = _resolveTileSmoothWindowC(tileBins, stepBP, numTiles)
 
     rowVec = np.empty(numLoci, dtype=np.float64)
     scratchVec = np.empty(numValidLoci, dtype=np.float64)
@@ -768,7 +791,7 @@ def summarizeDawidSkeneNullC(
     tileValidVec = np.empty(numTiles, dtype=np.uint8)
     interpTilesVec = np.empty(numTiles, dtype=np.float64)
     smoothTilesVec = np.empty(numTiles, dtype=np.float64)
-    windowBufVec = np.empty(41, dtype=np.float64)
+    windowBufVec = np.empty(smoothTileWindow, dtype=np.float64)
 
     meanSmSubVec = np.zeros(numSubLoci, dtype=np.float64)
     empCrossVarSubVec = np.zeros(numSubLoci, dtype=np.float64)
@@ -827,7 +850,7 @@ def summarizeDawidSkeneNullC(
 
             _tileMedianCenterRowC(
                 &rowView[0], &validMaskU8View[0], numLoci, numValidLoci,
-                tileBins, numTiles, minValidPerTile,
+                tileBins, numTiles, minValidPerTile, smoothTileWindow,
                 &tileBufView[0], &tileValsView[0], &tileValidView[0],
                 &interpTilesView[0], &smoothTilesView[0], &windowBufView[0],
                 &scratchView[0],
@@ -1036,6 +1059,7 @@ def fitDawidSkeneThresholdsC(
     cdef Py_ssize_t numTiles = (numLoci + tileBins - 1) // tileBins
     cdef int halfTileBins = (tileBins + 1) >> 1
     cdef int minValidPerTile = 16 if halfTileBins >= 16 else halfTileBins
+    cdef int smoothTileWindow = _resolveTileSmoothWindowC(tileBins, stepBP, numTiles)
     cdef int useU8Counts = 1 if numActiveReps <= 255 else 0
 
     rowVec = np.empty(numLoci, dtype=np.float64)
@@ -1045,7 +1069,7 @@ def fitDawidSkeneThresholdsC(
     tileValidVec = np.empty(numTiles, dtype=np.uint8)
     interpTilesVec = np.empty(numTiles, dtype=np.float64)
     smoothTilesVec = np.empty(numTiles, dtype=np.float64)
-    windowBufVec = np.empty(41, dtype=np.float64)
+    windowBufVec = np.empty(smoothTileWindow, dtype=np.float64)
     countHistVec = np.empty(numActiveReps + 1, dtype=np.float64)
     logFactVec = np.empty(numActiveReps + 1, dtype=np.float64)
     logCombVec = np.empty(numActiveReps + 1, dtype=np.float64)
@@ -1092,7 +1116,7 @@ def fitDawidSkeneThresholdsC(
 
             _tileMedianCenterRowC(
                 &rowView[0], &validMaskU8View[0], numLoci, numValidLoci,
-                tileBins, numTiles, minValidPerTile,
+                tileBins, numTiles, minValidPerTile, smoothTileWindow,
                 &tileBufView[0], &tileValsView[0], &tileValidView[0],
                 &interpTilesView[0], &smoothTilesView[0], &windowBufView[0],
                 &scratchView[0],

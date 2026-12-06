@@ -277,7 +277,7 @@ def test_score_loci_wls_log_scales_input():
     assert details["input_scale"] == "log2p1"
     assert details["centeringMethod"] == "rollingMedian"
     assert np.allclose(details["mean"], np.array([-1.0, 0.0, 2.0]))
-    assert details["centeringWindowBP"] == 400_000
+    assert details["centeringWindowBP"] == 500_000
     assert details["centeringWindowBins"] == 3
     expectedZ = details["mean"] / (details["standard_error"] + 1.0)
     assert np.allclose(details["z_scores"], expectedZ)
@@ -464,8 +464,8 @@ def test_rolling_median_baseline_exact_parity_and_ties(n_loci, interval_bp):
             expectedMasked[rowIdx, n_loci - half :] = rowMeds[-1]
     assert np.allclose(maskedBaseline, expectedMasked, rtol=0.0, atol=1.0e-13)
 
-    assert ROCCO_INFERENCE._resolve_centering_window_bins(30000, 50) == 8001
-    assert ROCCO_INFERENCE._resolve_centering_window_bins(20000, 100) == 4001
+    assert ROCCO_INFERENCE._resolve_centering_window_bins(30000, 50) == 10001
+    assert ROCCO_INFERENCE._resolve_centering_window_bins(20000, 100) == 5001
 
 
 @pytest.mark.correctness
@@ -605,7 +605,10 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
         minTileValid = min(16, max(1, (tileBins + 1) // 2))
         tileCentersVec = (np.arange(nTiles, dtype=np.float64) + 0.5) * float(tileBins)
         idxGrid = np.arange(n, dtype=np.float64)
-        win = min(41, nTiles if (nTiles % 2 == 1) else max(1, nTiles - 1))
+        targetTiles = max(1, int(np.floor((500_000.0 / float(tileBins * stepBP)) + 0.5)))
+        if (targetTiles % 2) == 0:
+            targetTiles += 1
+        win = min(targetTiles, nTiles if (nTiles % 2 == 1) else max(1, nTiles - 1))
         outMat = np.empty_like(logMat)
         for a in range(mAct):
             row = logMat[a]
@@ -857,7 +860,7 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
             )
             assert cyGlsBudget == pytest.approx(refGlsBudget, abs=1.0e-10)
 
-    # dose-response calibration (0%, 2%, 8%, 15%) under a 750 kb GC/CNV wave (above 205 kb median window)
+    # dose-response calibration (0%, 2%, 8%, 15%) under a 750 kb GC/CNV wave (above 500 kb median window)
     nBins = 30_000
     waveVec = np.exp(0.35 * np.sin(2.0 * np.pi * np.arange(nBins) / 15_000.0))
     doses = (0.0, 0.02, 0.08, 0.15)
@@ -926,7 +929,7 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
     assert scaledCpmMeta["logDivisor"] == pytest.approx(140.0, rel=1.0e-6)
     assert scaledCpmBud == pytest.approx(unitBud, abs=1.0e-10)
 
-    # broad 30 kb Polycomb-like domains (10% occupancy, 3x enrichment) preserved by 205 kb median filter
+    # broad 30 kb Polycomb-like domains (10% occupancy, 3x enrichment) preserved by 500 kb median filter
     broadMat = rng.poisson(1.5, size=(4, 40_000)).astype(np.float64) + rng.uniform(
         0.0, 0.2, size=(4, 40_000)
     )
@@ -1077,7 +1080,7 @@ def test_sparse_zero_inflated_budget_continuity_and_reml_stability():
     assert float(glsDetails["sample_weights"][1]) > 0.10
     assert float(np.max(glsDetails["sample_scales"]) / np.min(glsDetails["sample_scales"])) < 5.0
 
-    # adding one dense 250 kb cluster must not create a discontinuous sLowVec cliff on replicateNullSds
+    # adding one dense 300 kb cluster (> 500 kb / 2 median half-window) must not create a discontinuous sLowVec cliff on replicateNullSds
     budBase, metaBase = estimateDawidSkeneBudget(
         sparseMat,
         stepBP=50,
@@ -1088,8 +1091,8 @@ def test_sparse_zero_inflated_budget_continuity_and_reml_stability():
         returnDetails=True,
     )
     clusterMat = sparseMat.copy()
-    clusterMat[:, 20_000:25_000] += 6.0
-    clusterMat[:, 20_000:25_000:10] = 0.0
+    clusterMat[:, 20_000:26_000] += 6.0
+    clusterMat[:, 20_000:26_000:10] = 0.0
     budCluster, metaCluster = estimateDawidSkeneBudget(
         clusterMat,
         stepBP=50,
