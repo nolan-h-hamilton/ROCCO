@@ -658,6 +658,7 @@ def estimateDawidSkeneBudget(
     medsVec = np.asarray(nullSummary["medsVec"], dtype=np.float64)
     sLowVec = np.asarray(nullSummary["sLowVec"], dtype=np.float64)
     sTrimVec = np.asarray(nullSummary["sTrimVec"], dtype=np.float64)
+    sSparseVec = np.asarray(nullSummary["sSparseVec"], dtype=np.float64)
 
     # anchor per-replicate exceedance bars to GLS variance plus shared genomic background variance
     _, bulkSig, _ = estimateGaussianEmpiricalNull(meanSmSubVec, maxFitLoci=None)
@@ -694,7 +695,7 @@ def estimateDawidSkeneBudget(
     tauBgSq = float(max(0.0, bgSigAvg * bgSigAvg - avgRepVarGls))
     glsTotSdVec = np.sqrt(repVarGlsVec + tauBgSq)
     sigOutVec = np.maximum.reduce(
-        [glsTotSdVec, sLowVec, sTrimVec, np.full(mAct, 1.0e-3, dtype=np.float64)]
+        [glsTotSdVec, sLowVec, sTrimVec, sSparseVec, np.full(mAct, 1.0e-3, dtype=np.float64)]
     )
     threshMat = medsVec[None, :] + zSortedVec[:, None] * sigOutVec[None, :]
 

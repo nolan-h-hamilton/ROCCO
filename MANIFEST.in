@@ -1,7 +1,11 @@
 include LICENSE
 include README.md
 include THIRD_PARTY_LICENSES.md
+include rocco/_chain_dp.h
+include rocco/_chain_dp.c
+include rocco/_chain_dp_cy.pyx
 include rocco/_gls.pyx
 include rocco/_budget.pyx
+exclude rocco/_chain_dp_cy.c
 exclude rocco/_gls.c
 exclude rocco/_budget.c

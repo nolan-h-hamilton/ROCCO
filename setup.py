@@ -13,13 +13,6 @@ BASE_COMPILE_ARGS = [
 ]
 
 
-class get_numpy_include:
-    def __str__(self) -> str:
-        import numpy
-
-        return numpy.get_include()
-
-
 def get_rocco_version() -> str:
     with open(VERSION_PY_PATH, "r", encoding="utf-8") as handle:
         for line in handle:
@@ -37,8 +30,8 @@ with open("README.md", "r", encoding="utf-8") as readme_file:
 extensions = [
     Extension(
         "rocco._chain_dp",
-        sources=["rocco/_chain_dp.c"],
-        include_dirs=[get_numpy_include()],
+        sources=["rocco/_chain_dp_cy.pyx", "rocco/_chain_dp.c"],
+        include_dirs=["rocco"],
         extra_compile_args=BASE_COMPILE_ARGS,
     ),
     Extension(

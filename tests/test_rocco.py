@@ -634,14 +634,40 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
             repVarGlsVec = scalesActVec * medPriorVar
 
         tauBgSq = max(0.0, bgSigAvg * bgSigAvg - float(np.mean(repVarGlsVec)) / float(mAct))
+        posSubMat = dSubMat > (medsVec[:, None] + 1.0e-12)
+        posCountSubVec = np.sum(posSubMat, axis=0)
+        soloMaskVec = posCountSubVec == 1
         sigOutVec = np.empty(mAct, dtype=np.float64)
         for a in range(mAct):
             row = dMat[a]
-            neg = medsVec[a] - row[row < medsVec[a]]
-            sLow = float(np.quantile(neg, 0.75) / stats.norm.ppf(0.875)) if neg.size >= 32 else 0.0
+            q125 = float(np.quantile(row, 0.125))
+            sLow = (
+                float((medsVec[a] - q125) / stats.norm.ppf(0.875))
+                if (nValid >= 32 and medsVec[a] > q125)
+                else 0.0
+            )
             lowR = row[row <= float(np.quantile(row, 0.80))]
             sTrim = float(np.std(lowR)) * 1.35 if lowR.size >= 32 else 0.0
-            sigOutVec[a] = max(float(np.sqrt(repVarGlsVec[a] + tauBgSq)), sLow, sTrim, 1.0e-3)
+            tieFrac = float(np.mean(np.abs(row - medsVec[a]) <= 1.0e-12))
+            zeroWeight = float(min(1.0, 2.0 * tieFrac))
+            posFrac = float(np.mean(posSubMat[a]))
+            tailAlpha = float(stats.norm.sf(2.25))
+            if zeroWeight > 0.0 and posFrac > tailAlpha:
+                soloValsVec = dSubMat[a, soloMaskVec & posSubMat[a]] - medsVec[a]
+                if soloValsVec.size >= 32:
+                    qSolo = 1.0 - (tailAlpha / posFrac)
+                    sSparse = zeroWeight * float(np.quantile(soloValsVec, qSolo) / 2.25)
+                else:
+                    sSparse = 0.0
+            else:
+                sSparse = 0.0
+            sigOutVec[a] = max(
+                float(np.sqrt(repVarGlsVec[a] + tauBgSq)),
+                sLow,
+                sTrim,
+                sSparse,
+                1.0e-3,
+            )
 
         zSortedVec = np.sort(np.asarray(zThresholds, dtype=np.float64))
         threshMat = medsVec[None, :] + zSortedVec[:, None] * sigOutVec[None, :]
@@ -983,6 +1009,85 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
     ):
         with pytest.raises(ValueError):
             ROCCO_INFERENCE._budget.fitDawidSkeneThresholdsC(*badFitArgs)
+
+
+@pytest.mark.correctness
+def test_sparse_zero_inflated_budget_continuity_and_reml_stability():
+    rng = np.random.default_rng(20261205)
+    n = 120_000
+    depthsVec = np.array([3.0, 7.5, 4.4, 3.4], dtype=np.float64)
+    scaleVec = 25.0 / depthsVec
+
+    # construct sparse zero-inflated RPGC-like tracks with 2% true consensus peaks
+    sparseMat = np.zeros((4, n), dtype=np.float64)
+    peakMaskVec = np.zeros(n, dtype=bool)
+    for start in range(500, n - 500, 1000):
+        peakMaskVec[start : start + 20] = True
+    peakIdxVec = np.flatnonzero(peakMaskVec)
+    for r in range(4):
+        bgPosVec = rng.integers(0, n - 3, size=int(0.03 * n * (depthsVec[r] / 4.0)))
+        for off in range(3):
+            np.add.at(sparseMat[r], bgPosVec + off, scaleVec[r] / 3.0)
+        pkPosVec = rng.choice(peakIdxVec, size=int(0.08 * n * (depthsVec[r] / 4.0)))
+        for off in range(3):
+            np.add.at(sparseMat[r], np.minimum(pkPosVec + off, n - 1), scaleVec[r] / 3.0)
+
+    # deepest replicate must not collapse to near-zero GLS weight from all-zero strata
+    _, glsDetails = score_loci_wls(sparseMat, interval_bp=50, return_details=True)
+    assert not np.any(glsDetails["dead_replicates"])
+    assert float(glsDetails["sample_weights"][1]) > 0.10
+    assert float(np.max(glsDetails["sample_scales"]) / np.min(glsDetails["sample_scales"])) < 5.0
+
+    # adding one dense 250 kb cluster must not create a discontinuous sLowVec cliff on replicateNullSds
+    budBase, metaBase = estimateDawidSkeneBudget(
+        sparseMat,
+        stepBP=50,
+        scaleBP=3600.0,
+        priorVariance=glsDetails["prior_variance"],
+        sampleScales=glsDetails["sample_scales"],
+        deadReplicates=glsDetails["dead_replicates"],
+        returnDetails=True,
+    )
+    clusterMat = sparseMat.copy()
+    clusterMat[:, 20_000:25_000] += 6.0
+    clusterMat[:, 20_000:25_000:10] = 0.0
+    budCluster, metaCluster = estimateDawidSkeneBudget(
+        clusterMat,
+        stepBP=50,
+        scaleBP=3600.0,
+        priorVariance=glsDetails["prior_variance"],
+        sampleScales=glsDetails["sample_scales"],
+        deadReplicates=glsDetails["dead_replicates"],
+        returnDetails=True,
+    )
+    assert 0.01 <= budBase <= 0.04
+    assert max(metaBase["thresholdP0"]) < 0.05
+    assert np.allclose(
+        metaBase["replicateNullSds"],
+        metaCluster["replicateNullSds"],
+        rtol=0.15,
+    )
+    assert abs(budCluster - budBase) < 0.005
+
+    # zero-background consensus peaks must not be suppressed by sSparseVec
+    zeroBgMat = np.zeros((4, 60_000), dtype=np.float64)
+    for start in range(1000, 59_000, 2000):
+        zeroBgMat[:, start : start + 40] = rng.uniform(5.0, 12.0, size=(4, 40))
+    zeroBgBud = estimateDawidSkeneBudget(zeroBgMat, stepBP=50, scaleBP=3600.0)
+    assert 0.015 <= zeroBgBud <= 0.035
+
+    # unsmoothed sparse cut-site tracks (scaleBP < 2600 -> smoothBins == 1) must not over-threshold narrow peaks
+    atacMat = np.zeros((4, 80_000), dtype=np.float64)
+    for r in range(4):
+        atacMat[r] = rng.poisson(0.20, size=80_000).astype(np.float64) * 5.0
+    for start in range(400, 79_600, 1000):
+        atacMat[:, start : start + 10] += rng.poisson(2.5, size=(4, 10)).astype(np.float64) * 5.0
+    atacBud, atacMeta = estimateDawidSkeneBudget(
+        atacMat, stepBP=50, scaleBP=1800.0, returnDetails=True
+    )
+    assert atacMeta["smoothBins"] == 1
+    assert 0.006 <= atacBud <= 0.018
+    assert max(atacMeta["thresholdP0"]) < 0.04
 
 
 @pytest.mark.correctness

@@ -3,11 +3,11 @@
 [![Tests](https://github.com/nolan-h-hamilton/ROCCO/actions/workflows/tests.yml/badge.svg)](https://github.com/nolan-h-hamilton/ROCCO/actions/workflows/tests.yml)
 ![PyPI - Version](https://img.shields.io/pypi/v/rocco?logo=Python&logoColor=%23FFFFFF&color=%233776AB&link=https%3A%2F%2Fpypi.org%2Fproject%2Frocco%2F)
 
-ROCCO is an assay-flexible algorithm for detection of 'consensus peaks' in replicated epigenomic sequencing datasets
+*ROCCO is an assay-flexible algorithm for detection of 'consensus peaks' in replicated, multi-sample epigenomic sequencing datasets*
 
-* Many conventional peak callers model a single-sample experiment only, ignoring replication and hierarchical structure
+* Many conventional peak callers only model data generated in a single experiment, ignoring replication and hierarchical structure
 
-* ... The de facto standard for multi-sample studies is then to call peaks independently in each sample and reconcile the resulting intervals post hoc (e.g., via merging, union/intersection, or overlap voting)
+* The de facto standard for multi-sample studies is then to call peaks independently in each sample and reconcile the resulting intervals post hoc (e.g., via merging, union/intersection, or overlap voting)
 
 But this *post hoc* collapsing / merging, can be problematic for downstream analyses:
 

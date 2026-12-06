@@ -1,242 +1,211 @@
-#define NPY_NO_DEPRECATED_API NPY_1_7_API_VERSION
+/**
+ * @file _chain_dp.c
+ * @brief Solve a variant of the ROCCO-ILP as a binary chain using a two-state DP
+ *
+ */
 
-#include <Python.h>
-#include <numpy/arrayobject.h>
+#include "_chain_dp.h"
 
-#include <stdint.h>
 #include <stdlib.h>
 
-static PyObject *solve_penalized_chain(PyObject *self, PyObject *args)
+/**
+ * @brief Solve the ROCCO-ILP as a dynamic program
+ *
+ * @param[in]  scores        Per-locus enrichment scores of length @p n.
+ * @param[in]  switchCosts   Adjacent boundary transition penalties of
+ *                              length @p n - 1 (may be @c NULL when @p n == 1).
+ * @param[in]  n                Number of total loci in the chain / contig
+ * @param[in]  selectionCosts   Per-locus 'selection penalty' incurred by
+ *                              choosing the active state 1.
+ * @param[out] solutionVec      output array of length @p n that gets filled with
+ *                              the optimal solution `{0, 1}^n`.
+ * @param[out] bestValOut       Optional pointer receiving the
+ *                              objective value (may be @c NULL).
+ * @param[out] bestCountOut     Optional pointer receiving the number of selected
+ *                              loci in @p solutionVec (may be @c NULL).
+ *
+ * @retval CHAIN_DP_OK        Solved successfully.
+ * @retval CHAIN_DP_ERR_ARG   @p n == 0 or a required pointer is @c NULL.
+ * @retval CHAIN_DP_ERR_NOMEM Backpointer allocation failed.
+ */
+int solvePenalizedChain(
+    const double *scores,
+    const double *switchCosts,
+    size_t n,
+    double selectionCosts,
+    uint8_t *solutionVec,
+    double *bestValOut,
+    int64_t *bestCountOut)
 {
-    PyObject *scores_obj = NULL;
-    PyObject *switch_costs_obj = NULL;
-    PyArrayObject *scores_arr = NULL;
-    PyArrayObject *switch_costs_arr = NULL;
-    PyArrayObject *solution_arr = NULL;
-    double *scores = NULL;
-    double *switch_costs = NULL;
-    npy_uint8 *solution = NULL;
-    uint8_t *bt0 = NULL;
-    uint8_t *bt1 = NULL;
-    double selection_penalty = 0.0;
-    npy_intp n = 0;
-    npy_intp i = 0;
-    double prev0_val = 0.0;
-    double prev1_val = 0.0;
-    long prev0_count = 0;
-    long prev1_count = 0;
-    double best_val = 0.0;
-    long best_count = 0;
+    uint8_t *backtrackBuf = NULL;
+    uint8_t *bt0Vec = NULL;
+    uint8_t *bt1Vec = NULL;
+    double prev0Val = 0.0;
+    double prev1Val = 0.0;
+    int64_t prev0Count = 0;
+    int64_t prev1Count = 1;
+    double bestVal = 0.0;
+    int64_t bestCount = 0;
     int state = 0;
+    size_t i = 0;
 
-    if (!PyArg_ParseTuple(
-            args,
-            "OOd",
-            &scores_obj,
-            &switch_costs_obj,
-            &selection_penalty))
+    if (n == 0U || scores == NULL || solutionVec == NULL)
     {
-        return NULL;
+        return CHAIN_DP_ERR_ARG;
+    }
+    if (n > 1U && switchCosts == NULL)
+    {
+        return CHAIN_DP_ERR_ARG;
     }
 
-    scores_arr = (PyArrayObject *)PyArray_FROM_OTF(
-        scores_obj,
-        NPY_FLOAT64,
-        NPY_ARRAY_IN_ARRAY);
-    if (scores_arr == NULL)
-    {
-        return NULL;
-    }
-    switch_costs_arr = (PyArrayObject *)PyArray_FROM_OTF(
-        switch_costs_obj,
-        NPY_FLOAT64,
-        NPY_ARRAY_IN_ARRAY);
-    if (switch_costs_arr == NULL)
-    {
-        Py_DECREF(scores_arr);
-        return NULL;
-    }
+    prev0Val = 0.0;
+    prev0Count = 0;
+    prev1Val = scores[0] - selectionCosts;
+    prev1Count = 1;
 
-    if (PyArray_NDIM(scores_arr) != 1)
+    /* trivial case n == 1 */
+    if (n == 1U)
     {
-        PyErr_SetString(PyExc_ValueError, "`scores` must be one-dimensional");
-        goto fail;
-    }
-    if (PyArray_NDIM(switch_costs_arr) != 1)
-    {
-        PyErr_SetString(
-            PyExc_ValueError,
-            "`switch_costs` must be one-dimensional");
-        goto fail;
-    }
-
-    n = PyArray_DIM(scores_arr, 0);
-    if (n <= 0)
-    {
-        PyErr_SetString(PyExc_ValueError, "`scores` cannot be empty");
-        goto fail;
-    }
-    if (n > 1 && PyArray_DIM(switch_costs_arr, 0) != (n - 1))
-    {
-        PyErr_SetString(
-            PyExc_ValueError,
-            "`switch_costs` must have length len(scores) - 1");
-        goto fail;
-    }
-
-    scores = (double *)PyArray_DATA(scores_arr);
-    switch_costs = (double *)PyArray_DATA(switch_costs_arr);
-
-    bt0 = (uint8_t *)calloc((size_t)n, sizeof(uint8_t));
-    bt1 = (uint8_t *)calloc((size_t)n, sizeof(uint8_t));
-    if (bt0 == NULL || bt1 == NULL)
-    {
-        PyErr_NoMemory();
-        goto fail;
-    }
-
-    solution_arr = (PyArrayObject *)PyArray_ZEROS(
-        1,
-        &n,
-        NPY_UINT8,
-        0);
-    if (solution_arr == NULL)
-    {
-        goto fail;
-    }
-    solution = (npy_uint8 *)PyArray_DATA(solution_arr);
-
-    prev0_val = 0.0;
-    prev0_count = 0;
-    prev1_val = scores[0] - selection_penalty;
-    prev1_count = 1;
-
-    Py_BEGIN_ALLOW_THREADS
-    for (i = 1; i < n; ++i)
-    {
-        const double switch_cost = switch_costs[i - 1];
-        const double stay0_val = prev0_val;
-        const long stay0_count = prev0_count;
-        const double switch0_val = prev1_val - switch_cost;
-        const long switch0_count = prev1_count;
-        double new0_val = 0.0;
-        long new0_count = 0;
-
-        const double stay1_val = prev1_val + scores[i] - selection_penalty;
-        const long stay1_count = prev1_count + 1;
-        const double switch1_val =
-            prev0_val - switch_cost + scores[i] - selection_penalty;
-        const long switch1_count = prev0_count + 1;
-        double new1_val = 0.0;
-        long new1_count = 0;
-
-        if (switch0_val > stay0_val ||
-            (switch0_val == stay0_val && switch0_count < stay0_count))
+        if (prev1Val > prev0Val)
         {
-            new0_val = switch0_val;
-            new0_count = switch0_count;
-            bt0[i] = 1U;
+            bestVal = prev1Val;
+            bestCount = 1;
+            solutionVec[0] = 1U;
         }
         else
         {
-            new0_val = stay0_val;
-            new0_count = stay0_count;
-            bt0[i] = 0U;
+            bestVal = prev0Val;
+            bestCount = 0;
+            solutionVec[0] = 0U;
         }
-
-        if (switch1_val > stay1_val ||
-            (switch1_val == stay1_val && switch1_count < stay1_count))
+        if (bestValOut != NULL)
         {
-            new1_val = switch1_val;
-            new1_count = switch1_count;
-            bt1[i] = 0U;
+            *bestValOut = bestVal;
+        }
+        if (bestCountOut != NULL)
+        {
+            *bestCountOut = bestCount;
+        }
+        return CHAIN_DP_OK;
+    }
+
+    if (n > SIZE_MAX / 2U)
+    {
+        return CHAIN_DP_ERR_NOMEM;
+    }
+
+    backtrackBuf = (uint8_t *)malloc(2U * n * sizeof(uint8_t));
+    if (backtrackBuf == NULL)
+    {
+        return CHAIN_DP_ERR_NOMEM;
+    }
+
+    /*
+     * [STATE0 backtracking vec | STATE1 backtracking vec]
+     * bt0Vec: [0, n):  backtrack for state 0
+     * bt1Vec: [n, 2n): backtrack for state 1
+     */
+    bt0Vec = backtrackBuf;
+    bt1Vec = backtrackBuf + n;
+
+    /*
+     * Fill DP table according to:
+     *   V_i(0) = max(V_{i-1}(0), V_{i-1}(1) - c_{i-1})
+     *   V_i(1) = max(V_{i-1}(1), V_{i-1}(0) - c_{i-1}) + (s_i - lambda)
+     * 
+     * Backtracking arrays get:
+     *   bt0Vec[i] = argmax_{u in {0, 1}} (V_{i-1}(u) - c_{i-1} * |0 - u|)
+     *   bt1Vec[i] = argmax_{u in {0, 1}} (V_{i-1}(u) - c_{i-1} * |1 - u|)
+     *   (ties break toward smaller count or staying)
+     */
+    for (i = 1U; i < n; ++i)
+    {
+        const double switchCost = switchCosts[i - 1U];
+        const double stay0Val = prev0Val;
+        const int64_t stay0Count = prev0Count;
+        const double switch0Val = prev1Val - switchCost;
+        const int64_t switch0Count = prev1Count;
+        double new0Val = 0.0;
+        int64_t new0Count = 0;
+
+        const double stay1Val = prev1Val + scores[i] - selectionCosts;
+        const int64_t stay1Count = prev1Count + 1;
+        const double switch1Val =
+            prev0Val - switchCost + scores[i] - selectionCosts;
+        const int64_t switch1Count = prev0Count + 1;
+        double new1Val = 0.0;
+        int64_t new1Count = 0;
+
+        /*
+         * Switch if strictly higher value or on an
+         * ... exact value tie with a smaller count
+         */
+        if (switch0Val > stay0Val ||
+            (switch0Val == stay0Val && switch0Count < stay0Count))
+        {
+            new0Val = switch0Val;
+            new0Count = switch0Count;
+            bt0Vec[i] = 1U;
         }
         else
         {
-            new1_val = stay1_val;
-            new1_count = stay1_count;
-            bt1[i] = 1U;
+            new0Val = stay0Val;
+            new0Count = stay0Count;
+            bt0Vec[i] = 0U;
         }
 
-        prev0_val = new0_val;
-        prev0_count = new0_count;
-        prev1_val = new1_val;
-        prev1_count = new1_count;
+        if (switch1Val > stay1Val ||
+            (switch1Val == stay1Val && switch1Count < stay1Count))
+        {
+            new1Val = switch1Val;
+            new1Count = switch1Count;
+            bt1Vec[i] = 0U; // switched from 0
+        }
+        else
+        {
+            new1Val = stay1Val;
+            new1Count = stay1Count;
+            bt1Vec[i] = 1U; // stayed in 1
+        }
+
+        prev0Val = new0Val;
+        prev0Count = new0Count;
+        prev1Val = new1Val;
+        prev1Count = new1Count;
     }
 
-    if (prev1_val > prev0_val ||
-        (prev1_val == prev0_val && prev1_count < prev0_count))
+    if (prev1Val > prev0Val ||
+        (prev1Val == prev0Val && prev1Count < prev0Count))
     {
-        best_val = prev1_val;
-        best_count = prev1_count;
+        bestVal = prev1Val;
+        bestCount = prev1Count;
         state = 1;
     }
     else
     {
-        best_val = prev0_val;
-        best_count = prev0_count;
+        bestVal = prev0Val;
+        bestCount = prev0Count;
         state = 0;
     }
 
-    solution[n - 1] = (npy_uint8)state;
-    for (i = n - 1; i > 0; --i)
+    solutionVec[n - 1U] = (uint8_t)state;
+
+    for (i = n - 1U; i > 0U; --i)
     {
-        state = (state == 0) ? (int)bt0[i] : (int)bt1[i];
-        solution[i - 1] = (npy_uint8)state;
+        state = (state == 0) ? (int)bt0Vec[i] : (int)bt1Vec[i];
+        solutionVec[i - 1U] = (uint8_t)state;
     }
-    Py_END_ALLOW_THREADS
 
-    free(bt0);
-    free(bt1);
-    Py_DECREF(scores_arr);
-    Py_DECREF(switch_costs_arr);
+    free(backtrackBuf);
 
-    return Py_BuildValue(
-        "Ndl",
-        solution_arr,
-        best_val,
-        best_count);
-
-fail:
-    if (bt0 != NULL)
+    if (bestValOut != NULL)
     {
-        free(bt0);
+        *bestValOut = bestVal;
     }
-    if (bt1 != NULL)
+    if (bestCountOut != NULL)
     {
-        free(bt1);
+        *bestCountOut = bestCount;
     }
-    Py_XDECREF(solution_arr);
-    Py_XDECREF(scores_arr);
-    Py_XDECREF(switch_costs_arr);
-    return NULL;
-}
 
-static PyMethodDef chain_dp_methods[] = {
-    {
-        "solve_penalized_chain",
-        solve_penalized_chain,
-        METH_VARARGS,
-        "Solve the penalized binary chain problem."
-    },
-    {NULL, NULL, 0, NULL},
-};
-
-static struct PyModuleDef chain_dp_module = {
-    PyModuleDef_HEAD_INIT,
-    "_chain_dp",
-    "Chain solver for ROCCO.",
-    -1,
-    chain_dp_methods,
-};
-
-PyMODINIT_FUNC PyInit__chain_dp(void)
-{
-    PyObject *module = PyModule_Create(&chain_dp_module);
-    if (module == NULL)
-    {
-        return NULL;
-    }
-    import_array();
-    return module;
+    return CHAIN_DP_OK;
 }

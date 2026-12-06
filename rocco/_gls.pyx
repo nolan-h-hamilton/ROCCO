@@ -186,13 +186,7 @@ cdef void _quasiRemlScalesC(
     const double[:, ::1] zMat,
     const long long[::1] activeIdxVec,
     const long long[::1] subIdxVec,
-    const long long[::1] stSubVec,
-    int k,
-    double[::1] countsVec,
-    double[::1] omegasVec,
-    double[::1] qSumVec,
-    double[::1] qBarVec,
-    double[:, ::1] e2SumMat,
+    double[::1] e2SumVec,
     double[::1] invGVec,
     double[::1] gammaNewVec,
     double[::1] gammaActVec,
@@ -202,37 +196,21 @@ cdef void _quasiRemlScalesC(
 ) noexcept nogil:
     cdef int mAct = <int>activeIdxVec.shape[0]
     cdef Py_ssize_t nSub = subIdxVec.shape[0]
-    cdef int a, s, it, sUse, useSingleStratum = 0
+    cdef int a, it
     cdef Py_ssize_t t, idx
-    cdef double keepTotal = 0.0, invGSum, xVal, diff, e2Val, qVal, lev, logMean, geoScale, relDiff, maxDiff, val
+    cdef double invGSum, xVal, diff, e2Val, qVal, qSum, qBar, lev
+    cdef double logMean, geoScale, relDiff, maxDiff, val
 
-    if mAct <= 2:
+    if mAct <= 2 or nSub <= 0:
         for a in range(mAct):
             gammaActVec[a] = 1.0
             wActVec[a] = 1.0 / <double>mAct
         return
 
-    for s in range(k):
-        countsVec[s] = 0.0
-    for t in range(nSub):
-        countsVec[stSubVec[t]] += 1.0
-    for s in range(k):
-        if countsVec[s] >= 8.0:
-            keepTotal += countsVec[s]
-
-    if keepTotal <= 0.0:
-        useSingleStratum = 1
-        k = 1
-        countsVec[0] = <double>nSub
-        omegasVec[0] = 1.0
-    else:
-        for s in range(k):
-            omegasVec[s] = countsVec[s] / keepTotal if countsVec[s] >= 8.0 else 0.0
-
     for a in range(mAct):
         gammaActVec[a] = 1.0
 
-    # exact leverage-corrected quasi-REML fixed point for single-group X = 1
+    # variance-weighted leverage-corrected quasi-REML fixed point for single-group X = 1
     for it in range(maxIter):
         invGSum = 0.0
         for a in range(mAct):
@@ -241,14 +219,12 @@ cdef void _quasiRemlScalesC(
         for a in range(mAct):
             wActVec[a] = invGVec[a] / invGSum
 
-        for s in range(k):
-            qSumVec[s] = 0.0
-            for a in range(mAct):
-                e2SumMat[a, s] = 0.0
+        qSum = 0.0
+        for a in range(mAct):
+            e2SumVec[a] = 0.0
 
         for t in range(nSub):
             idx = subIdxVec[t]
-            sUse = 0 if useSingleStratum else <int>stSubVec[t]
             xVal = 0.0
             for a in range(mAct):
                 xVal += wActVec[a] * zMat[activeIdxVec[a], idx]
@@ -256,23 +232,17 @@ cdef void _quasiRemlScalesC(
             for a in range(mAct):
                 diff = zMat[activeIdxVec[a], idx] - xVal
                 e2Val = diff * diff
-                e2SumMat[a, sUse] += e2Val
+                e2SumVec[a] += e2Val
                 qVal += invGVec[a] * e2Val
-            qSumVec[sUse] += qVal
+            qSum += qVal
 
-        for s in range(k):
-            if countsVec[s] > 0.0:
-                val = qSumVec[s] / (countsVec[s] * <double>(mAct - 1))
-                qBarVec[s] = val if val > 1.0e-8 else 1.0e-8
-            else:
-                qBarVec[s] = 1.0
+        qBar = qSum / <double>(mAct - 1)
+        if qBar <= 1.0e-30 * <double>nSub or not isfinite(qBar):
+            break
 
         logMean = 0.0
         for a in range(mAct):
-            val = 0.0
-            for s in range(k):
-                if omegasVec[s] > 0.0:
-                    val += omegasVec[s] * ((e2SumMat[a, s] / countsVec[s]) / qBarVec[s])
+            val = e2SumVec[a] / qBar
             lev = 1.0 - wActVec[a]
             if lev < 1.0e-3:
                 lev = 1.0e-3
@@ -785,36 +755,22 @@ def scoreCenteredGls(
 
     cdef int k, kCap = max(nStrata, 1)
     cdef double[::1] countsView = np.empty(kCap, dtype=np.float64)
-    cdef double[::1] omegasView = np.empty(kCap, dtype=np.float64)
-    cdef double[::1] qSumView = np.empty(kCap, dtype=np.float64)
-    cdef double[::1] qBarView = np.empty(kCap, dtype=np.float64)
     cdef double[::1] rawLogView = np.empty(kCap, dtype=np.float64)
     cdef double[:, ::1] e2SumView = np.empty((mAct, kCap), dtype=np.float64)
 
-    # step 1: quasi-REML sample scales with one re-stratification pass
+    # step 1: pooled variance-weighted quasi-REML sample scales and weighted intensity stratification
+    with nogil:
+        _quasiRemlScalesC(
+            zView, activeIdxView, subIdxView,
+            e2TotView, invGView, gammaNewView, gammaActView, wActView, 25, 1.0e-5,
+        )
+
     xSubVec = np.empty(subIdxVec.shape[0], dtype=np.float64)
     cdef double[::1] xSubView = xSubVec
     with nogil:
         _weightedSubMeanC(zView, activeIdxView, subIdxView, wActView, xSubView)
     innerVec, stSubVec, centersVec, k = _assignIntensityStrata(xSubVec, nStrata=nStrata)
     cdef long long[::1] stSubView = stSubVec
-    with nogil:
-        _quasiRemlScalesC(
-            zView, activeIdxView, subIdxView, stSubView, k,
-            countsView, omegasView, qSumView, qBarView, e2SumView,
-            invGView, gammaNewView, gammaActView, wActView, 25, 1.0e-5,
-        )
-
-    with nogil:
-        _weightedSubMeanC(zView, activeIdxView, subIdxView, wActView, xSubView)
-    innerVec, stSubVec, centersVec, k = _assignIntensityStrata(xSubVec, nStrata=nStrata)
-    stSubView = stSubVec
-    with nogil:
-        _quasiRemlScalesC(
-            zView, activeIdxView, subIdxView, stSubView, k,
-            countsView, omegasView, qSumView, qBarView, e2SumView,
-            invGView, gammaNewView, gammaActView, wActView, 25, 1.0e-5,
-        )
 
     # step 2: intensity-stratified sample log-variance table
     smLogVMat = np.empty((mAct, k), dtype=np.float64)
