@@ -27,6 +27,7 @@ import numpy as np
 from rocco._checking import (
     check2dMatrix,
     checkArrayFinite,
+    checkChoice,
     checkExistingFile,
     checkFloat,
     checkSameLength,
@@ -932,6 +933,7 @@ def _extractPeakConfig(configOrPeak: RoccoConfig | PeakConfig | Mapping[str, Any
 
     return {
         "budget": cfg.budget,
+        "budgetMode": cfg.budgetMode,
         "scaleChromBudgets": cfg.scaleChromBudgets,
         "gamma": cfg.gamma,
         "gammaMode": cfg.gammaMode,
@@ -987,14 +989,24 @@ def _resolve_budgets(
         rawWeightedMean = 0.0
 
     explicitBudget = cfg.get("budget")
+    rawBudgetMode = cfg.get("budgetMode", "proportional")
+    budgetMode = checkChoice(
+        "proportional" if rawBudgetMode is None else rawBudgetMode,
+        "budgetMode",
+        ("proportional", "flat"),
+        lowercase=True,
+    )
+    assert budgetMode is not None
+    if budgetMode == "flat" and explicitBudget is None and not manual_selection_penalty:
+        raise ValueError("`budgetMode='flat'` requires an explicit `budget`")
     scale_chrom = float(cfg.get("scaleChromBudgets", 1.0))
     useUniformExplicit = False
     if not manual_selection_penalty and explicitBudget is not None and rawBudgetsVec.size > 0:
-        if rawWeightedMean > 1.0e-12:
-            rescale = float(explicitBudget) / rawWeightedMean
-        else:
+        if budgetMode == "flat" or rawWeightedMean <= 1.0e-12:
             rescale = 1.0
             useUniformExplicit = True
+        else:
+            rescale = float(explicitBudget) / rawWeightedMean
         minCap = 0.0
         maxCap = 1.0
     else:
@@ -1040,6 +1052,8 @@ def _resolve_budgets(
         resolvedWeightedMean = 0.0
     resolution_metadata = {
         "budgetMethod": "dawid_skene_binomial",
+        "budgetMode": str(budgetMode),
+        "uniformExplicitBudget": bool(useUniformExplicit),
         "manualSelectionPenalty": bool(manual_selection_penalty),
         "budgetRescale": float(rescale),
         "scaleChromBudgets": float(scale_chrom),
@@ -1539,6 +1553,7 @@ def _write_sensitivity_tsv(
     chosenWindowBP = int(sensitivityPlan["chosenWindowBP"])
 
     manualPen = peakCfg.selectionPenalty is not None
+    uniformExplicit = bool(resolution_meta.get("uniformExplicitBudget", False))
     rescale = float(resolution_meta.get("budgetRescale", 1.0))
     scaleChrom = float(resolution_meta.get("scaleChromBudgets", peakCfg.scaleChromBudgets))
     minCap = 0.0 if (not manualPen and peakCfg.budget is not None) else _DEFAULT_MIN_BUDGET
@@ -1622,6 +1637,9 @@ def _write_sensitivity_tsv(
         return res
 
     def _mapToDPBudget(rawMapBud: float, chrom: str) -> tuple[float, float]:
+        if uniformExplicit and peakCfg.budget is not None:
+            resolvedMap = min(max(float(peakCfg.budget) * scaleChrom, minCap), maxCap)
+            return float(resolvedMap), float(resolvedMap * mappableFracByChrom[chrom])
         if rawMapBud <= 0.0:
             return 0.0, 0.0
         resolvedMap = min(max(rawMapBud * rescale * scaleChrom, minCap), maxCap)
