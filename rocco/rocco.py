@@ -199,11 +199,11 @@ def combine_chrom_results(
     printed_colct_msg = False
 
     if os.path.exists(output_file):
-        logger.info("Removing existing output file: %s", output_file)
+        logger.debug("Removing existing output file: %s", output_file)
         try:
             os.remove(output_file)
         except OSError:
-            logger.info("Could not remove existing output file: %s", output_file)
+            logger.debug("Could not remove existing output file: %s", output_file)
     combined_records: list[tuple[str, int, int]] = []
     for chrom_bed_file in chrom_bed_files:
         checkExistingFile(chrom_bed_file, "Chromosome BED file")
@@ -498,6 +498,23 @@ def _solve_cached_chromosome(chrom_: str) -> tuple[str, float, dict, np.ndarray,
     return chrom_, float(chrom_obj), chrom_meta, chrom_sol, chrom_outfile
 
 
+def _formatNormSummary(normMeta: Mapping[str, Any]) -> str:
+    method = str(normMeta.get("method", "NONE"))
+    parts: list[str] = []
+    usedChroms = normMeta.get("usedChromosomes")
+    if usedChroms:
+        parts.append(f"{len(usedChroms)} chroms")
+    egs = normMeta.get("effectiveGenomeSizeBP")
+    if egs is not None:
+        parts.append(f"effectiveGenomeSize={int(egs):,} bp")
+    factors = normMeta.get("sourceFactors")
+    if factors:
+        parts.append("factors=[" + ", ".join(f"{float(v):.2f}" for v in factors) + "]")
+    elif normMeta.get("pairFactors"):
+        parts.append(f"{len(normMeta['pairFactors'])} treatment/control pairs")
+    return f"{method} ({', '.join(parts)})" if parts else method
+
+
 def _build_chrom_cache(
     config: RoccoConfig,
     *,
@@ -519,7 +536,8 @@ def _build_chrom_cache(
             genomeCfg.chromSizes,
             genomeCfg.blacklistRanges,
         )
-        logger.info("Normalization: %s", normMeta)
+        logger.info("Normalization: %s", _formatNormSummary(normMeta))
+        logger.debug("Normalization metadata: %s", normMeta)
         readScaleFactor = (
             float(countingCfg.scaleFactor) if normalization is None else 1.0
         )
@@ -636,7 +654,7 @@ def _build_chrom_cache(
             budgetMaxSubsample = max(32_768, min(_DEFAULT_BUDGET_SUBSAMPLE, perChromSub))
 
         for chromIndex, chrom in enumerate(genomeCfg.chromosomes):
-            logger.info("Reading chromosome track: %s", chrom)
+            logger.debug("Reading chromosome track: %s", chrom)
             track = readChromosomeTrack(
                 reader,
                 normalization,
@@ -656,7 +674,7 @@ def _build_chrom_cache(
             blacklistMask = np.asarray(track["blacklistMask"], dtype=bool)
             intervalBP = int(track["binSizeBP"])
             endBP = int(track["endBP"])
-            logger.info("Chromosome %s matrix: %s", chrom, normMat.shape)
+            logger.debug("Chromosome %s matrix: %s", chrom, normMat.shape)
 
             normMat = check2dMatrix(
                 track["normMatrix"],
@@ -788,7 +806,8 @@ def _build_chrom_cache(
                     cacheEntry["standardError"] = stdErrVec
 
             chrom_cache[chrom] = cacheEntry
-            logger.info("%s GLS scores:%s", chrom, cscores_quantiles(chromScores))
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug("%s GLS scores:%s", chrom, cscores_quantiles(chromScores))
             # release per-chromosome track buffers before reading the next chromosome
             track = None
             normMat = None
@@ -835,7 +854,7 @@ def _build_chrom_cache(
             pooledScoresVec,
             maxFitLoci=None,
         )
-        logger.info("Pooled Gaussian empirical null (auto_gamma): %s", pooledNullMeta)
+        logger.debug("Pooled Gaussian empirical null (auto_gamma): %s", pooledNullMeta)
         gammaNullScale = (
             float(pooledNullScale)
             if np.isfinite(pooledNullScale) and pooledNullScale > 0.0
@@ -863,7 +882,27 @@ def _build_chrom_cache(
         data["blockPrior"] = blockPrior
         data["sensitivityPlan"] = sensitivityPlan
         data["probeBudgetsByWindow"] = probeBudgetsByWindow
-        logger.info("%s Dawid-Skene budget estimate: %s", chrom, data["budgetMetadata"])
+        logger.debug("%s Dawid-Skene budget estimate: %s", chrom, data["budgetMetadata"])
+
+    totalBins = sum(int(data["intervals"].size) for data in chrom_cache.values())
+    stepBP = int(next(iter(chrom_cache.values()))["intervalBP"])
+    chromBudFracs = [
+        float(data["budgetMetadata"]["budgetFraction"])
+        for data in chrom_cache.values()
+        if isinstance(data.get("budgetMetadata"), Mapping)
+        and "budgetFraction" in data["budgetMetadata"]
+    ]
+    if chromBudFracs:
+        logger.info(
+            "Scored %d chromosomes (%s bins, %d bp): Dawid-Skene budget range %.2f%%..%.2f%%",
+            len(chrom_cache),
+            f"{totalBins:,}",
+            stepBP,
+            100.0 * min(chromBudFracs),
+            100.0 * max(chromBudFracs),
+        )
+    else:
+        logger.info("Scored %d chromosomes (%s bins, %d bp)", len(chrom_cache), f"{totalBins:,}", stepBP)
 
     return chrom_cache, normMeta
 
@@ -1059,7 +1098,27 @@ def _resolve_budgets(
         "scaleChromBudgets": float(scale_chrom),
         "genomeWideMappableBudgetFraction": float(resolvedWeightedMean),
     }
-    logger.info("Resolved chromosome budgets: %s", resolution_metadata)
+    firstEntry = next(iter(chrom_cache.values()), None)
+    rawGammaVal = (
+        firstEntry.get("gamma")
+        if isinstance(firstEntry, Mapping)
+        else None
+    )
+    if rawGammaVal is None:
+        rawGammaVal = cfg.get("gamma")
+    gammaSuffix = (
+        f", gamma={round(float(rawGammaVal), 6):g}"
+        if rawGammaVal is not None
+        else ""
+    )
+    logger.info(
+        "Resolved budgets (%s, mode=%s): genome-wide mappable=%.2f%%%s",
+        resolution_metadata["budgetMethod"],
+        resolution_metadata["budgetMode"],
+        100.0 * float(resolvedWeightedMean),
+        gammaSuffix,
+    )
+    logger.debug("Resolved chromosome budgets: %s", resolution_metadata)
     return chrom_budgets, resolution_metadata
 
 
@@ -1076,7 +1135,7 @@ def _solve_cached_chromosomes(
     for chrom_, chrom_data in chrom_cache.items():
         chrom_budget = chrom_budgets[chrom_]
         chrom_gamma = chrom_data["gamma"]
-        logger.info(
+        logger.debug(
             "%s: budget=%s gamma=%s",
             chrom_,
             round(_budget_value(chrom_budget), 6),
@@ -1097,6 +1156,9 @@ def _solve_cached_chromosomes(
     finally:
         _CHROM_SOLVE_PROCESS_STATE = None
 
+    totalSelected = 0
+    totalBins = 0
+    penalties: list[float] = []
     for chrom_, chrom_obj, chrom_meta, chrom_solution, chrom_outfile in solve_results:
         chrom_cache[chrom_]["solution"] = np.asarray(chrom_solution, dtype=np.uint8)
         chrom_cache[chrom_]["solveMetadata"] = {
@@ -1115,7 +1177,10 @@ def _solve_cached_chromosomes(
             "selectedFraction": float(chrom_meta["selected_fraction"]),
             "selectionPenalty": float(chrom_meta["selection_penalty"]),
         }
-        logger.info(
+        totalSelected += int(chrom_meta["selected_count"])
+        totalBins += int(chrom_cache[chrom_]["intervals"].size)
+        penalties.append(float(chrom_meta["selection_penalty"]))
+        logger.debug(
             "%s solve: selected=%s (%.6f), selection_penalty=%.6f, objective=%.4f",
             chrom_,
             chrom_meta["selected_count"],
@@ -1124,6 +1189,16 @@ def _solve_cached_chromosomes(
             chrom_obj,
         )
         tmp_chrom_bed_files.append(chrom_outfile)
+    selPct = 100.0 * float(totalSelected) / float(max(totalBins, 1))
+    medPen = float(np.median(penalties)) if penalties else 0.0
+    logger.info(
+        "Solved %d chromosomes: %s / %s bins selected (%.2f%%), median penalty=%.4f",
+        len(solve_results),
+        f"{totalSelected:,}",
+        f"{totalBins:,}",
+        selPct,
+        medPen,
+    )
     return tmp_chrom_bed_files
 
 
@@ -1304,15 +1379,22 @@ def _build_broad_parent_records(
                 merged.append([int(run_start), int(run_end), int(run_stop_idx)])
 
         broad_min_bp = int(cfg["broadMinPeakBP"])
+        # two-pointer sweep over sorted strong_runs to collect overlapping blocks in linear time
+        nStrong = len(strong_runs)
+        sIdx = 0
         for parent_start, parent_end, _ in merged:
             if int(parent_end) - int(parent_start) < broad_min_bp:
                 continue
+            while sIdx < nStrong and strong_runs[sIdx][3] <= parent_start:
+                sIdx += 1
             blocks = []
-            for _, _, strong_start, strong_end in strong_runs:
-                block_start = int(max(strong_start, parent_start))
-                block_end = int(min(strong_end, parent_end))
+            k = sIdx
+            while k < nStrong and strong_runs[k][2] < parent_end:
+                block_start = int(max(strong_runs[k][2], parent_start))
+                block_end = int(min(strong_runs[k][3], parent_end))
                 if block_end > block_start:
                     blocks.append((block_start, block_end))
+                k += 1
             if len(blocks) == 0:
                 continue
             key = (chrom_, int(parent_start), int(parent_end))
@@ -1873,11 +1955,31 @@ def _write_sensitivity_tsv(
             for row in perChromRowsByChrom[chrom]:
                 handle.write(_formatRow(row) + "\n")
 
-    bannerPieces = [
-        f"{r['axis']}:{r['setting']}=bud:{r['budgetPct']:.2f}%/sel:{r['selectedPct']:.2f}%/J:{r['jaccardVsDefault']:.3f}"
-        for r in gwRows
-    ]
-    logger.info("Sensitivity summary (%s): %s", sensitivityPath, " | ".join(bannerPieces))
+    axisOrder: list[str] = []
+    axisJaccards: dict[str, list[float]] = {}
+    for row in gwRows:
+        axisName = str(row["axis"])
+        if axisName not in axisJaccards:
+            axisOrder.append(axisName)
+            axisJaccards[axisName] = []
+        if not bool(row["isDefault"]):
+            axisJaccards[axisName].append(float(row["jaccardVsDefault"]))
+    compactPieces = []
+    for axisName in axisOrder:
+        vals = axisJaccards[axisName]
+        if vals:
+            compactPieces.append(f"{axisName} J={min(vals):.3f}..{max(vals):.3f}")
+    logger.info(
+        "Sensitivity summary (%s): %s",
+        sensitivityPath,
+        " | ".join(compactPieces) if compactPieces else "written",
+    )
+    if logger.isEnabledFor(logging.DEBUG):
+        bannerPieces = [
+            f"{r['axis']}:{r['setting']}=bud:{r['budgetPct']:.2f}%/sel:{r['selectedPct']:.2f}%/J:{r['jaccardVsDefault']:.3f}"
+            for r in gwRows
+        ]
+        logger.debug("Sensitivity details: %s", " | ".join(bannerPieces))
     return sensitivityPath
 
 
@@ -1888,20 +1990,40 @@ def run_rocco(
     """Execute the full ROCCO consensus peak calling pipeline from a YAML config."""
     resolvedConfig = resolveConfig(config, overrides=overrides)
     run_id = str(int(uuid.uuid4().hex[:5], base=16))
-    logger.info("ROCCO run ID: %s (%s)", run_id, resolvedConfig.experimentName)
+    chromList = list(resolvedConfig.genomeParams.chromosomes)
+    chromLabel = (
+        chromList[0]
+        if len(chromList) == 1
+        else f"{chromList[0]}..{chromList[-1]}"
+    )
     logger.info(
+        "ROCCO %s | run=%s (%s) | %d samples, %d chroms (%s), step=%d bp, peakMode=%s",
+        __version__,
+        run_id,
+        resolvedConfig.experimentName,
+        len(resolvedConfig.inputParams.samples),
+        len(chromList),
+        chromLabel,
+        int(resolvedConfig.countingParams.intervalSizeBP),
+        resolvedConfig.peakParams.peakMode,
+    )
+    logger.debug(
         "Inputs: %s",
         [sample.path for sample in resolvedConfig.inputParams.samples],
     )
     if resolvedConfig.inputParams.hasControls:
         logger.info(
-            "Controls: %s (unique=%d, fixControl=%s, pseudocount=%.3g)",
-            [sample.path for sample in resolvedConfig.inputParams.controlSamples],
+            "Controls: %d (unique=%d, fixControl=%s, pseudocount=%.3g)",
+            len(resolvedConfig.inputParams.controlSamples),
             len(resolvedConfig.inputParams.uniqueControlSamples),
             bool(resolvedConfig.countingParams.fixControl),
             float(resolvedConfig.countingParams.pseudocount),
         )
-    logger.info("Chromosomes: %s", list(resolvedConfig.genomeParams.chromosomes))
+        logger.debug(
+            "Control paths: %s",
+            [sample.path for sample in resolvedConfig.inputParams.controlSamples],
+        )
+    logger.debug("Chromosomes: %s", chromList)
 
     with tempfile.TemporaryDirectory(prefix="rocco_run_") as runTempDir:
         chrom_cache, normMeta = _build_chrom_cache(
@@ -1916,14 +2038,16 @@ def run_rocco(
             run_id,
             output_dir=runTempDir,
         )
-        logger.info("Combining chromosome solutions")
+        logger.debug("Combining chromosome solutions")
         final_output = combine_chrom_results(
             tmp_chrom_bed_files,
             resolvedConfig.outputParams.outputFile,
             name_features=False,
         )
         if os.path.exists(final_output):
-            logger.info("Final BED output: %s", final_output)
+            with open(final_output, "r", encoding="utf-8") as bedHandle:
+                bedCount = sum(1 for line in bedHandle if line.strip())
+            logger.info("Final BED output: %s (%d peaks)", final_output, bedCount)
 
         peakOutputs = _generate_peak_mode_outputs(
             resolvedConfig,
@@ -2013,13 +2137,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 def _configure_logging(verbose: bool) -> None:
     level = logging.DEBUG if verbose else logging.INFO
+    logFormat = (
+        "%(asctime)s - %(name)s.%(funcName)s - %(levelname)s - %(message)s"
+        if verbose
+        else "%(asctime)s [%(levelname)s] %(message)s"
+    )
     logging.basicConfig(
         level=level,
-        format="%(asctime)s - %(name)s.%(funcName)s - %(levelname)s - %(message)s",
+        format=logFormat,
         force=True,
     )
     logging.getLogger("rocco").setLevel(level)
-    logging.getLogger("ccounts").setLevel(level)
+    logging.getLogger("ccounts").setLevel(logging.DEBUG if verbose else logging.WARNING)
 
 
 def main(argv: Sequence[str] | None = None) -> None:

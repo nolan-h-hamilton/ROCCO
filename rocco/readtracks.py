@@ -655,6 +655,7 @@ def _readNormalizedRegion(
     scaleFactor: float = 1.0,
     lowMemory: bool = False,
     retainRawCounts: bool = False,
+    trimUncovered: bool = False,
 ) -> dict[str, Any] | None:
     binSizeBP = int(reader.grid.binSizeBP)
     nBins = (endBP - startBP + binSizeBP - 1) // binSizeBP
@@ -663,6 +664,7 @@ def _readNormalizedRegion(
     normDtype = np.float32 if lowMemory else np.float64
     rawDtype = np.float32
     scale = float(scaleFactor)
+    anyNonZeroVec = np.zeros(nBins, dtype=bool) if trimUncovered else None
 
     if isinstance(normalization, PairedNormalization):
         nTreat = len(normalization.treatmentIDs)
@@ -684,6 +686,8 @@ def _readNormalizedRegion(
             dstEnd: int,
         ) -> None:
             nonlocal sampleMultipliersVec
+            if anyNonZeroVec is not None:
+                anyNonZeroVec[dstStart:dstEnd] = np.any(block.values > 0.0, axis=0)
             treatRawSlice = block.values[treatRows]
             treatmentAllZeroVec[dstStart:dstEnd] = np.all(
                 treatRawSlice <= 0.0, axis=0
@@ -743,6 +747,21 @@ def _readNormalizedRegion(
         if sampleMultipliersVec is None:
             return None
 
+        if anyNonZeroVec is not None:
+            if not np.any(anyNonZeroVec):
+                return None
+            firstBin = int(np.argmax(anyNonZeroVec))
+            lastBin = int(nBins - np.argmax(anyNonZeroVec[::-1]))
+            normMat = np.ascontiguousarray(normMat[:, firstBin:lastBin])
+            treatmentAllZeroVec = np.ascontiguousarray(
+                treatmentAllZeroVec[firstBin:lastBin]
+            )
+            if rawMat is not None:
+                rawMat = np.ascontiguousarray(rawMat[:, firstBin:lastBin])
+            startBP = startBP + firstBin * binSizeBP
+            nBins = lastBin - firstBin
+            endBP = min(chromLen, startBP + nBins * binSizeBP)
+
         intervalsVec = startBP + np.arange(nBins, dtype=np.int64) * binSizeBP
         blacklistMaskVec = _buildBlacklistMask(
             intervalsVec,
@@ -770,6 +789,8 @@ def _readNormalizedRegion(
     nSamples = len(reader.sampleIDs)
     if nBins <= _MAX_DIRECT_READ_BINS:
         block = reader.readRegion(chrom, startBP, endBP)
+        if anyNonZeroVec is not None:
+            anyNonZeroVec[:] = np.any(block.values > 0.0, axis=0)
         rawMat = block.values.astype(rawDtype, copy=True) if retainRawCounts else None
         if normalization is not None:
             appliedMat = normalization.apply(block)
@@ -798,6 +819,8 @@ def _readNormalizedRegion(
             block = reader.readRegion(chrom, chunkStart, chunkEnd)
             dstStart = (chunkStart - startBP) // binSizeBP
             dstEnd = dstStart + int(block.values.shape[1])
+            if anyNonZeroVec is not None:
+                anyNonZeroVec[dstStart:dstEnd] = np.any(block.values > 0.0, axis=0)
 
             if rawMat is not None:
                 rawMat[:, dstStart:dstEnd] = block.values.astype(
@@ -825,6 +848,18 @@ def _readNormalizedRegion(
                     sampleMultipliersVec = np.full(nSamples, scale, dtype=np.float64)
         if sampleMultipliersVec is None:
             return None
+
+    if anyNonZeroVec is not None:
+        if not np.any(anyNonZeroVec):
+            return None
+        firstBin = int(np.argmax(anyNonZeroVec))
+        lastBin = int(nBins - np.argmax(anyNonZeroVec[::-1]))
+        normMat = np.ascontiguousarray(normMat[:, firstBin:lastBin])
+        if rawMat is not None:
+            rawMat = np.ascontiguousarray(rawMat[:, firstBin:lastBin])
+        startBP = startBP + firstBin * binSizeBP
+        nBins = lastBin - firstBin
+        endBP = min(chromLen, startBP + nBins * binSizeBP)
 
     intervalsVec = startBP + np.arange(nBins, dtype=np.int64) * binSizeBP
     blacklistMaskVec = _buildBlacklistMask(
@@ -878,42 +913,66 @@ def readChromosomeTrack(
 
     chromLen = int(chromSizes[chrom])
     binSizeBP = int(reader.grid.binSizeBP)
-    validRanges: list[tuple[int, int]] = []
-    for sampleID in reader.sampleIDs:
-        try:
-            start, end = reader.chromRange(sampleID, chrom)
-        except ccounts.exceptions.SourceError:
-            logger.warning(
-                "Skipping %s: source %s has no feature range", chrom, sampleID
-            )
-            return None
-        if int(end) > int(start):
-            validRanges.append((int(start), int(end)))
-
-    if not validRanges:
-        logger.warning("Skipping %s: no data found in any input source", chrom)
-        return None
-
-    rawStart = min(s for s, _ in validRanges)
-    rawEnd = max(e for _, e in validRanges)
-    startBP = (rawStart // binSizeBP) * binSizeBP
-    endBP = min(chromLen, ((rawEnd + binSizeBP - 1) // binSizeBP) * binSizeBP)
-    if endBP <= startBP:
-        logger.warning("Skipping %s: snapped interval is empty", chrom)
-        return None
-
-    region = _readNormalizedRegion(
-        reader,
-        normalization,
-        chrom,
-        startBP,
-        endBP,
-        chromLen,
-        (blacklistRanges or {}).get(chrom, ()),
-        scaleFactor=scaleFactor,
-        lowMemory=lowMemory,
-        retainRawCounts=retainRawCounts,
+    hasCachedFn = getattr(reader, "hasCachedChromRange", None)
+    allRangesCached = hasCachedFn is None or all(
+        hasCachedFn(sampleID, chrom) for sampleID in reader.sampleIDs
     )
+
+    if allRangesCached:
+        validRanges: list[tuple[int, int]] = []
+        for sampleID in reader.sampleIDs:
+            try:
+                start, end = reader.chromRange(sampleID, chrom)
+            except ccounts.exceptions.SourceError:
+                logger.warning(
+                    "Skipping %s: source %s has no feature range", chrom, sampleID
+                )
+                return None
+            if int(end) > int(start):
+                validRanges.append((int(start), int(end)))
+
+        if not validRanges:
+            logger.warning("Skipping %s: no data found in any input source", chrom)
+            return None
+
+        rawStart = min(s for s, _ in validRanges)
+        rawEnd = max(e for _, e in validRanges)
+        startBP = (rawStart // binSizeBP) * binSizeBP
+        endBP = min(chromLen, ((rawEnd + binSizeBP - 1) // binSizeBP) * binSizeBP)
+        if endBP <= startBP:
+            logger.warning("Skipping %s: snapped interval is empty", chrom)
+            return None
+
+        region = _readNormalizedRegion(
+            reader,
+            normalization,
+            chrom,
+            startBP,
+            endBP,
+            chromLen,
+            (blacklistRanges or {}).get(chrom, ()),
+            scaleFactor=scaleFactor,
+            lowMemory=lowMemory,
+            retainRawCounts=retainRawCounts,
+        )
+    else:
+        # read uncached chromosomes in one pass and trim leading/trailing empty bins
+        region = _readNormalizedRegion(
+            reader,
+            normalization,
+            chrom,
+            0,
+            chromLen,
+            chromLen,
+            (blacklistRanges or {}).get(chrom, ()),
+            scaleFactor=scaleFactor,
+            lowMemory=lowMemory,
+            retainRawCounts=retainRawCounts,
+            trimUncovered=True,
+        )
+        if region is None:
+            logger.warning("Skipping %s: no data found in any input source", chrom)
+            return None
     if region is None:
         return None
     if np.all(region["blacklistMask"]):

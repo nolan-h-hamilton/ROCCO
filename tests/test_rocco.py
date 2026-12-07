@@ -5148,4 +5148,129 @@ def test_budget_mode_proportional_and_flat(tmp_path, monkeypatch):
     assert capturedBuds["flat"]["chrPoor"] == pytest.approx(0.05)
 
 
+@pytest.mark.correctness
+def test_output_prefix_consistency_and_explicit_output_file_override(tmp_path):
+    sizesFile = tmp_path / "tiny.sizes"
+    sizesFile.write_text("chr1\t20000\n", encoding="utf-8")
+    rng = np.random.default_rng(202612071)
+    bams = []
+    for rep in range(3):
+        frags = [(int(s), 150, 60, 0) for s in rng.integers(0, 19_800, size=60)]
+        for _ in range(25):
+            frags.append((int(8_000 + rng.integers(0, 400)), 150, 60, 0))
+        bp = tmp_path / f"pref_{rep}.bam"
+        _write_paired_bam(bp, {"chr1": 20_000}, {"chr1": frags})
+        bams.append(str(bp))
+
+    prefixPath = tmp_path / "demo_out"
+    baseCfg = {
+        "genomeParams": {"chromSizesFile": str(sizesFile), "useBlacklist": False, "excludeForNorm": []},
+        "inputParams": {"bamFiles": bams},
+        "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC", "threads": 1},
+        "peakParams": {"lengthScaleBP": 1200, "budget": 0.08, "broadMinPeakBP": 300},
+        "outputParams": {"outputPrefix": str(prefixPath)},
+    }
+    res = run_rocco(baseCfg)
+    assert res["outputFile"] == f"{prefixPath}.bed"
+    assert res["narrowPeakFile"] == f"{prefixPath}.narrowPeak"
+    assert res["gappedPeakFile"] == f"{prefixPath}.gappedPeak"
+    assert res["sensitivityFile"] == f"{prefixPath}.sensitivity.tsv"
+    for key in ("outputFile", "narrowPeakFile", "gappedPeakFile", "sensitivityFile"):
+        assert Path(res[key]).is_file()
+
+    # explicit outputFile overrides only the BED path while outputPrefix governs derived outputs
+    explicitBed = tmp_path / "custom_bed.bed"
+    cfgBoth = resolveConfig(
+        {**baseCfg, "outputParams": {"outputFile": str(explicitBed), "outputPrefix": str(tmp_path / "alt_pref")}}
+    )
+    assert cfgBoth.outputParams.outputFile == str(explicitBed.resolve())
+    assert cfgBoth.outputParams.outputPrefix == str((tmp_path / "alt_pref").resolve())
+
+    # explicit scoreMinEffect without peakMode avoids broad-mode collision while explicit both still raises
+    cfgEff = resolveConfig({**baseCfg, "peakParams": {"lengthScaleBP": 1200, "scoreMinEffect": 0.25}})
+    assert cfgEff.peakParams.peakMode == "narrow"
+    with pytest.raises(ValueError, match="Broad peak mode requires z-score optimization"):
+        resolveConfig({**baseCfg, "peakParams": {"lengthScaleBP": 1200, "scoreMinEffect": 0.25, "peakMode": "both"}})
+
+
+@pytest.mark.correctness
+def test_uncached_chrom_single_pass_parity_and_concise_info_logging(tmp_path, caplog):
+    import logging
+
+    # verify two-pointer broad block mapping handles strong runs bridging two broad parents
+    chromCacheBridge = {
+        "chr1": {
+            "intervals": np.arange(0, 600, 100, dtype=np.int64),
+            "solution": np.array([1, 1, 1, 1, 1, 0], dtype=np.uint8),
+            "zScores": np.array([2.0, 2.0, -5.0, 2.0, 2.0, -5.0], dtype=np.float64),
+            "gamma": 0.1,
+            "intervalBP": 100,
+            "endBP": 600,
+            "solveMetadata": {"selectionPenalty": 0.0},
+            "lengthScale": {"scaleBP": 100.0},
+        }
+    }
+    bridgeRecs, bridgeBlocks = ROCCO_IMPL._build_broad_parent_records(
+        chromCacheBridge,
+        {"chr1": {"resolvedBudgetFraction": 0.5}},
+        {"broadScoreLowerBoundZ": 0.25, "broadMaxGapBP": 50, "broadMinPeakBP": 100},
+    )
+    assert bridgeRecs == [("chr1", 0, 200), ("chr1", 300, 500)]
+    assert bridgeBlocks[("chr1", 0, 200)] == [(0, 200)]
+    assert bridgeBlocks[("chr1", 300, 500)] == [(300, 500)]
+
+    # run 2 chroms with chrX excluded from norm so chrX takes the uncached single-pass trim path
+    sizes = {"chr1": 40_000, "chrX": 40_000}
+    sizesFile = tmp_path / "two_uncached.sizes"
+    sizesFile.write_text("chr1\t40000\nchrX\t40000\n", encoding="utf-8")
+    rng = np.random.default_rng(202612072)
+    bams = []
+    for rep in range(3):
+        fragsByC = {}
+        for c in ("chr1", "chrX"):
+            frags = [(int(s), 150, 60, 0) for s in rng.integers(5_000, 35_000, size=80)]
+            for _ in range(30):
+                frags.append((int(18_000 + rng.integers(0, 400)), 150, 60, 0))
+            fragsByC[c] = frags
+        bp = tmp_path / f"unc_{rep}.bam"
+        _write_paired_bam(bp, sizes, fragsByC)
+        bams.append(str(bp))
+
+    cfgDict = {
+        "genomeParams": {"chromSizesFile": str(sizesFile), "useBlacklist": False, "excludeForNorm": ["chrX"]},
+        "inputParams": {"bamFiles": bams},
+        "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC", "threads": 1},
+        "peakParams": {"lengthScaleBP": 1200, "budget": 0.05, "broadMinPeakBP": 300},
+        "outputParams": {"outputPrefix": str(tmp_path / "log_check")},
+    }
+    with caplog.at_level(logging.INFO, logger="rocco"):
+        caplog.clear()
+        res = run_rocco(cfgDict)
+    infoMsgs = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert 8 <= len(infoMsgs) <= 20
+    assert not any("Reading chromosome track:" in m for m in infoMsgs)
+    assert not any("Dawid-Skene budget estimate:" in m for m in infoMsgs)
+    assert not any("rocco_broad_scored_" in m for m in infoMsgs)
+    assert any(m.startswith("Final narrowPeak output:") for m in infoMsgs)
+    assert any(m.startswith("Final gappedPeak output:") for m in infoMsgs)
+
+    # verify chrX track read via uncached single-pass matches explicit cached chromRange read
+    resolved = resolveConfig(cfgDict)
+    with ROCCO_READTRACKS.openCcountsReader(resolved, chromSizes=resolved.genomeParams.chromSizes) as rUncached, \
+         ROCCO_READTRACKS.openCcountsReader(resolved, chromSizes=resolved.genomeParams.chromSizes) as rCached:
+        normUnc, _ = ROCCO_READTRACKS.buildNormalization(rUncached, resolved, resolved.genomeParams.chromSizes, {})
+        normCac, _ = ROCCO_READTRACKS.buildNormalization(rCached, resolved, resolved.genomeParams.chromSizes, {})
+        for sid in rCached.sampleIDs:
+            rCached.chromRange(sid, "chrX")
+        trUnc = ROCCO_READTRACKS.readChromosomeTrack(rUncached, normUnc, "chrX", resolved.genomeParams.chromSizes, {})
+        trCac = ROCCO_READTRACKS.readChromosomeTrack(rCached, normCac, "chrX", resolved.genomeParams.chromSizes, {})
+    assert trUnc is not None and trCac is not None
+    assert trUnc["startBP"] == trCac["startBP"]
+    assert trUnc["endBP"] == trCac["endBP"]
+    np.testing.assert_array_equal(trUnc["intervals"], trCac["intervals"])
+    np.testing.assert_allclose(trUnc["normMatrix"], trCac["normMatrix"], rtol=0.0, atol=1e-12)
+    assert Path(res["outputFile"]).is_file()
+
+
+
 

@@ -10,6 +10,9 @@
   - [Input/Output](#inputoutput)
   - [Running and configuring ROCCO](#running-and-configuring-rocco)
     - [Key parameters](#key-parameters)
+    - [Diagnostics](#diagnostics)
+    - [Examples](#examples)
+      - [Bulk ATAC-seq (`hg38`)](#bulk-atac-seq-hg38)
   - [Paper/Citation](#papercitation)
   - [Installation](#installation)
     - [PyPI (`pip`)](#pypi-pip)
@@ -84,17 +87,55 @@ genomeParams:
 
 ### Key parameters
 
-Many consequential parameters are data-derived in ROCCO, so tuning
-burden should be modest for typical cases. But users can
+Many consequential parameters are data-derived in ROCCO so that
+tuning burden should be low in typical use cases. But users can
 choose to override these if needed for problem-specific tuning. Some
 key parameters include:
 
-* `peakParams.budget` (default: `null`, domain: `(0, 1]`): bounds the proportion of the genome which can be covered by peaks, i.e., smaller budgets make ROCCO more selective. When left unset, budgets are data-derived for each chromosome automatically. If set manually, per-chromosome budgets are rescaled proportionally so their mappable-weighted genome-wide mean matches `budget`.
-* `peakParams.gamma` (default: `0.5`, domain: `[0, inf.)` or `'auto'`): controls peak resolution - smaller gammas yield finer peaks. Setting `gamma: auto` scales the transition penalty automatically by the empirical null SD of scores and bin size for consistency across assays and resolutions.
-* `peakParams.scaleChromBudgets` (default: `1.0`, domain: `(0, inf.)`): scales the data-derived per-chromosome budgets up (`> 1.0`, less stringent) or down (`< 1.0`, more stringent).
+* `peakParams.budget` (default: `null`, domain: `(0, 1]`): bounds the proportion of the genome which can be covered by peaks, i.e., smaller budgets make ROCCO more selective. When left unset, budgets are data-derived for each chromosome automatically.
+
+* `peakParams.budgetMode` (default: `'proportional'`, domain: `'proportional'` or `'flat'`): controls how a manual `peakParams.budget` is applied across chromosomes. `'proportional'` rescales data-derived per-chromosome budgets so their genome-wide mean matches `budget`. `'flat'` applies a single scalar `budget` uniformly to every chromosome (requires `peakParams.budget` to be set). Note that `flat` will raise if `peakParams.budget` is not set.
+
+* `peakParams.scaleChromBudgets` (default: `1.0`, domain: `(0, inf.)`): scales the data-derived per-chromosome budgets up (`> 1.0`, less stringent) or down (`< 1.0`, more stringent)
+
+* `peakParams.gamma` (default: `0.5`, domain: `[0, inf.)` or `'auto'`): controls peak resolution - smaller gammas yield finer, more numerous peaks. Setting `gamma: auto` scales the transition penalty automatically with an *experimental* weight on the data-derived null SD of scores (and bin size).
+
+
 * `peakParams.lengthScaleBP` (default: `null`, domain: positive integer in bp): overrides automatic feature length-scale estimation, controlling the local background window, smoothing, and correlation span for budget estimation and peak significance scoring.
 
-`
+### Diagnostics
+
+See `<outputPrefix>.sensitivity.tsv` (written alongside the output BED by default; disable with `outputParams.writeSensitivity: false`) to check how results may depend on selected or estimated parameters. `jaccardVsDefault` measures similarity in peak calls
+to those obtained using the chosen/estimated parameters.
+
+* `chrom`: `GENOME_WIDE` aggregate or chromosome name
+* `axis`, `setting`, `value`, `isDefault`: perturbed parameter axis, display label, numeric value, and whether it matches the active run
+* `budgetPct`, `pooledBudgetPct`: resolved active vs. pooled mappable coverage budget (%)
+* `shBgToNull`: ratio of shared chromatin background SD to median replicate null SD
+* `selectedPct`, `peakCount`, `medianWidthBP`: resulting mappable coverage (%), peak count, and median peak width (bp)
+* `jaccardVsDefault`: bin-level Jaccard overlap of selected loci against the active run
+
+### Examples
+
+#### Bulk ATAC-seq (`hg38`)
+
+```shell
+for acc in ENCFF326QXM ENCFF447ZRG ENCFF462RHM ENCFF495DQP; do
+  wget "https://www.encodeproject.org/files/${acc}/@@download/${acc}.bam"
+done
+```
+
+```yaml
+genomeParams:
+  name: hg38
+inputParams:
+  files:
+    - ENCFF326QXM.bam
+    - ENCFF447ZRG.bam
+    - ENCFF462RHM.bam
+    - ENCFF495DQP.bam
+```
+
 
 ## Paper/Citation
 

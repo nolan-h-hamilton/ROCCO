@@ -1576,8 +1576,16 @@ def _parsePeakConfig(
         "peakParams.scoreLowerBoundZ",
         minVal=0.0,
     )
+    hasBroadLowerBound = _cfgHas(configMap, "peakParams.broadScoreLowerBoundZ")
+    defaultBroadLowerBoundZ = min(0.25, float(scoreLowerBoundZ))
     broadScoreLowerBoundZ = checkFloat(
-        _cfgGet(configMap, "peakParams.broadScoreLowerBoundZ", 0.25),
+        _cfgGet(
+            configMap,
+            "peakParams.broadScoreLowerBoundZ",
+            defaultBroadLowerBoundZ,
+        )
+        if hasBroadLowerBound
+        else defaultBroadLowerBoundZ,
         "peakParams.broadScoreLowerBoundZ",
         minVal=0.0,
     )
@@ -1604,8 +1612,12 @@ def _parsePeakConfig(
         else checkInt(rawMinLengthBP, "peakParams.minLengthBP", minVal=1)
     )
 
+    hasPeakMode = _cfgHas(configMap, "peakParams.peakMode")
+    defaultPeakMode = "both" if scoreMinEffect is None else "narrow"
     peakMode = checkChoice(
-        _cfgGet(configMap, "peakParams.peakMode", None),
+        _cfgGet(configMap, "peakParams.peakMode", defaultPeakMode)
+        if hasPeakMode
+        else defaultPeakMode,
         "peakParams.peakMode",
         _VALID_PEAK_MODES,
         allowNone=True,
@@ -1712,14 +1724,6 @@ def _parseOutputConfig(
     configMap: Mapping[str, Any],
     baseDir: Path,
 ) -> OutputConfig:
-    outputFileRaw = checkStr(
-        _cfgGet(configMap, "outputParams.outputFile", "rocco_peaks.bed"),
-        "outputParams.outputFile",
-    )
-    if outputFileRaw is None:
-        raise ValueError("`outputParams.outputFile` must be a non-empty path")
-    outputFile = _resolveRelativePath(outputFileRaw, baseDir)
-
     prefixRaw = checkStr(
         _cfgGet(configMap, "outputParams.outputPrefix", None),
         "outputParams.outputPrefix",
@@ -1728,6 +1732,22 @@ def _parseOutputConfig(
     outputPrefix = (
         None if prefixRaw is None else _resolveRelativePath(prefixRaw, baseDir)
     )
+
+    hasOutputFile = _cfgHas(configMap, "outputParams.outputFile")
+    rawOutputFileVal = (
+        _cfgGet(configMap, "outputParams.outputFile", None) if hasOutputFile else None
+    )
+    if outputPrefix is not None and (not hasOutputFile or rawOutputFileVal is None):
+        outputFile = f"{outputPrefix}.bed"
+    else:
+        outputFileRaw = checkStr(
+            rawOutputFileVal if hasOutputFile else "rocco_peaks.bed",
+            "outputParams.outputFile",
+        )
+        if outputFileRaw is None:
+            raise ValueError("`outputParams.outputFile` must be a non-empty path")
+        outputFile = _resolveRelativePath(outputFileRaw, baseDir)
+
     writeSensitivity = checkBool(
         _cfgGet(configMap, "outputParams.writeSensitivity", True),
         "outputParams.writeSensitivity",

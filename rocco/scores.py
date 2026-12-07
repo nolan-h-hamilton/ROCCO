@@ -1219,7 +1219,7 @@ def score_peaks_from_gls(
         )
         mu0 = float(mu0Raw) if np.isfinite(mu0Raw) else 0.0
         sig0 = float(sig0Raw) if (np.isfinite(sig0Raw) and sig0Raw > 1.0e-6) else 1.0
-        logger.info(
+        logger.debug(
             "GLS peak empirical null (%d pooled loci): mu0=%.4f, sig0=%.4f (%s)",
             int(pooledTVec.size),
             mu0,
@@ -1330,7 +1330,7 @@ def score_peaks_from_gls(
                 f"{sigValsOutVec[idx]}\t{negLog10PVec[idx]}\t{negLog10QVec[idx]}\t"
                 f"{int(offsetsVec[idx])}\n"
             )
-    logger.info("GLS-scored narrowPeak output written to %s (%d peaks)", outPath, nPeaks)
+    logger.debug("GLS-scored narrowPeak output written to %s (%d peaks)", outPath, nPeaks)
     return sigValsVec, bed6ScoresVec, pvalsVec, qvalsVec
 
 
