@@ -4866,3 +4866,169 @@ def test_w6_direct_gls_peak_scoring_and_control_adjusted_peaks(tmp_path):
     hiSig = max(float(r[6]) for r in npRows if int(r[1]) < 56_500 and int(r[2]) > 54_800)
     assert hiSig > medSig > 0.1
 
+
+@pytest.mark.correctness
+def test_baseline_floor_desert_suppression_and_pipeline_wiring(tmp_path, monkeypatch):
+    rng = np.random.default_rng(20261208)
+    nBins, stepBP = 6000, 100
+    # first half is closed zero-baseline desert with weak shared bumps (x = 1) and second half is open euchromatin
+    mat = np.zeros((4, nBins), dtype=np.float64)
+    for start in range(100, 2800, 40):
+        mat[:, start : start + 8] = 1.0 + rng.uniform(0.0, 0.15, size=(4, 8))
+    mat[:, 3000:] = 2.5 + rng.exponential(0.5, size=(4, 3000))
+    for start in range(3200, 5800, 250):
+        mat[:, start : start + 12] += rng.gamma(6.0, 2.5, size=(4, 12))
+
+    scUnfl, detUnfl = score_loci_wls(
+        mat, interval_bp=stepBP, baseline_window_bp=30_000, return_details=True
+    )
+    scFloor, detFloor = score_loci_wls(
+        mat, interval_bp=stepBP, baseline_window_bp=30_000, return_details=True, baselineFloor=1.0
+    )
+    bumpMask = np.zeros(nBins, dtype=bool)
+    for start in range(100, 2800, 40):
+        bumpMask[start : start + 8] = True
+    # floor suppresses zero-cliff desert bumps while leaving open-chromatin centering unchanged
+    assert float(np.median(scUnfl[bumpMask])) > 0.25
+    assert float(np.median(scFloor[bumpMask])) < 0.0
+    assert np.allclose(
+        detFloor["centered_matrix"][:, 3300:5700],
+        detUnfl["centered_matrix"][:, 3300:5700],
+        atol=1.0e-12,
+    )
+    for badFloor in (-0.5, float("nan"), float("inf"), True):
+        with pytest.raises((ValueError, TypeError)):
+            score_loci_wls(mat, interval_bp=stepBP, baselineFloor=badFloor)
+        with pytest.raises((ValueError, TypeError)):
+            estimateDawidSkeneBudget(mat, stepBP=stepBP, baselineFloor=badFloor)
+
+    # budget pass 1 + subsampled EM matches pass 2 exactly for both narrow (smoothBins=1) and broad (smoothBins>1)
+    desertMat = np.zeros((4, 10_000), dtype=np.float64)
+    for start in range(50, 9900, 35):
+        desertMat[:, start : start + 7] = 1.1 + rng.uniform(0.0, 0.1, size=(4, 7))
+    for start in range(200, 9800, 400):
+        desertMat[:, start : start + 8] += 14.0 + rng.uniform(0.0, 2.0, size=(4, 8))
+
+    for scaleBP in (1500.0, 6000.0):
+        unflBud = estimateDawidSkeneBudget(
+            desertMat, stepBP=stepBP, scaleBP=scaleBP, baselineWindowBP=30_000
+        )
+        exactBud, exactMeta = estimateDawidSkeneBudget(
+            desertMat,
+            stepBP=stepBP,
+            scaleBP=scaleBP,
+            baselineWindowBP=30_000,
+            baselineFloor=1.0,
+            returnDetails=True,
+        )
+        summ = summarizeChromosomeNullScale(
+            desertMat,
+            stepBP=stepBP,
+            scaleBP=scaleBP,
+            baselineWindowBP=30_000,
+            baselineFloor=1.0,
+            maxSubsample=200_000,
+            probeWindowsBP=(20_000, 30_000, 60_000),
+        )
+        fin = finalizeChromosomeBudgets({"chr1": summ})["chr1"]
+        assert exactMeta["baselineFloor"] == pytest.approx(1.0)
+        assert fin["budgetFraction"] == pytest.approx(exactBud, abs=1.0e-6)
+        assert fin["thresholdBudgets"] == pytest.approx(exactMeta["thresholdBudgets"], abs=1.0e-6)
+        assert fin["replicateNullSds"] == pytest.approx(exactMeta["replicateNullSds"], rel=1.0e-12)
+        # floor collapses inflated desert bump occupancy toward the true ~2% peak fraction
+        assert unflBud > 0.12
+        assert exactBud < 0.05
+
+        probeBuds = ROCCO_INFERENCE.finalizeProbeWindowBudgets(
+            {"chr1": summ}, (20_000, 30_000, 60_000), primaryWindowBP=30_000
+        )
+        assert probeBuds[30_000]["chr1"]["budgetFraction"] == pytest.approx(exactBud, abs=1.0e-6)
+        assert all(probeBuds[w]["chr1"]["budgetFraction"] < 0.05 for w in (20_000, 60_000))
+
+    # floored GLS details passed into summarizeChromosomeNullScale must not distort unfloored null scales
+    summWithGls = summarizeChromosomeNullScale(
+        mat,
+        stepBP=stepBP,
+        scaleBP=2000.0,
+        baselineWindowBP=30_000,
+        priorVariance=detFloor["prior_variance"],
+        sampleScales=detFloor["sample_scales"],
+        deadReplicates=detFloor["dead_replicates"],
+        bgReplicateVar=detFloor["bgReplicateVarVec"],
+        bgResidualAutocorr=detFloor["bgResidualAutocorrVec"],
+        glsMean=detFloor["mean"],
+        glsStandardError=detFloor["standard_error"],
+        baselineFloor=1.0,
+    )
+    summStandalone = summarizeChromosomeNullScale(
+        mat,
+        stepBP=stepBP,
+        scaleBP=2000.0,
+        baselineWindowBP=30_000,
+        sampleScales=detFloor["sample_scales"],
+        deadReplicates=detFloor["dead_replicates"],
+        baselineFloor=1.0,
+    )
+    assert np.allclose(summWithGls["sigOutVec"], summStandalone["sigOutVec"], rtol=1.0e-12)
+
+    # sparse high-multiplier track rescales baselineFloor by invLogDivisor so true peaks survive
+    sparseMat = np.zeros((4, 8000), dtype=np.float64)
+    for rep in range(4):
+        nz = rng.random(8000) < 0.03
+        sparseMat[rep, nz] = 12.0 + rng.exponential(2.0, size=int(np.count_nonzero(nz)))
+    for start in range(200, 7800, 350):
+        sparseMat[:, start : start + 10] += 60.0 + rng.uniform(0.0, 10.0, size=(4, 10))
+    spBud, spMeta = estimateDawidSkeneBudget(
+        sparseMat, stepBP=stepBP, scaleBP=1500.0, baselineFloor=1.0, returnDetails=True
+    )
+    assert spMeta["logDivisor"] > 2.0
+    assert 0.01 < spBud < 0.08
+
+    # end-to-end run_rocco resolves RPGC scaleFactor, CPM calibration-block mean, and None with controls
+    sizesPath, tBams, cBams = _make_control_bams(tmp_path, 20261208)
+    seenWlsFloors: list[float | None] = []
+    seenBudFloors: list[float | None] = []
+    realWls = ROCCO_IMPL.score_loci_wls
+    realSumm = ROCCO_IMPL.summarizeChromosomeNullScale
+
+    def _spyWls(*args, **kwargs):
+        seenWlsFloors.append(kwargs.get("baselineFloor"))
+        return realWls(*args, **kwargs)
+
+    def _spySumm(*args, **kwargs):
+        seenBudFloors.append(kwargs.get("baselineFloor"))
+        return realSumm(*args, **kwargs)
+
+    monkeypatch.setattr(ROCCO_IMPL, "score_loci_wls", _spyWls)
+    monkeypatch.setattr(ROCCO_IMPL, "summarizeChromosomeNullScale", _spySumm)
+
+    baseCfg = {
+        "genomeParams": {"chromSizesFile": str(sizesPath), "useBlacklist": False, "excludeForNorm": []},
+        "inputParams": {"bamFiles": tBams},
+        "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC", "scaleFactor": 2.5, "threads": 1},
+        "peakParams": {"lengthScaleBP": 1200, "peakMode": None},
+        "outputParams": {"outputFile": str(tmp_path / "bf_rpgc.bed"), "writeSensitivity": False},
+    }
+    run_rocco(baseCfg)
+    assert seenWlsFloors == [pytest.approx(2.5)] and seenBudFloors == [pytest.approx(2.5)]
+
+    seenWlsFloors.clear()
+    seenBudFloors.clear()
+    run_rocco({
+        **baseCfg,
+        "countingParams": {"intervalSizeBP": 100, "normMethod": "CPM", "threads": 1},
+        "outputParams": {"outputFile": str(tmp_path / "bf_cpm.bed"), "writeSensitivity": False},
+    })
+    assert len(seenWlsFloors) == 1 and seenWlsFloors[0] is not None and seenWlsFloors[0] > 0.0
+    assert seenBudFloors == seenWlsFloors
+
+    seenWlsFloors.clear()
+    seenBudFloors.clear()
+    run_rocco({
+        **baseCfg,
+        "inputParams": {"bamFiles": tBams, "bamFilesControl": cBams},
+        "outputParams": {"outputFile": str(tmp_path / "bf_ctrl.bed"), "writeSensitivity": False},
+    })
+    assert seenWlsFloors == [None] and seenBudFloors == [None]
+
+

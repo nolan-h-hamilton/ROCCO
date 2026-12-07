@@ -14,8 +14,10 @@ from ._cChecking cimport (
     checkBudgetParamsC,
     checkContig1dF64C,
     checkContig2dF32C,
+    checkFiniteF64C,
     checkIndexVec1dC,
     checkMaskedRowsFiniteC,
+    checkNonNegFiniteF64C,
     checkNonNegIntC,
     checkPosFiniteF64C,
     checkPosIntC,
@@ -411,6 +413,9 @@ cdef int _tileMedianCenterRowC(
     double *smoothTilesPtr,
     double *windowBufPtr,
     double *scratchPtr,
+    int applyBaselineFloor=0,
+    double baselineFloor=0.0,
+    double *fallbackBaselineOut=NULL,
 ) noexcept nogil:
     r"""Center a track by its smoothed tile-median baseline and compact valid interior loci."""
     cdef Py_ssize_t tileIdx, tileStartIdx, tileEndIdx, locusIdx, validIdx
@@ -451,8 +456,13 @@ cdef int _tileMedianCenterRowC(
                 rowPtr[validIdx] = binVal
                 validIdx += 1
         globalMedian = _medianInPlaceC(scratchPtr, numEvalValid)
+        if fallbackBaselineOut != NULL:
+            fallbackBaselineOut[0] = globalMedian
+        baselineVal = globalMedian
+        if applyBaselineFloor != 0 and baselineVal < baselineFloor:
+            baselineVal = baselineFloor
         for validIdx in range(numEvalValid):
-            rowPtr[validIdx] -= globalMedian
+            rowPtr[validIdx] -= baselineVal
         return 0
 
     # pass 2 linearly interpolates missing tiles with constant edge clamping
@@ -491,6 +501,8 @@ cdef int _tileMedianCenterRowC(
         if validMaskPtr[locusIdx] == 0:
             continue
         baselineVal = _interpTileCenterC(smoothTilesPtr, numTiles, invTileBins, locusIdx)
+        if applyBaselineFloor != 0 and baselineVal < baselineFloor:
+            baselineVal = baselineFloor
         rowPtr[validIdx] = rowPtr[locusIdx] - baselineVal
         validIdx += 1
     return 1
@@ -827,6 +839,8 @@ def summarizeDawidSkeneNullC(
     Py_ssize_t interiorEnd=-1,
     probeWindowsBP=None,
     Py_ssize_t probeMaxSubsample=_DEFAULT_PROBE_MAX_SUBSAMPLE,
+    int applyBaselineFloor=0,
+    double baselineFloor=0.0,
 ):
     r"""Collect per-replicate lower-bulk scales, optional spatial-block scales, and optional probe-window summaries in O(n) memory."""
     cdef int isFloat32, numReplicates, numActiveReps, smoothBins
@@ -845,6 +859,11 @@ def summarizeDawidSkeneNullC(
     checkPosIntC(baselineWindowBP, "baselineWindowBP")
     checkPosFiniteF64C(soloTailZ, "soloTailZ")
     checkUnitIntervalF64C(soloTailAlpha, "soloTailAlpha", False, False)
+    if applyBaselineFloor != 0:
+        if applyLog2p1 != 0:
+            checkNonNegFiniteF64C(baselineFloor, "baselineFloor")
+        else:
+            checkFiniteF64C(baselineFloor, "baselineFloor")
     if maxSubsample < 1024:
         maxSubsample = 1024
     if probeMaxSubsample < 1024:
@@ -1010,6 +1029,30 @@ def summarizeDawidSkeneNullC(
     if stride < 1:
         stride = 1
     numSubLoci = (numEvalValid + stride - 1) // stride
+
+    cdef double effBaselineFloor = 0.0
+    if applyBaselineFloor != 0:
+        if applyLog2p1 != 0:
+            effBaselineFloor = log2((baselineFloor if baselineFloor > 0.0 else 0.0) * invLogDivisor + 1.0)
+        else:
+            effBaselineFloor = baselineFloor
+
+    cdef long long[::1] subLocusIdxView = None
+    cdef Py_ssize_t nextSubValidIdx
+    if returnSubsampled != 0 and applyBaselineFloor != 0 and smoothBins <= 1:
+        subLocusIdxVec = np.empty(numSubLoci, dtype=np.int64)
+        subLocusIdxView = subLocusIdxVec
+        with nogil:
+            validIdx = 0
+            nextSubValidIdx = 0
+            subIdx = 0
+            for locusIdx in range(evalStart, evalEnd):
+                if validMaskU8View[locusIdx] != 0:
+                    if validIdx == nextSubValidIdx:
+                        subLocusIdxView[subIdx] = locusIdx
+                        subIdx += 1
+                        nextSubValidIdx += stride
+                    validIdx += 1
 
     cdef int tileBins = _DEFAULT_TILE_BP_C // stepBP if stepBP <= _DEFAULT_TILE_BP_C else 1
     cdef Py_ssize_t numTiles = (numLoci + tileBins - 1) // tileBins
@@ -1183,6 +1226,12 @@ def summarizeDawidSkeneNullC(
     cdef double pMedianVal, pSLowVal, pSTrimVal, pTieFracVal
     cdef double invSampleCount, invActiveDof, welfordDelta, crossVarVal, deltaVal
     cdef double invTileBins = 1.0 / <double>tileBins
+    cdef double fallbackBaseline = 0.0, baseVal = 0.0, shiftVal = 0.0, shiftSum = 0.0
+    cdef int smoothLeftRadius = smoothBins >> 1
+    cdef int smoothRightRadius = smoothBins - 1 - smoothLeftRadius
+    cdef int smoothOffset
+    cdef double invSmoothBins = 1.0 / <double>smoothBins if smoothBins > 1 else 1.0
+    cdef Py_ssize_t nbrIdx
     cdef Py_ssize_t repPosCount, pRepPosCount
     cdef Py_ssize_t bStart, bEnd, bLen, bSubStart, bSubEnd, bSubLen, bPosCount
 
@@ -1197,12 +1246,14 @@ def summarizeDawidSkeneNullC(
             if status != 0:
                 break
 
+            fallbackBaseline = 0.0
             hasValidTiles = _tileMedianCenterRowC(
                 &rowView[0], &validMaskU8View[0], numLoci, evalStart, evalEnd, numEvalValid,
                 tileBins, numTiles, minValidPerTile, smoothTileWindow,
                 &tileBufView[0], &tileValsView[0], &tileValidView[0],
                 &interpTilesView[0], &smoothTilesView[0], &windowBufView[0],
                 &scratchView[0],
+                0, 0.0, &fallbackBaseline,
             )
 
             if smoothBins > 1:
@@ -1218,14 +1269,46 @@ def summarizeDawidSkeneNullC(
                         hasVariation = 1
                         break
 
-            # online mean and variance recurrence avoids cancellation across strided loci
+            # cache per-locus baseline-floor deficit in free scratchView so smoothed shifts match pass 2
+            if returnSubsampled != 0 and applyBaselineFloor != 0 and hasValidTiles != 0 and smoothBins > 1:
+                validIdx = 0
+                for locusIdx in range(evalStart, evalEnd):
+                    if validMaskU8View[locusIdx] != 0:
+                        baseVal = _interpTileCenterC(&smoothTilesView[0], numTiles, invTileBins, locusIdx)
+                        scratchView[validIdx] = effBaselineFloor - baseVal if baseVal < effBaselineFloor else 0.0
+                        validIdx += 1
+
+            # online mean and variance recurrence keeps unfloored null scales while flooring only cached exceedances
             invSampleCount = 1.0 / <double>(activePos + 1)
             subIdx = 0
             validIdx = 0
             while validIdx < numEvalValid:
                 curVal = rowView[validIdx]
                 if returnSubsampled != 0:
-                    smoothedSubView[activePos, subIdx] = <float>curVal
+                    if applyBaselineFloor != 0:
+                        if hasValidTiles == 0:
+                            shiftVal = effBaselineFloor - fallbackBaseline if fallbackBaseline < effBaselineFloor else 0.0
+                        elif smoothBins > 1:
+                            shiftSum = 0.0
+                            for smoothOffset in range(-smoothLeftRadius, smoothRightRadius + 1):
+                                nbrIdx = validIdx + smoothOffset
+                                if nbrIdx < 0:
+                                    nbrIdx = 0
+                                elif nbrIdx >= numEvalValid:
+                                    nbrIdx = numEvalValid - 1
+                                shiftSum += scratchView[nbrIdx]
+                            shiftVal = shiftSum * invSmoothBins
+                        else:
+                            baseVal = _interpTileCenterC(
+                                &smoothTilesView[0],
+                                numTiles,
+                                invTileBins,
+                                <Py_ssize_t>subLocusIdxView[subIdx],
+                            )
+                            shiftVal = effBaselineFloor - baseVal if baseVal < effBaselineFloor else 0.0
+                        smoothedSubView[activePos, subIdx] = <float>(curVal - shiftVal)
+                    else:
+                        smoothedSubView[activePos, subIdx] = <float>curVal
                 welfordDelta = curVal - meanSmSubView[subIdx]
                 meanSmSubView[subIdx] += welfordDelta * invSampleCount
                 empCrossVarSubView[subIdx] += welfordDelta * (curVal - meanSmSubView[subIdx])
@@ -1297,7 +1380,20 @@ def summarizeDawidSkeneNullC(
                         for probePos in range(numProbeSubLoci):
                             curVal = rowView[<Py_ssize_t>probeValidPosView[probePos]]
                             probeRowTmpView[probePos] = curVal
-                            probeSubView[probeIdx, activePos, probePos] = <float>curVal
+                            if applyBaselineFloor != 0:
+                                if hasValidTiles == 0:
+                                    baseVal = fallbackBaseline
+                                else:
+                                    baseVal = _interpTileCenterC(
+                                        &smoothTilesView[0],
+                                        numTiles,
+                                        invTileBins,
+                                        <Py_ssize_t>probeLocusIdxView[probePos],
+                                    )
+                                shiftVal = effBaselineFloor - baseVal if baseVal < effBaselineFloor else 0.0
+                                probeSubView[probeIdx, activePos, probePos] = <float>(curVal - shiftVal)
+                            else:
+                                probeSubView[probeIdx, activePos, probePos] = <float>curVal
                             welfordDelta = curVal - probeMeanSubView[probeIdx, probePos]
                             probeMeanSubView[probeIdx, probePos] += welfordDelta * invSampleCount
                             probeCrossVarSubView[probeIdx, probePos] += (
@@ -1326,7 +1422,17 @@ def summarizeDawidSkeneNullC(
                             )
                             curVal = rowView[<Py_ssize_t>probeValidPosView[probePos]] + deltaVal
                             probeRowTmpView[probePos] = curVal
-                            probeSubView[probeIdx, activePos, probePos] = <float>curVal
+                            if applyBaselineFloor != 0:
+                                baseVal = _interpTileCenterC(
+                                    &probeSmoothTilesView[0],
+                                    numTiles,
+                                    invTileBins,
+                                    <Py_ssize_t>probeLocusIdxView[probePos],
+                                )
+                                shiftVal = effBaselineFloor - baseVal if baseVal < effBaselineFloor else 0.0
+                                probeSubView[probeIdx, activePos, probePos] = <float>(curVal - shiftVal)
+                            else:
+                                probeSubView[probeIdx, activePos, probePos] = <float>curVal
                             welfordDelta = curVal - probeMeanSubView[probeIdx, probePos]
                             probeMeanSubView[probeIdx, probePos] += welfordDelta * invSampleCount
                             probeCrossVarSubView[probeIdx, probePos] += (
@@ -1474,6 +1580,8 @@ def fitDawidSkeneThresholdsC(
     double maxBudget=_DEFAULT_MAX_BUDGET,
     double minLogLikGain=_DEFAULT_MIN_LOG_LIK_GAIN,
     double minClassSeparation=_DEFAULT_MIN_CLASS_SEPARATION,
+    int applyBaselineFloor=0,
+    double baselineFloor=0.0,
 ):
     """Count cross-replicate threshold exceedances and fit two-class Binomial EM per threshold row.
 
@@ -1498,8 +1606,19 @@ def fitDawidSkeneThresholdsC(
     checkPosIntC(baselineWindowBP, "baselineWindowBP")
     checkPosFiniteF64C(logDivisor, "logDivisor")
     checkBudgetParamsC(minBudget, maxBudget, minLogLikGain, minClassSeparation)
+    if applyBaselineFloor != 0:
+        if applyLog2p1 != 0:
+            checkNonNegFiniteF64C(baselineFloor, "baselineFloor")
+        else:
+            checkFiniteF64C(baselineFloor, "baselineFloor")
 
     cdef double invLogDivisor = 1.0 / logDivisor
+    cdef double effBaselineFloor = 0.0
+    if applyBaselineFloor != 0:
+        if applyLog2p1 != 0:
+            effBaselineFloor = log2((baselineFloor if baselineFloor > 0.0 else 0.0) * invLogDivisor + 1.0)
+        else:
+            effBaselineFloor = baselineFloor
     threshArrMat = checkThresholdMatC(threshMat, numActiveReps, "threshMat")
     cdef int numThresholds = <int>threshArrMat.shape[0]
 
@@ -1603,6 +1722,7 @@ def fitDawidSkeneThresholdsC(
                 &tileBufView[0], &tileValsView[0], &tileValidView[0],
                 &interpTilesView[0], &smoothTilesView[0], &windowBufView[0],
                 &scratchView[0],
+                applyBaselineFloor, effBaselineFloor, NULL,
             )
 
             if smoothBins > 1:

@@ -549,6 +549,8 @@ def _build_chrom_cache(
 
         # build genome-wide 4w block prior across normalization chromosomes before per-chrom reads
         blockSummaries: list[dict[str, Any]] = []
+        blockRawSum = 0.0
+        blockRawCount = 0
         if len(inputCfg.samples) >= 3:
             for calBlock in sampleCalibrationBlocks(
                 reader,
@@ -561,6 +563,15 @@ def _build_chrom_cache(
                 nBlocks=_DEFAULT_PRIOR_BLOCK_COUNT,
                 lowMemory=lowMemory,
             ):
+                blockControlsApplied = bool(calBlock.get("controlsApplied", False))
+                blkStart = int(calBlock["interiorStart"])
+                blkEnd = int(calBlock["interiorEnd"])
+                if not blockControlsApplied:
+                    blkValidMask = np.asarray(calBlock["validMask"], dtype=bool)[blkStart:blkEnd]
+                    if np.any(blkValidMask):
+                        blkSliceMat = calBlock["normMatrix"][:, blkStart:blkEnd][:, blkValidMask]
+                        blockRawSum += float(np.sum(blkSliceMat, dtype=np.float64))
+                        blockRawCount += int(blkSliceMat.size)
                 blockSummaries.append(
                     summarizeCalibrationBlock(
                         calBlock["normMatrix"],
@@ -568,12 +579,12 @@ def _build_chrom_cache(
                         scaleBP=float(lengthScaleMeta["scaleBP"]),
                         baselineWindowBP=baselineWindowBP,
                         validMask=calBlock["validMask"],
-                        interiorStart=int(calBlock["interiorStart"]),
-                        interiorEnd=int(calBlock["interiorEnd"]),
+                        interiorStart=blkStart,
+                        interiorEnd=blkEnd,
                         lowerBoundZ=peakCfg.scoreLowerBoundZ,
                         priorDf=peakCfg.scorePriorDF,
                         minEffect=peakCfg.scoreMinEffect,
-                        applyLog2p1=not bool(calBlock.get("controlsApplied", False)),
+                        applyLog2p1=not blockControlsApplied,
                     )
                 )
         blockPrior = aggregateBlockPrior(blockSummaries)
@@ -586,6 +597,32 @@ def _build_chrom_cache(
                 float(blockPrior["blockDispersion"]),
                 float(blockPrior["sharedBackgroundIcc"]),
                 [round(x, 4) for x in blockPrior["gwNullSds"]],
+            )
+
+        # floor control-free local baselines at genome-wide average coverage to prevent closed-chromatin zero collapse
+        if inputCfg.hasControls:
+            baselineFloor: float | None = None
+            baselineFloorSource = "disabled_controls"
+        elif str(normMeta.get("method", "")).upper() == "RPGC":
+            baselineFloor = float(countingCfg.scaleFactor)
+            baselineFloorSource = "rpgc_scale_factor"
+        elif blockRawCount > 0:
+            meanRawVal = blockRawSum / float(blockRawCount)
+            if math.isfinite(meanRawVal) and meanRawVal > 0.0:
+                baselineFloor = float(meanRawVal)
+                baselineFloorSource = "calibration_blocks_mean"
+            else:
+                baselineFloor = None
+                baselineFloorSource = "unavailable"
+        else:
+            baselineFloor = None
+            baselineFloorSource = "unavailable"
+        if baselineFloor is not None:
+            logger.info(
+                "Genome-wide baseline floor: %.4g (%s, log2p1=%.4f)",
+                baselineFloor,
+                baselineFloorSource,
+                math.log2(max(baselineFloor, 0.0) + 1.0),
             )
 
         budgetSummaries: dict[str, dict[str, Any]] = {}
@@ -650,6 +687,7 @@ def _build_chrom_cache(
                     max(1, _LONG_ZERO_WINDOW_BP // intervalBP),
                 )
             applyLog2p1 = not controlsApplied
+            chromBaselineFloor = None if controlsApplied else baselineFloor
             mappableMask = (~blacklistMask) & (~longZeroMask)
             chromScores, scoreDetails = score_loci_wls(
                 signalMat,
@@ -661,6 +699,7 @@ def _build_chrom_cache(
                 baseline_window_bp=baselineWindowBP,
                 return_details=True,
                 applyLog2p1=applyLog2p1,
+                baselineFloor=chromBaselineFloor,
             )
             checkArrayFinite(chromScores, f"{chrom}.scores")
             scoreDetails.pop("centered_matrix", None)
@@ -686,6 +725,7 @@ def _build_chrom_cache(
                     else None
                 ),
                 probeMaxSubsample=min(_DEFAULT_PROBE_MAX_SUBSAMPLE, budgetMaxSubsample),
+                baselineFloor=chromBaselineFloor,
             )
             signalMat = None
             prepMeta = {
@@ -698,6 +738,7 @@ def _build_chrom_cache(
                 "centeringMethod": scoreDetails["centeringMethod"],
                 "centeringWindowBP": int(scoreDetails["centeringWindowBP"]),
                 "centeringWindowBins": int(scoreDetails["centeringWindowBins"]),
+                "baselineFloor": chromBaselineFloor,
             }
 
             effectiveGamma = float(peakCfg.gamma) * (

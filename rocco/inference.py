@@ -263,6 +263,7 @@ def score_loci_wls(
     baseline_window_bp: int | None = None,
     eval_mask: np.ndarray | None = None,
     applyLog2p1: bool = True,
+    baselineFloor: float | None = None,
 ) -> np.ndarray | Tuple[np.ndarray, Dict[str, Any]]:
     r"""Score loci with single-group moderated GLS on baseline-corrected log2 signal."""
     matrix = check2dMatrix(
@@ -273,6 +274,14 @@ def score_loci_wls(
         requireFinite=True,
     )
     intervalBPVal = checkInt(interval_bp, "interval_bp", minVal=1)
+    applyLog2p1Val = checkBool(applyLog2p1, "applyLog2p1")
+    baselineFloorVal: float | None = None
+    if baselineFloor is not None:
+        baselineFloorVal = checkFloat(
+            baselineFloor,
+            "baselineFloor",
+            minVal=0.0 if applyLog2p1Val else None,
+        )
     resolvedWindowBP = (
         checkInt(baseline_window_bp, "baseline_window_bp", minVal=1)
         if baseline_window_bp is not None
@@ -306,7 +315,7 @@ def score_loci_wls(
         intervalBPVal,
         baseline_window_bp=resolvedWindowBP,
     )
-    if applyLog2p1:
+    if applyLog2p1Val:
         matrix = np.log2(np.clip(matrix, 0.0, None) + 1.0)
         inputScaleLabel = "log2p1"
     else:
@@ -318,6 +327,13 @@ def score_loci_wls(
         window_bins=window_bins,
         valid_mask=validMaskArr,
     )
+    if baselineFloorVal is not None:
+        effFloor = (
+            math.log2(max(baselineFloorVal, 0.0) + 1.0)
+            if applyLog2p1Val
+            else baselineFloorVal
+        )
+        np.maximum(baselines, effFloor, out=baselines)
     matrix -= baselines
     del baselines
     centered = matrix
@@ -336,6 +352,7 @@ def score_loci_wls(
         "centeringMethod": "rollingMedian",
         "centeringWindowBP": int(resolvedWindowBP),
         "centeringWindowBins": int(window_bins),
+        "baselineFloor": baselineFloorVal,
         "mean": np.asarray(core_details["mean"], dtype=np.float64),
         "prior_variance": np.asarray(core_details["prior_variance"], dtype=np.float64),
         "moderated_variance": np.asarray(
@@ -588,6 +605,7 @@ def _validateDawidSkeneInputs(
     maxBudget: float,
     minLogLikGain: float,
     minClassSeparation: float,
+    baselineFloor: float | None = None,
 ) -> dict[str, Any]:
     arrMat = check2dMatrix(
         trackMatrix,
@@ -610,6 +628,13 @@ def _validateDawidSkeneInputs(
         else _resolveBaselineWindowBP(scaleBPVal, scaleMultVal, stepBP=stepBPVal)
     )
     applyLog2p1Val = checkBool(applyLog2p1, "applyLog2p1")
+    baselineFloorVal: float | None = None
+    if baselineFloor is not None:
+        baselineFloorVal = checkFloat(
+            baselineFloor,
+            "baselineFloor",
+            minVal=0.0 if applyLog2p1Val else None,
+        )
 
     zVec = check1dArray(
         zThresholds,
@@ -757,6 +782,7 @@ def _validateDawidSkeneInputs(
         "scaleMultVal": scaleMultVal,
         "baselineWindowBP": resolvedBaselineBP,
         "applyLog2p1": applyLog2p1Val,
+        "baselineFloor": baselineFloorVal,
         "zSortedVec": zSortedVec,
         "soloTailZ": soloTailZ,
         "soloTailAlpha": soloTailAlpha,
@@ -1019,6 +1045,7 @@ def _summarizeNullScaleCore(
     interiorEnd: int | None = None,
     probeWindowsBP: Sequence[int] | None = None,
     probeMaxSubsample: int = _DEFAULT_PROBE_MAX_SUBSAMPLE,
+    baselineFloor: float | None = None,
 ) -> dict[str, Any]:
     cfg = _validateDawidSkeneInputs(
         trackMatrix,
@@ -1040,6 +1067,7 @@ def _summarizeNullScaleCore(
         maxBudget=maxBudget,
         minLogLikGain=minLogLikGain,
         minClassSeparation=minClassSeparation,
+        baselineFloor=baselineFloor,
     )
     nLoci = int(cfg["n"])
     evalStart = checkInt(interiorStart, "interiorStart", minVal=0, maxVal=nLoci)
@@ -1058,6 +1086,7 @@ def _summarizeNullScaleCore(
             )
         )
 
+    baselineFloorVal = cfg["baselineFloor"]
     nullSummary = _budget.summarizeDawidSkeneNullC(
         cfg["arrMat"],
         cfg["maskArg"],
@@ -1075,6 +1104,8 @@ def _summarizeNullScaleCore(
         interiorEnd=evalEnd,
         probeWindowsBP=probeWinTuple if probeWinTuple else None,
         probeMaxSubsample=probeMaxSubVal,
+        applyBaselineFloor=1 if baselineFloorVal is not None else 0,
+        baselineFloor=0.0 if baselineFloorVal is None else float(baselineFloorVal),
     )
     nValid = int(nullSummary["numValidLoci"])
     smoothBins = int(nullSummary["smoothBins"])
@@ -1094,6 +1125,7 @@ def _summarizeNullScaleCore(
         "smoothBins": int(smoothBins),
         "smoothTileWindow": int(nullSummary.get("smoothTileWindow", 0)),
         "applyLog2p1": bool(cfg["applyLog2p1"]),
+        "baselineFloor": baselineFloorVal,
         "logDivisor": float(logDivisor),
         "hasVariation": int(hasVariation),
         "zThresholds": cfg["zSortedVec"],
@@ -1137,14 +1169,23 @@ def _summarizeNullScaleCore(
     sTrimVec = np.asarray(nullSummary["sTrimVec"], dtype=np.float64)
     sSparseVec = np.asarray(nullSummary["sSparseVec"], dtype=np.float64)
 
-    pvSubVec, glsMeanSmSubVec, glsSeSubVec = _extractSubsampledGlsVectors(
-        cfg,
-        evalStart=evalStart,
-        evalEnd=evalEnd,
-        stride=stride,
-        smoothBins=smoothBins,
-        logDivisor=logDivisor,
-    )
+    # keep null-scale calibration on unfloored residuals when a baseline floor shifts GLS tracks
+    useGlsNullAnchors = baselineFloorVal is None
+    if useGlsNullAnchors:
+        pvSubVec, glsMeanSmSubVec, glsSeSubVec = _extractSubsampledGlsVectors(
+            cfg,
+            evalStart=evalStart,
+            evalEnd=evalEnd,
+            stride=stride,
+            smoothBins=smoothBins,
+            logDivisor=logDivisor,
+        )
+        bgRepVarCalibVec = cfg["bgRepVarActVec"]
+    else:
+        pvSubVec = None
+        glsMeanSmSubVec = None
+        glsSeSubVec = None
+        bgRepVarCalibVec = None
 
     sigOutVec, sharedBgSd, sharedBgIcc = _calibrateNullScalesFromSummary(
         meanSmSubVec,
@@ -1157,7 +1198,7 @@ def _summarizeNullScaleCore(
         smoothBins=smoothBins,
         nValid=nValid,
         logDivisor=logDivisor,
-        bgRepVarActVec=cfg["bgRepVarActVec"],
+        bgRepVarActVec=bgRepVarCalibVec,
         bgAutocorrVec=cfg["bgAutocorrVec"],
         glsMeanSmSubVec=glsMeanSmSubVec,
         glsSeSubVec=glsSeSubVec,
@@ -1198,7 +1239,7 @@ def _summarizeNullScaleCore(
                 smoothBins=smoothBins,
                 nValid=bValidLen,
                 logDivisor=logDivisor,
-                bgRepVarActVec=cfg["bgRepVarActVec"],
+                bgRepVarActVec=bgRepVarCalibVec,
                 bgAutocorrVec=cfg["bgAutocorrVec"],
                 glsMeanSmSubVec=bGlsMeanVec,
                 glsSeSubVec=bGlsSeVec,
@@ -1244,7 +1285,7 @@ def _summarizeNullScaleCore(
                 continue
             pStride = int(pSum["stride"])
             pPvSubVec: np.ndarray | None = None
-            if cfg["priorVarVec"] is not None and logDivisor == 1.0:
+            if useGlsNullAnchors and cfg["priorVarVec"] is not None and logDivisor == 1.0:
                 pMask = None if cfg["maskArg"] is None else cfg["maskArg"][evalStart:evalEnd]
                 pSeg = cfg["priorVarVec"][evalStart:evalEnd]
                 pPvSubVec = (pSeg if pMask is None else pSeg[pMask])[::pStride]
@@ -1260,7 +1301,7 @@ def _summarizeNullScaleCore(
                 smoothBins=int(pSum["smoothBins"]),
                 nValid=int(pSum["numValidLoci"]),
                 logDivisor=float(pSum["logDivisor"]),
-                bgRepVarActVec=cfg["bgRepVarActVec"],
+                bgRepVarActVec=bgRepVarCalibVec,
                 bgAutocorrVec=cfg["bgAutocorrVec"],
             )
             probeOutByWin[wInt] = {
@@ -1275,6 +1316,7 @@ def _summarizeNullScaleCore(
                 "smoothBins": int(pSum["smoothBins"]),
                 "smoothTileWindow": pTileWin,
                 "applyLog2p1": bool(cfg["applyLog2p1"]),
+                "baselineFloor": baselineFloorVal,
                 "logDivisor": float(pSum["logDivisor"]),
                 "hasVariation": int(pSum["hasVariation"]),
                 "zThresholds": cfg["zSortedVec"],
@@ -1318,6 +1360,7 @@ def summarizeChromosomeNullScale(
     maxSubsample: int = _DEFAULT_BUDGET_SUBSAMPLE,
     probeWindowsBP: Sequence[int] | None = None,
     probeMaxSubsample: int = _DEFAULT_PROBE_MAX_SUBSAMPLE,
+    baselineFloor: float | None = None,
 ) -> dict[str, Any]:
     """Run pass 1 of Dawid-Skene budget estimation."""
     nBlocks = checkInt(nSpatialBlocks, "nSpatialBlocks", minVal=2)
@@ -1346,6 +1389,7 @@ def summarizeChromosomeNullScale(
         returnSubsampled=True,
         probeWindowsBP=probeWindowsBP,
         probeMaxSubsample=probeMaxSubsample,
+        baselineFloor=baselineFloor,
     )
 
 
@@ -1818,6 +1862,7 @@ def finalizeChromosomeBudgets(
                 "baselineWindowBP": baselineWindowBP,
                 "smoothBins": int(st["smoothBins"]),
                 "applyLog2p1": bool(st["applyLog2p1"]),
+                "baselineFloor": st.get("baselineFloor"),
                 "logDivisor": float(st["logDivisor"]),
                 "zThresholds": tuple(float(z) for z in zSortedVec),
                 "effectiveZThresholds": tuple(float(z) for z in zEffVec),
@@ -1845,6 +1890,8 @@ def finalizeChromosomeBudgets(
             continue
 
         medsVec = np.asarray(st["medsVec"], dtype=np.float64)
+        if st.get("baselineFloor") is not None:
+            medsVec = np.maximum(medsVec, 0.0)
         threshMat = medsVec[None, :] + zEffVec[:, None] * sigModVec[None, :]
         core = _budget.fitDawidSkeneFromSubsampledC(
             st["smoothedSubMat"],
@@ -1918,6 +1965,7 @@ def finalizeChromosomeBudgets(
             "baselineWindowBP": baselineWindowBP,
             "smoothBins": int(core["smoothBins"]),
             "applyLog2p1": bool(st["applyLog2p1"]),
+            "baselineFloor": st.get("baselineFloor"),
             "logDivisor": float(st["logDivisor"]),
             "zThresholds": tuple(float(z) for z in zSortedVec),
             "effectiveZThresholds": tuple(float(z) for z in zEffVec),
@@ -2060,6 +2108,7 @@ def estimateDawidSkeneBudget(
     minLogLikGain: float = _DEFAULT_MIN_LOG_LIK_GAIN,
     minClassSeparation: float = _DEFAULT_MIN_CLASS_SEPARATION,
     returnDetails: bool = False,
+    baselineFloor: float | None = None,
 ) -> float | tuple[float, dict[str, Any]]:
     """Estimate chromosome peak occupancy via variance-anchored Dawid-Skene Binomial EM.
 
@@ -2092,9 +2141,11 @@ def estimateDawidSkeneBudget(
         maxBudget=maxBudget,
         minLogLikGain=minLogLikGain,
         minClassSeparation=minClassSeparation,
+        baselineFloor=baselineFloor,
     )
     zSortedVec = cfg["zSortedVec"]
     nZ = int(zSortedVec.size)
+    baselineFloorVal = cfg["baselineFloor"]
 
     nullSummary = _budget.summarizeDawidSkeneNullC(
         cfg["arrMat"],
@@ -2106,6 +2157,8 @@ def estimateDawidSkeneBudget(
         cfg["baselineWindowBP"],
         cfg["soloTailZ"],
         cfg["soloTailAlpha"],
+        applyBaselineFloor=1 if baselineFloorVal is not None else 0,
+        baselineFloor=0.0 if baselineFloorVal is None else float(baselineFloorVal),
     )
     nValid = int(nullSummary["numValidLoci"])
     smoothBins = int(nullSummary["smoothBins"])
@@ -2129,6 +2182,7 @@ def estimateDawidSkeneBudget(
             "baselineWindowBP": int(cfg["baselineWindowBP"]),
             "smoothBins": int(smoothBins),
             "applyLog2p1": bool(cfg["applyLog2p1"]),
+            "baselineFloor": baselineFloorVal,
             "logDivisor": float(logDivisor),
             "zThresholds": tuple(float(z) for z in zSortedVec),
             "effectiveZThresholds": tuple(float(z) for z in zSortedVec),
@@ -2151,14 +2205,22 @@ def estimateDawidSkeneBudget(
     sTrimVec = np.asarray(nullSummary["sTrimVec"], dtype=np.float64)
     sSparseVec = np.asarray(nullSummary["sSparseVec"], dtype=np.float64)
 
-    pvSubVec, glsMeanSmSubVec, glsSeSubVec = _extractSubsampledGlsVectors(
-        cfg,
-        evalStart=0,
-        evalEnd=int(cfg["n"]),
-        stride=stride,
-        smoothBins=smoothBins,
-        logDivisor=logDivisor,
-    )
+    # keep null-scale calibration on unfloored residuals when a baseline floor shifts GLS tracks
+    if baselineFloorVal is None:
+        pvSubVec, glsMeanSmSubVec, glsSeSubVec = _extractSubsampledGlsVectors(
+            cfg,
+            evalStart=0,
+            evalEnd=int(cfg["n"]),
+            stride=stride,
+            smoothBins=smoothBins,
+            logDivisor=logDivisor,
+        )
+        bgRepVarCalibVec = cfg["bgRepVarActVec"]
+    else:
+        pvSubVec = None
+        glsMeanSmSubVec = None
+        glsSeSubVec = None
+        bgRepVarCalibVec = None
 
     sigOutVec, sharedBgSd, sharedBgIcc = _calibrateNullScalesFromSummary(
         meanSmSubVec,
@@ -2171,12 +2233,14 @@ def estimateDawidSkeneBudget(
         smoothBins=smoothBins,
         nValid=nValid,
         logDivisor=logDivisor,
-        bgRepVarActVec=cfg["bgRepVarActVec"],
+        bgRepVarActVec=bgRepVarCalibVec,
         bgAutocorrVec=cfg["bgAutocorrVec"],
         glsMeanSmSubVec=glsMeanSmSubVec,
         glsSeSubVec=glsSeSubVec,
     )
     zEffVec = zSortedVec * math.sqrt(1.0 + sharedBgIcc)
+    if baselineFloorVal is not None:
+        medsVec = np.maximum(medsVec, 0.0)
     threshMat = medsVec[None, :] + zEffVec[:, None] * sigOutVec[None, :]
 
     core = _budget.fitDawidSkeneThresholdsC(
@@ -2193,6 +2257,8 @@ def estimateDawidSkeneBudget(
         maxBudget=cfg["maxBudgetVal"],
         minLogLikGain=cfg["minGainVal"],
         minClassSeparation=cfg["minSepVal"],
+        applyBaselineFloor=1 if baselineFloorVal is not None else 0,
+        baselineFloor=0.0 if baselineFloorVal is None else float(baselineFloorVal),
     )
     budgetFraction = float(core["budgetFraction"])
     if not returnDetailsVal:
@@ -2212,6 +2278,7 @@ def estimateDawidSkeneBudget(
         "baselineWindowBP": int(cfg["baselineWindowBP"]),
         "smoothBins": int(core["smoothBins"]),
         "applyLog2p1": bool(cfg["applyLog2p1"]),
+        "baselineFloor": baselineFloorVal,
         "logDivisor": float(logDivisor),
         "zThresholds": tuple(float(z) for z in zSortedVec),
         "effectiveZThresholds": tuple(float(z) for z in zEffVec),

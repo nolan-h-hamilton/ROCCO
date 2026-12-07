@@ -6,12 +6,14 @@
 *ROCCO is an assay-flexible algorithm for detection of 'consensus peaks' in replicated, multi-sample epigenomic sequencing datasets*
 
 **Contents**
-- [Input/Output](#inputoutput)
-- [Running and configuring ROCCO](#running-and-configuring-rocco)
-- [Paper/Citation](#papercitation)
-- [Installation](#installation)
-  - [PyPI (`pip`)](#pypi-pip)
-  - [Build from Source](#build-from-source)
+- [ROCCO: \[R\]obust \[O\]pen \[C\]hromatin Detection via \[C\]onvex \[O\]ptimization](#rocco-robust-open-chromatin-detection-via-convex-optimization)
+  - [Input/Output](#inputoutput)
+  - [Running and configuring ROCCO](#running-and-configuring-rocco)
+    - [Key parameters](#key-parameters)
+  - [Paper/Citation](#papercitation)
+  - [Installation](#installation)
+    - [PyPI (`pip`)](#pypi-pip)
+    - [Build from Source](#build-from-source)
 
 * Many conventional peak callers only model data generated in a single experiment, ignoring replication and hierarchical structure
 
@@ -73,39 +75,26 @@ If using ROCCO with an assembly not listed above, please provide the chromosome 
 * `chromSizesFile`: chromosome names and sizes.
 * `effectiveGenomeSizeBP`: [effective genome size](https://deeptools.readthedocs.io/en/latest/content/feature/effectiveGenomeSize.html), used for RPGC normalization (optional; derived from `chromSizesFile` if omitted).
 
-When troubleshooting or tuning, consider processing a subset of chromosomes:
+When troubleshooting or tuning, consider processing a subset of chromosomes for efficiency:
 
 ```yaml
 genomeParams:
   chromosomes: [chr11, chr20, chr21, chr22]
 ```
 
-Most consequential parameters are data-derived and plugged-in by default, but users can override them to tune performance. The soft/hard selection budget and gamma total-variation penalty control stringency and resolution of peaks:
+### Key parameters
 
-```yaml
-peakParams:
-  # <Increase,decrease> scaleChromBudgets for <less, more>-stringent results
-  # domain: [0,inf.)
-  scaleChromBudgets: 1.0 # default - uses exact data-derived budget/penalties
+Many consequential parameters are data-derived in ROCCO, so tuning
+burden should be modest for typical cases. But users can
+choose to override these if needed for problem-specific tuning. Some
+key parameters include:
 
-  # <Increase,decrease> gamma for <lower, higher> peak resolution
-  # domain: [0,inf.) or 'auto'
-  gamma: 0.5 # default
-```
+* `peakParams.budget` (default: `null`, domain: `(0, 1]`): bounds the proportion of the genome which can be covered by peaks, i.e., smaller budgets make ROCCO more selective. When left unset, budgets are data-derived for each chromosome automatically. If set manually, per-chromosome budgets are rescaled proportionally so their mappable-weighted genome-wide mean matches `budget`.
+* `peakParams.gamma` (default: `0.5`, domain: `[0, inf.)` or `'auto'`): controls peak resolution - smaller gammas yield finer peaks. Setting `gamma: auto` scales the transition penalty automatically by the empirical null SD of scores and bin size for consistency across assays and resolutions.
+* `peakParams.scaleChromBudgets` (default: `1.0`, domain: `(0, inf.)`): scales the data-derived per-chromosome budgets up (`> 1.0`, less stringent) or down (`< 1.0`, more stringent).
+* `peakParams.lengthScaleBP` (default: `null`, domain: positive integer in bp): overrides automatic feature length-scale estimation, controlling the local background window, smoothing, and correlation span for budget estimation and peak significance scoring.
 
-Other potentially useful parameters for tuning include:
-
-```yaml
-peakParams:
-  # Override automatic per-chromosome budgets with a single fixed coverage fraction
-  # domain: (0,1] or null
-  budget: null # default - estimated per chromosome from the data
-
-  # Override automatic feature length-scale estimation (in bp)
-  # domain: positive integer (bp) or null
-  lengthScaleBP: null # default - estimated from data
-```
-
+`
 
 ## Paper/Citation
 
