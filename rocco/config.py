@@ -46,6 +46,7 @@ _VALID_NORM_METHODS: frozenset[str] = frozenset(
     {"RPGC", "CPM", "RPKM", "SF", "NONE"}
 )
 _VALID_PEAK_MODES: frozenset[str] = frozenset({"narrow", "broad", "both"})
+_VALID_BUDGET_MODES: frozenset[str] = frozenset({"proportional", "flat"})
 _VALID_MATRIX_ROWS: frozenset[str] = frozenset({"cells", "pseudobulks"})
 
 _CELL_METADATA_KEYS: frozenset[str] = frozenset(
@@ -122,6 +123,7 @@ _configOverrideKeys: frozenset[str] = (
             "countingParams.threads",
             "countingParams.lowMemory",
             "peakParams.budget",
+            "peakParams.budgetMode",
             "peakParams.scaleChromBudgets",
             "peakParams.gamma",
             "peakParams.gammaMode",
@@ -252,6 +254,7 @@ class PeakConfig:
     """Validated inference, DP segmentation, and empirical-null peak settings."""
 
     budget: float | None
+    budgetMode: str
     scaleChromBudgets: float
     gamma: float
     gammaMode: str
@@ -1514,6 +1517,22 @@ def _parsePeakConfig(
             includeOne=True,
         )
     )
+    rawBudgetMode = _cfgGet(configMap, "peakParams.budgetMode", None)
+    budgetMode = (
+        "proportional"
+        if rawBudgetMode is None
+        else checkChoice(
+            rawBudgetMode,
+            "peakParams.budgetMode",
+            _VALID_BUDGET_MODES,
+            lowercase=True,
+        )
+    )
+    assert budgetMode is not None
+    if budgetMode == "flat" and budget is None:
+        raise ValueError(
+            "`peakParams.budgetMode='flat'` requires `peakParams.budget` to be set"
+        )
     scaleChromBudgets = checkFloat(
         _cfgGet(configMap, "peakParams.scaleChromBudgets", 1.0),
         "peakParams.scaleChromBudgets",
@@ -1667,6 +1686,7 @@ def _parsePeakConfig(
 
     return PeakConfig(
         budget=budget,
+        budgetMode=budgetMode,
         scaleChromBudgets=scaleChromBudgets,
         gamma=gamma,
         gammaMode=gammaMode,
