@@ -9,6 +9,13 @@ from libc.stdint cimport int64_t, uint8_t
 
 import numpy as np
 
+from ._cChecking cimport (
+    checkContig1dF64C,
+    checkContig2dF64C,
+    checkFiniteF64C,
+    checkValidMaskU8C,
+)
+
 # cython binding for ROCCO-ILP solver in _chain_dp.c
 cdef extern from "_chain_dp.h":
     cdef enum ChainDpStatus:
@@ -38,16 +45,16 @@ cdef extern from "_chain_dp.h":
 
 def solve_penalized_chain(scores, switch_costs, double selection_penalty):
     """Wrap _chain_dp solver and return solution."""
-    scoresVec = np.ascontiguousarray(scores, dtype=np.float64)
-    if scoresVec.ndim != 1:
-        raise ValueError("`scores` must be one-dimensional")
+    checkFiniteF64C(selection_penalty, "selection_penalty")
+    scoresVec = checkContig1dF64C(scores, "scores", allowEmpty=False, requireFinite=True)
     cdef Py_ssize_t n = scoresVec.shape[0]
-    if n <= 0:
-        raise ValueError("`scores` cannot be empty")
 
-    switchCostsVec = np.ascontiguousarray(switch_costs, dtype=np.float64)
-    if switchCostsVec.ndim != 1:
-        raise ValueError("`switch_costs` must be one-dimensional")
+    switchCostsVec = checkContig1dF64C(
+        switch_costs,
+        "switch_costs",
+        allowEmpty=(n <= 1),
+        requireFinite=True,
+    )
     if n > 1 and switchCostsVec.shape[0] != n - 1:
         raise ValueError("`switch_costs` must have length len(scores) - 1")
 
@@ -82,23 +89,21 @@ def solve_penalized_chain(scores, switch_costs, double selection_penalty):
 
 def rolling_median_baseline(values, Py_ssize_t window_bins, valid_mask=None):
     """Compute a masked sliding-window median baseline for a 2D replicate matrix."""
-    valuesMat = np.ascontiguousarray(values, dtype=np.float64)
-    if valuesMat.ndim != 2:
-        raise ValueError("`values` must be two-dimensional")
+    valuesMat = checkContig2dF64C(
+        values,
+        "values",
+        allowEmpty=False,
+        requireFinite=(valid_mask is None),
+    )
     cdef Py_ssize_t m = valuesMat.shape[0]
     cdef Py_ssize_t n = valuesMat.shape[1]
-    if m <= 0 or n <= 0:
-        raise ValueError("`values` must be non-empty")
     if window_bins <= 0 or window_bins > n or (window_bins % 2) == 0:
         raise ValueError("`window_bins` must be an odd value within the track length")
 
     cdef const uint8_t[::1] maskView
     cdef const uint8_t *maskPtr = NULL
-    if valid_mask is not None:
-        maskBool = np.asarray(valid_mask, dtype=bool)
-        if maskBool.shape != (n,):
-            raise ValueError("`valid_mask` must have length matching locus count")
-        maskU8 = np.ascontiguousarray(maskBool, dtype=np.uint8)
+    maskU8, _ = checkValidMaskU8C(valid_mask, n, "valid_mask", materializeIfNone=False)
+    if maskU8 is not None:
         maskView = maskU8
         maskPtr = &maskView[0]
 

@@ -5,6 +5,14 @@
 
 *ROCCO is an assay-flexible algorithm for detection of 'consensus peaks' in replicated, multi-sample epigenomic sequencing datasets*
 
+**Contents**
+- [Input/Output](#inputoutput)
+- [Running and configuring ROCCO](#running-and-configuring-rocco)
+- [Paper/Citation](#papercitation)
+- [Installation](#installation)
+  - [PyPI (`pip`)](#pypi-pip)
+  - [Build from Source](#build-from-source)
+
 * Many conventional peak callers only model data generated in a single experiment, ignoring replication and hierarchical structure
 
 * The de facto standard for multi-sample studies is then to call peaks independently in each sample and reconcile the resulting intervals post hoc (e.g., via merging, union/intersection, or overlap voting)
@@ -25,13 +33,13 @@ ROCCO peak outputs can be used for downstream analyses like motif discovery or d
 ## Input/Output
 
 * *Input*: [Sequence alignment files (BAM)](https://samtools.github.io/hts-specs/SAMv1.pdf), [single-cell fragments](https://www.10xgenomics.com/support/software/cell-ranger/latest/analysis/outputs/cr-output-atac-fragments), [AnnData H5AD](https://anndata.readthedocs.io/en/stable/fileformat-prose.html)
-  * $m \geq 3$ replicates
+  * $m \geq 3$ replicates (plus optional 0, 1 broadcast, or $m$ matched controls)
   * Bulk and single-cell ChIP-seq, ATAC-seq, Cut&Run, Cut&Tag, etc. are accepted
-* *Output*: 'consensus peaks': a genomic annotation of consensus-enriched loci ([BED](https://genome.ucsc.edu/FAQ/FAQformat.html#format1), [narrowPeak](https://genome.ucsc.edu/FAQ/FAQformat.html#format12), [gappedPeak](https://genome.ucsc.edu/FAQ/FAQformat.html#format14))
+* *Output*: 'consensus peaks': a genomic annotation of consensus-enriched loci ([BED](https://genome.ucsc.edu/FAQ/FAQformat.html#format1), [narrowPeak](https://genome.ucsc.edu/FAQ/FAQformat.html#format12), [gappedPeak](https://genome.ucsc.edu/FAQ/FAQformat.html#format14)) and a 4-axis `.sensitivity.tsv` summary
 
 ## Running and configuring ROCCO
 
-ROCCO is configured via a YAML file (`--config`) and accepts at least three replicates/samples in BAM (`.bam`), fragment (`.fragments.tsv.gz`, `.bed.gz`), pre-scored bedGraph (`.bedgraph`, `.bdg`, `.bg`, optionally `.gz`/`.bgz`), or `.h5ad` format (auto-detected from file extensions).
+ROCCO is configured via a YAML file (`--config`) and accepts at least three replicates/samples in BAM (`.bam`), fragment (`.fragments.tsv.gz`, `.bed.gz`), or `.h5ad` format (auto-detected from file extensions).
 
 ```shell
 rocco --config run.yaml
@@ -44,10 +52,18 @@ genomeParams:
   name: <hg19, hg38, mm10, ... see assembly resources below>
 inputParams:
   files:
-    - <SAMPLE_1>
-    - <SAMPLE_2>
-    - <SAMPLE_3>
+    - <REPL_1> # path to BAM file
+    - <REPL_2> # path to BAM file
+    - <REPL_3> # path to BAM file
 
+```
+
+For experiments with paired control data (for instance, ChIP-seq with input), use `bamFilesControl` or `role: control`:
+
+```yaml
+inputParams:
+  bamFiles: [<TREAT_1>, <TREAT_2>, <TREAT_3>]
+  bamFilesControl: [<CTRL_1>, <CTRL_2>, <CTRL_3>]
 ```
 
 [`ccounts`](https://github.com/nolan-h-hamilton/ccounts)-packaged genome resources for `hg38`, `hg19`, `hs1`, `mm10`, `mm39`, `dm6`, `dm3`, `ce10`, `ce11`, `sacCer2`, `sacCer3`, `rn6`, `rn7`, `rn8`, and `danRer11` can be used with `genomeParams.name` to supply chromosome sizes (canonical chromosomes only), effective genome size, and default blacklists where available.
@@ -57,15 +73,7 @@ If using ROCCO with an assembly not listed above, please provide the chromosome 
 * `chromSizesFile`: chromosome names and sizes.
 * `effectiveGenomeSizeBP`: [effective genome size](https://deeptools.readthedocs.io/en/latest/content/feature/effectiveGenomeSize.html), used for RPGC normalization (optional; derived from `chromSizesFile` if omitted).
 
-When troubleshooting or tuning, consider processing a subset of
-the genome for faster evaluation using `--set` overrides (or `genomeParams.chromosomes` in YAML):
-
-```shell
-rocco --config run.yaml \
-  --set 'genomeParams.chromosomes=[chr11, chr20, chr21, chr22]'
-```
-
-is equivalent to:
+When troubleshooting or tuning, consider processing a subset of chromosomes:
 
 ```yaml
 genomeParams:
@@ -84,6 +92,20 @@ peakParams:
   # domain: [0,inf.) or 'auto'
   gamma: 0.5 # default
 ```
+
+Other potentially useful parameters for tuning include:
+
+```yaml
+peakParams:
+  # Override automatic per-chromosome budgets with a single fixed coverage fraction
+  # domain: (0,1] or null
+  budget: null # default - estimated per chromosome from the data
+
+  # Override automatic feature length-scale estimation (in bp)
+  # domain: positive integer (bp) or null
+  lengthScaleBP: null # default - estimated from data
+```
+
 
 ## Paper/Citation
 

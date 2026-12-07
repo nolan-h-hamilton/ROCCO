@@ -5,23 +5,36 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, fields
+import logging
 import os
 from pathlib import Path
 from typing import Any
 
 import ccounts
-import numpy as np
 import yaml
 
+from ._checking import (
+    checkBool,
+    checkChoice,
+    checkExistingFile,
+    checkFloat,
+    checkInt,
+    checkOrderedBounds,
+    checkStr,
+    checkUnitInterval,
+)
 from .constants import (
+    _DEFAULT_SCALE_MULTIPLIER,
     resolveBlacklistRanges,
     resolveEffectiveGenomeSizeBP,
     resolveGenomeSizes,
 )
 
 
-_VALID_SOURCE_KINDS: frozenset[str] = frozenset(ccounts.sourceKinds)
-_COUNT_SOURCE_KINDS: frozenset[str] = frozenset({"BAM", "FRAGMENTS", "H5AD"})
+logger = logging.getLogger(__name__)
+
+_VALID_SOURCE_KINDS: frozenset[str] = frozenset({"BAM", "FRAGMENTS", "H5AD"})
+_VALID_SAMPLE_ROLES: frozenset[str] = frozenset({"treatment", "control"})
 _VALID_COUNT_MODES: frozenset[str] = frozenset(ccounts.countModes)
 _RPGC_COUNT_MODES: frozenset[str] = frozenset(
     {"conservedFractionalOverlap", "coverage"}
@@ -43,6 +56,7 @@ _SAMPLE_DICT_KEYS: frozenset[str] = frozenset(
         "name",
         "path",
         "sourceKind",
+        "role",
         "countMode",
         "bamInputMode",
         "fragmentsUseReadSupport",
@@ -80,11 +94,14 @@ _configOverrideKeys: frozenset[str] = (
             "genomeParams.effectiveGenomeSizeBP",
             "inputParams.files",
             "inputParams.bamFiles",
+            "inputParams.bamFilesControl",
             "inputParams.samples",
             "inputParams.sourceKind",
             "countingParams.intervalSizeBP",
             "countingParams.normMethod",
             "countingParams.scaleFactor",
+            "countingParams.fixControl",
+            "countingParams.pseudocount",
             "countingParams.countMode",
             "countingParams.bamInputMode",
             "countingParams.flagExclude",
@@ -119,10 +136,12 @@ _configOverrideKeys: frozenset[str] = (
             "peakParams.broadMaxGapBP",
             "peakParams.broadMinPeakBP",
             "peakParams.lengthScaleBP",
+            "peakParams.scaleMultiplier",
             "peakParams.ecdfSamples",
             "peakParams.ecdfSeed",
             "outputParams.outputFile",
-            "outputParams.peakSidecarPrefix",
+            "outputParams.outputPrefix",
+            "outputParams.writeSensitivity",
         }
     )
     | _configOverrideMappings
@@ -135,7 +154,7 @@ _SCALAR_PATH_KEYS: frozenset[str] = frozenset(
         "genomeParams.blacklistFile",
         "countingParams.cellMetadata.path",
         "outputParams.outputFile",
-        "outputParams.peakSidecarPrefix",
+        "outputParams.outputPrefix",
     }
 )
 
@@ -158,6 +177,7 @@ class SampleConfig:
     selectedBarcodes: tuple[str, ...] | None = None
     barcodeAllowListFile: str | None = None
     barcodeGroupMapFile: str | None = None
+    role: str = "treatment"
 
 
 @dataclass(frozen=True)
@@ -179,11 +199,25 @@ class GenomeConfig:
 
 @dataclass(frozen=True)
 class InputConfig:
-    """Validated input sample collection and track role."""
+    """Validated input sample collection with optional matched or broadcast controls."""
 
     samples: tuple[SampleConfig, ...]
     sourceKind: str | None
-    trackRole: str  # "counts" or "prescored"
+    controlSamples: tuple[SampleConfig, ...] = ()
+
+    @property
+    def hasControls(self) -> bool:
+        return len(self.controlSamples) > 0
+
+    @property
+    def uniqueControlSamples(self) -> tuple[SampleConfig, ...]:
+        seen: set[str] = set()
+        unique: list[SampleConfig] = []
+        for sample in self.controlSamples:
+            if sample.name not in seen:
+                seen.add(sample.name)
+                unique.append(sample)
+        return tuple(unique)
 
 
 @dataclass(frozen=True)
@@ -209,6 +243,8 @@ class CountingConfig:
     selectGroups: tuple[str, ...] | None
     threads: int | str
     lowMemory: bool
+    fixControl: bool = False
+    pseudocount: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -230,6 +266,7 @@ class PeakConfig:
     broadMaxGapBP: int | None
     broadMinPeakBP: int
     lengthScaleBP: int | None
+    scaleMultiplier: float
     lengthScaleOptions: dict[str, Any]
     ecdfSamples: int
     ecdfSeed: int
@@ -237,10 +274,11 @@ class PeakConfig:
 
 @dataclass(frozen=True)
 class OutputConfig:
-    """Validated output BED and sidecar prefix settings."""
+    """Validated output BED and prefix settings."""
 
     outputFile: str
-    peakSidecarPrefix: str | None
+    outputPrefix: str | None = None
+    writeSensitivity: bool = True
 
 
 @dataclass(frozen=True)
@@ -273,68 +311,6 @@ class RoccoConfig(Mapping[str, Any]):
 
     def __len__(self) -> int:
         return len(self._FIELDS)
-
-
-def _isBool(value: Any) -> bool:
-    return isinstance(value, (bool, np.bool_))
-
-
-def _checkBool(value: Any, name: str) -> bool:
-    if not isinstance(value, bool):
-        raise ValueError(f"`{name}` must be a boolean")
-    return value
-
-
-def _checkInt(
-    value: Any,
-    name: str,
-    *,
-    minVal: int | None = None,
-    maxVal: int | None = None,
-) -> int:
-    if _isBool(value) or not isinstance(value, (int, np.integer)):
-        raise ValueError(f"`{name}` must be an integer")
-    intVal = int(value)
-    if minVal is not None and intVal < minVal:
-        raise ValueError(f"`{name}` must be >= {minVal}, got {intVal}")
-    if maxVal is not None and intVal > maxVal:
-        raise ValueError(f"`{name}` must be <= {maxVal}, got {intVal}")
-    return intVal
-
-
-def _checkFloat(
-    value: Any,
-    name: str,
-    *,
-    minVal: float | None = None,
-    minStrict: bool = False,
-    maxVal: float | None = None,
-    maxStrict: bool = False,
-) -> float:
-    if _isBool(value) or not isinstance(value, (int, float, np.integer, np.floating)):
-        raise ValueError(f"`{name}` must be a finite number")
-    floatVal = float(value)
-    if not np.isfinite(floatVal):
-        raise ValueError(f"`{name}` must be finite")
-    if minVal is not None:
-        if minStrict and not (floatVal > minVal):
-            raise ValueError(f"`{name}` must be > {minVal}, got {floatVal}")
-        if not minStrict and not (floatVal >= minVal):
-            raise ValueError(f"`{name}` must be >= {minVal}, got {floatVal}")
-    if maxVal is not None:
-        if maxStrict and not (floatVal < maxVal):
-            raise ValueError(f"`{name}` must be < {maxVal}, got {floatVal}")
-        if not maxStrict and not (floatVal <= maxVal):
-            raise ValueError(f"`{name}` must be <= {maxVal}, got {floatVal}")
-    return floatVal
-
-
-def _checkOptionalStr(value: Any, name: str) -> str | None:
-    if value is None:
-        return None
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"`{name}` must be a non-empty string")
-    return value.strip()
 
 
 def _checkBarcodeTag(value: Any, name: str) -> str:
@@ -413,7 +389,11 @@ def _resolveConfigPathsInPlace(configData: dict[str, Any], baseDir: Path) -> Non
         if "path" in meta:
             meta["path"] = _resolveRelativePath(meta["path"], baseDir)
         configData["countingParams.cellMetadata"] = meta
-    for listKey in ("inputParams.files", "inputParams.bamFiles"):
+    for listKey in (
+        "inputParams.files",
+        "inputParams.bamFiles",
+        "inputParams.bamFilesControl",
+    ):
         if isinstance(configData.get(listKey), list):
             configData[listKey] = [
                 _resolveRelativePath(p, baseDir) for p in configData[listKey]
@@ -433,7 +413,7 @@ def _resolveConfigPathsInPlace(configData: dict[str, Any], baseDir: Path) -> Non
 
     inputSection = configData.get("inputParams")
     if isinstance(inputSection, dict):
-        for listField in ("files", "bamFiles"):
+        for listField in ("files", "bamFiles", "bamFilesControl"):
             if isinstance(inputSection.get(listField), list):
                 inputSection[listField] = [
                     _resolveRelativePath(p, baseDir) for p in inputSection[listField]
@@ -455,7 +435,7 @@ def _resolveConfigPathsInPlace(configData: dict[str, Any], baseDir: Path) -> Non
 
     outputSection = configData.get("outputParams")
     if isinstance(outputSection, dict):
-        for field in ("outputFile", "peakSidecarPrefix"):
+        for field in ("outputFile", "outputPrefix"):
             if field in outputSection:
                 outputSection[field] = _resolveRelativePath(outputSection[field], baseDir)
 
@@ -494,9 +474,7 @@ def loadConfig(
     if isinstance(configSource, Mapping):
         configData = deepcopy(dict(configSource))
     elif isinstance(configSource, (str, Path)):
-        configPath = Path(configSource)
-        if not configPath.is_file():
-            raise FileNotFoundError(f"Configuration file not found: {configPath}")
+        configPath = checkExistingFile(configSource, "Configuration file")
         configDir = configPath.resolve().parent
         with configPath.open("r", encoding="utf-8") as handle:
             try:
@@ -548,9 +526,11 @@ def applyConfigOverrides(
                 value["path"] = _resolveRelativePath(value["path"], cwd)
         elif key in _SCALAR_PATH_KEYS:
             value = _resolveRelativePath(value, cwd)
-        elif key in {"inputParams.files", "inputParams.bamFiles"} and isinstance(
-            value, list
-        ):
+        elif key in {
+            "inputParams.files",
+            "inputParams.bamFiles",
+            "inputParams.bamFilesControl",
+        } and isinstance(value, list):
             value = [_resolveRelativePath(item, cwd) for item in value]
         elif key == "inputParams.samples" and isinstance(value, list):
             value = [_resolvePathsInSampleEntry(item, cwd) for item in value]
@@ -625,20 +605,6 @@ def _detectSourceKind(path: str) -> str:
         return "H5AD"
     if lower.endswith(
         (
-            ".bedgraph",
-            ".bg",
-            ".bdg",
-            ".bedgraph.gz",
-            ".bg.gz",
-            ".bdg.gz",
-            ".bedgraph.bgz",
-            ".bg.bgz",
-            ".bdg.bgz",
-        )
-    ):
-        return "BEDGRAPH"
-    if lower.endswith(
-        (
             ".fragments.tsv.gz",
             ".fragments.tsv.bgz",
             ".fragments.bed.gz",
@@ -650,11 +616,25 @@ def _detectSourceKind(path: str) -> str:
         )
     ):
         return "FRAGMENTS"
-    if lower.endswith(".bgz"):
-        return "BEDGRAPH"
+    if lower.endswith(
+        (
+            ".bedgraph",
+            ".bg",
+            ".bdg",
+            ".bedgraph.gz",
+            ".bg.gz",
+            ".bdg.gz",
+            ".bedgraph.bgz",
+            ".bg.bgz",
+            ".bdg.bgz",
+        )
+    ):
+        raise ValueError(
+            f"BEDGRAPH inputs are not supported ({path!r}); supported formats are BAM, FRAGMENTS, and H5AD"
+        )
     raise ValueError(
         f"Could not infer sourceKind from {path!r}; supported formats are "
-        "BAM, FRAGMENTS, BEDGRAPH, and H5AD (set sourceKind explicitly to override)"
+        "BAM, FRAGMENTS, and H5AD (set sourceKind explicitly to override)"
     )
 
 
@@ -664,6 +644,10 @@ def _normalizeSourceKind(value: Any, name: str) -> str | None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"`{name}` must be a string in {sorted(_VALID_SOURCE_KINDS)}")
     kind = value.strip().upper()
+    if kind == "BEDGRAPH":
+        raise ValueError(
+            f"BEDGRAPH inputs are not supported for `{name}`; expected one of {sorted(_VALID_SOURCE_KINDS)}"
+        )
     if kind not in _VALID_SOURCE_KINDS:
         raise ValueError(
             f"Unsupported `{name}` {value!r}; expected one of {sorted(_VALID_SOURCE_KINDS)}"
@@ -678,20 +662,10 @@ def _defaultSampleName(path: str) -> str:
         ".fragments.tsv.bgz",
         ".fragments.bed.gz",
         ".fragments.bed.bgz",
-        ".bedgraph.gz",
-        ".bedgraph.bgz",
-        ".bedgraph",
-        ".bdg.gz",
-        ".bdg.bgz",
-        ".bdg",
-        ".bg.gz",
-        ".bg.bgz",
-        ".bg",
         ".tsv.gz",
         ".tsv.bgz",
         ".bed.gz",
         ".bed.bgz",
-        ".bgz",
         ".gz",
         ".bam",
         ".h5ad",
@@ -718,12 +692,63 @@ def _validateCellMetadata(
         raw = value.get(field)
         if raw is None:
             continue
-        parsed = _checkOptionalStr(raw, f"{name}.{field}")
+        parsed = checkStr(raw, f"{name}.{field}")
         if parsed is not None:
             cleaned[field] = (
                 _resolveRelativePath(parsed, baseDir) if field == "path" else parsed
             )
     return cleaned or None
+
+
+def resolveBamExtensions(
+    samples: Sequence[SampleConfig],
+    configured: int | Sequence[int] | None,
+    *,
+    controlSamples: Sequence[SampleConfig] = (),
+) -> dict[str, int | None]:
+    """Map BAM sample names to configured 5' read extension lengths."""
+    treatBams = [sample for sample in samples if sample.sourceKind == "BAM"]
+    seenCtrl: set[str] = set()
+    uniqueCtrlBams: list[SampleConfig] = []
+    for sample in controlSamples:
+        if sample.name not in seenCtrl:
+            seenCtrl.add(sample.name)
+            if sample.sourceKind == "BAM":
+                uniqueCtrlBams.append(sample)
+    allUniqueBams = treatBams + uniqueCtrlBams
+
+    if configured is None or isinstance(configured, int):
+        return {sample.name: configured for sample in allUniqueBams}
+
+    if len(configured) == len(allUniqueBams):
+        return {sample.name: int(ext) for sample, ext in zip(allUniqueBams, configured)}
+
+    if uniqueCtrlBams and len(configured) == len(treatBams):
+        extMap: dict[str, int | None] = {
+            sample.name: int(ext) for sample, ext in zip(treatBams, configured)
+        }
+        # pair control BAMs with their matched treatment extensions (mean if a broadcast control spans differing values)
+        for ctrl in uniqueCtrlBams:
+            pairedExts = [
+                int(extMap[treat.name])
+                for treat, pairedCtrl in zip(samples, controlSamples)
+                if pairedCtrl.name == ctrl.name and treat.name in extMap and extMap[treat.name] is not None
+            ]
+            extMap[ctrl.name] = (
+                int(round(sum(pairedExts) / float(len(pairedExts))))
+                if pairedExts
+                else None
+            )
+        return extMap
+
+    if uniqueCtrlBams:
+        raise ValueError(
+            f"extendFrom5pBP length ({len(configured)}) must match treatment BAM count "
+            f"({len(treatBams)}) or total unique BAM count ({len(allUniqueBams)})"
+        )
+    raise ValueError(
+        f"extendFrom5pBP length ({len(configured)}) must match BAM sample count ({len(treatBams)})"
+    )
 
 
 def _parseSamples(
@@ -743,6 +768,16 @@ def _parseSamples(
     hasSamples = _cfgHas(configMap, "inputParams.samples") and (
         _cfgGet(configMap, "inputParams.samples") is not None
     )
+    rawControlFiles = _cfgGet(configMap, "inputParams.bamFilesControl", None)
+    if rawControlFiles is not None:
+        if not isinstance(rawControlFiles, list):
+            raise ValueError("`inputParams.bamFilesControl` must be a list of file paths")
+        for idx, item in enumerate(rawControlFiles):
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(
+                    f"`inputParams.bamFilesControl[{idx}]` must be a non-empty path string"
+                )
+    hasBamFilesControl = bool(rawControlFiles)
 
     presentCount = int(hasFiles) + int(hasBamFiles) + int(hasSamples)
     if presentCount == 0:
@@ -753,13 +788,19 @@ def _parseSamples(
         raise ValueError(
             "inputParams must specify only one of `samples`, `files`, or `bamFiles`"
         )
+    if hasSamples and hasBamFilesControl:
+        raise ValueError(
+            "Cannot combine `inputParams.samples` with `inputParams.bamFilesControl`; "
+            "specify `role: control` entries inside `inputParams.samples` instead"
+        )
 
-    rawEntries: list[Any]
+    rawEntries: list[tuple[Any, str, str]] = []
     if hasSamples:
         rawSamples = _cfgGet(configMap, "inputParams.samples")
         if not isinstance(rawSamples, list) or len(rawSamples) == 0:
             raise ValueError("`inputParams.samples` must be a non-empty list")
-        rawEntries = rawSamples
+        for idx, entry in enumerate(rawSamples):
+            rawEntries.append((entry, "treatment", f"inputParams.samples[{idx}]"))
     else:
         keyName = "inputParams.files" if hasFiles else "inputParams.bamFiles"
         rawFiles = _cfgGet(configMap, keyName)
@@ -768,43 +809,63 @@ def _parseSamples(
         for idx, item in enumerate(rawFiles):
             if not isinstance(item, str) or not item.strip():
                 raise ValueError(f"`{keyName}[{idx}]` must be a non-empty path string")
-        rawEntries = rawFiles
+            rawEntries.append((item, "treatment", f"{keyName}[{idx}]"))
+        if hasBamFilesControl and rawControlFiles is not None:
+            for idx, item in enumerate(rawControlFiles):
+                rawEntries.append(
+                    (item, "control", f"inputParams.bamFilesControl[{idx}]")
+                )
 
-    parsedSamples: list[SampleConfig] = []
+    treatmentSamples: list[SampleConfig] = []
+    rawControlSamples: list[SampleConfig] = []
     usedNames: set[str] = set()
-    for idx, entry in enumerate(rawEntries):
+    anonControlByKey: dict[tuple[str, str], SampleConfig] = {}
+
+    for entry, defaultRole, entryLabel in rawEntries:
+        isAnonPathControl = False
         if isinstance(entry, str):
-            pathStr = _resolveRelativePath(
-                _checkOptionalStr(entry, f"inputParams[{idx}]"), baseDir
-            )
-            entryMap: Mapping[str, Any] = {"path": pathStr}
+            pathStr = _resolveRelativePath(checkStr(entry, entryLabel), baseDir)
+            entryMap: Mapping[str, Any] = {"path": pathStr, "role": defaultRole}
+            isAnonPathControl = defaultRole == "control"
         elif isinstance(entry, Mapping):
             unknown = set(entry) - _SAMPLE_DICT_KEYS
             if unknown:
                 raise ValueError(
-                    f"Unknown keys in `inputParams.samples[{idx}]`: {sorted(unknown)}"
+                    f"Unknown keys in `{entryLabel}`: {sorted(unknown)}"
                 )
-            rawPath = _checkOptionalStr(
-                entry.get("path"), f"inputParams.samples[{idx}].path"
-            )
+            rawPath = checkStr(entry.get("path"), f"{entryLabel}.path")
             if rawPath is None:
-                raise ValueError(f"`inputParams.samples[{idx}].path` is required")
+                raise ValueError(f"`{entryLabel}.path` is required")
             entryMap = entry
             pathStr = _resolveRelativePath(rawPath, baseDir)
         else:
             raise ValueError(
-                f"`inputParams.samples[{idx}]` must be a path string or sample mapping"
+                f"`{entryLabel}` must be a path string or sample mapping"
             )
+
+        roleRaw = checkChoice(
+            entryMap.get("role", defaultRole),
+            f"{entryLabel}.role",
+            _VALID_SAMPLE_ROLES,
+        )
+        assert roleRaw is not None
 
         sampleKind = _normalizeSourceKind(
             entryMap.get("sourceKind"),
-            f"inputParams.samples[{idx}].sourceKind",
+            f"{entryLabel}.sourceKind",
         )
         if sampleKind is None:
             sampleKind = globalSourceKind or _detectSourceKind(pathStr)
 
-        explicitName = _checkOptionalStr(
-            entryMap.get("name"), f"inputParams.samples[{idx}].name"
+        if isAnonPathControl and (pathStr, sampleKind) in anonControlByKey:
+            # reuse identical control file descriptor so shared paths open once in ccounts
+            rawControlSamples.append(anonControlByKey[(pathStr, sampleKind)])
+            continue
+
+        explicitName = checkStr(
+            entryMap.get("name"),
+            f"{entryLabel}.name",
+            allowNone=True,
         )
         if explicitName is not None:
             if explicitName in usedNames:
@@ -813,37 +874,34 @@ def _parseSamples(
         else:
             baseName = _defaultSampleName(pathStr)
             sampleName = baseName
+            if sampleName in usedNames and roleRaw == "control":
+                sampleName = f"{baseName}_control"
             suffixIdx = 1
             while sampleName in usedNames:
                 sampleName = f"{baseName}_{suffixIdx}"
                 suffixIdx += 1
         usedNames.add(sampleName)
 
-        countMode = _checkOptionalStr(
-            entryMap.get("countMode"), f"inputParams.samples[{idx}].countMode"
+        countMode = checkChoice(
+            entryMap.get("countMode"),
+            f"{entryLabel}.countMode",
+            _VALID_COUNT_MODES,
+            allowNone=True,
         )
-        if countMode is not None and countMode not in _VALID_COUNT_MODES:
-            raise ValueError(
-                f"Invalid `countMode` {countMode!r} for sample {sampleName!r}; "
-                f"expected one of {sorted(_VALID_COUNT_MODES)}"
-            )
-
-        bamInputMode = _checkOptionalStr(
-            entryMap.get("bamInputMode"), f"inputParams.samples[{idx}].bamInputMode"
+        bamInputMode = checkChoice(
+            entryMap.get("bamInputMode"),
+            f"{entryLabel}.bamInputMode",
+            _VALID_BAM_INPUT_MODES,
+            allowNone=True,
         )
-        if bamInputMode is not None and bamInputMode not in _VALID_BAM_INPUT_MODES:
-            raise ValueError(
-                f"Invalid `bamInputMode` {bamInputMode!r} for sample {sampleName!r}; "
-                f"expected one of {sorted(_VALID_BAM_INPUT_MODES)}"
-            )
 
         fragSupportRaw = entryMap.get("fragmentsUseReadSupport")
         fragSupport = (
             None
             if fragSupportRaw is None
-            else _checkBool(
+            else checkBool(
                 fragSupportRaw,
-                f"inputParams.samples[{idx}].fragmentsUseReadSupport",
+                f"{entryLabel}.fragmentsUseReadSupport",
             )
         )
 
@@ -851,22 +909,21 @@ def _parseSamples(
         barcodeTag = (
             None
             if barcodeTagRaw is None
-            else _checkBarcodeTag(
-                barcodeTagRaw, f"inputParams.samples[{idx}].barcodeTag"
-            )
+            else _checkBarcodeTag(barcodeTagRaw, f"{entryLabel}.barcodeTag")
         )
 
-        matrixRowsRaw = entryMap.get("matrixRows", "cells")
-        if not isinstance(matrixRowsRaw, str) or matrixRowsRaw not in _VALID_MATRIX_ROWS:
-            raise ValueError(
-                f"`inputParams.samples[{idx}].matrixRows` must be one of {sorted(_VALID_MATRIX_ROWS)}"
-            )
+        matrixRowsRaw = checkChoice(
+            entryMap.get("matrixRows", "cells"),
+            f"{entryLabel}.matrixRows",
+            _VALID_MATRIX_ROWS,
+        )
+        assert matrixRowsRaw is not None
         if sampleKind != "H5AD" and matrixRowsRaw != "cells":
             raise ValueError(
                 f"`matrixRows={matrixRowsRaw!r}` is only supported for H5AD samples"
             )
 
-        if sampleKind in {"H5AD", "BEDGRAPH"}:
+        if sampleKind == "H5AD":
             if countMode is not None:
                 raise ValueError(
                     f"`countMode` cannot be set on {sampleKind} sample {sampleName!r}"
@@ -890,16 +947,17 @@ def _parseSamples(
 
         cellMetadata = _validateCellMetadata(
             entryMap.get("cellMetadata"),
-            f"inputParams.samples[{idx}].cellMetadata",
+            f"{entryLabel}.cellMetadata",
             baseDir,
         )
-        metadataSample = _checkOptionalStr(
+        metadataSample = checkStr(
             entryMap.get("metadataSample"),
-            f"inputParams.samples[{idx}].metadataSample",
+            f"{entryLabel}.metadataSample",
+            allowNone=True,
         )
         selectGroups = _parseCommaSafeStrList(
             entryMap.get("selectGroups"),
-            f"inputParams.samples[{idx}].selectGroups",
+            f"{entryLabel}.selectGroups",
             allowNone=True,
         )
         rawBarcodes = entryMap.get("selectedBarcodes")
@@ -907,70 +965,88 @@ def _parseSamples(
         if rawBarcodes is not None:
             if not isinstance(rawBarcodes, (list, tuple)) or len(rawBarcodes) == 0:
                 raise ValueError(
-                    f"`inputParams.samples[{idx}].selectedBarcodes` must be a non-empty list of strings"
+                    f"`{entryLabel}.selectedBarcodes` must be a non-empty list of strings"
                 )
             cleanedBarcodes: list[str] = []
             for bc in rawBarcodes:
                 if not isinstance(bc, str) or not bc.strip():
                     raise ValueError(
-                        f"`inputParams.samples[{idx}].selectedBarcodes` entries must be non-empty strings"
+                        f"`{entryLabel}.selectedBarcodes` entries must be non-empty strings"
                     )
                 cleanedBarcodes.append(bc.strip())
             if len(set(cleanedBarcodes)) != len(cleanedBarcodes):
                 raise ValueError(
-                    f"`inputParams.samples[{idx}].selectedBarcodes` contains duplicate barcodes"
+                    f"`{entryLabel}.selectedBarcodes` contains duplicate barcodes"
                 )
             selectedBarcodes = tuple(cleanedBarcodes)
 
-        allowListRaw = _checkOptionalStr(
+        allowListRaw = checkStr(
             entryMap.get("barcodeAllowListFile"),
-            f"inputParams.samples[{idx}].barcodeAllowListFile",
+            f"{entryLabel}.barcodeAllowListFile",
+            allowNone=True,
         )
         allowListFile = (
             None if allowListRaw is None else _resolveRelativePath(allowListRaw, baseDir)
         )
-        groupMapRaw = _checkOptionalStr(
+        groupMapRaw = checkStr(
             entryMap.get("barcodeGroupMapFile"),
-            f"inputParams.samples[{idx}].barcodeGroupMapFile",
+            f"{entryLabel}.barcodeGroupMapFile",
+            allowNone=True,
         )
         groupMapFile = (
             None if groupMapRaw is None else _resolveRelativePath(groupMapRaw, baseDir)
         )
 
-        parsedSamples.append(
-            SampleConfig(
-                name=sampleName,
-                path=pathStr,
-                sourceKind=sampleKind,
-                countMode=countMode,
-                bamInputMode=bamInputMode,
-                fragmentsUseReadSupport=fragSupport,
-                barcodeTag=barcodeTag,
-                matrixRows=matrixRowsRaw,
-                cellMetadata=cellMetadata,
-                metadataSample=metadataSample,
-                selectGroups=selectGroups,
-                selectedBarcodes=selectedBarcodes,
-                barcodeAllowListFile=allowListFile,
-                barcodeGroupMapFile=groupMapFile,
-            )
+        sampleObj = SampleConfig(
+            name=sampleName,
+            path=pathStr,
+            sourceKind=sampleKind,
+            countMode=countMode,
+            bamInputMode=bamInputMode,
+            fragmentsUseReadSupport=fragSupport,
+            barcodeTag=barcodeTag,
+            matrixRows=matrixRowsRaw,
+            cellMetadata=cellMetadata,
+            metadataSample=metadataSample,
+            selectGroups=selectGroups,
+            selectedBarcodes=selectedBarcodes,
+            barcodeAllowListFile=allowListFile,
+            barcodeGroupMapFile=groupMapFile,
+            role=roleRaw,
+        )
+        if roleRaw == "control":
+            rawControlSamples.append(sampleObj)
+            if isAnonPathControl:
+                anonControlByKey[(pathStr, sampleKind)] = sampleObj
+        else:
+            treatmentSamples.append(sampleObj)
+
+    if len(treatmentSamples) < 3:
+        raise ValueError(
+            f"ROCCO requires at least 3 replicates/samples, got {len(treatmentSamples)}"
         )
 
-    if len(parsedSamples) < 3:
+    if len(rawControlSamples) not in (0, 1, len(treatmentSamples)):
         raise ValueError(
-            f"ROCCO requires at least 3 replicates/samples, got {len(parsedSamples)}"
+            f"Number of control sources ({len(rawControlSamples)}) must be 0, 1, "
+            f"or equal to the number of treatment sources ({len(treatmentSamples)})"
         )
+    if len(rawControlSamples) == 1:
+        logger.info(
+            "Only one control provided: broadcasting %s across all %d treatment samples",
+            rawControlSamples[0].path,
+            len(treatmentSamples),
+        )
+        controlSamples: tuple[SampleConfig, ...] = (rawControlSamples[0],) * len(
+            treatmentSamples
+        )
+    else:
+        controlSamples = tuple(rawControlSamples)
 
-    kinds = {sample.sourceKind for sample in parsedSamples}
-    if "BEDGRAPH" in kinds and len(kinds) > 1:
-        raise ValueError(
-            "Cannot mix pre-scored BEDGRAPH inputs with count inputs (BAM, FRAGMENTS, H5AD)"
-        )
-    trackRole = "prescored" if kinds == {"BEDGRAPH"} else "counts"
     return InputConfig(
-        samples=tuple(parsedSamples),
+        samples=tuple(treatmentSamples),
         sourceKind=globalSourceKind,
-        trackRole=trackRole,
+        controlSamples=controlSamples,
     )
 
 
@@ -978,28 +1054,32 @@ def _parseGenomeConfig(
     configMap: Mapping[str, Any],
     baseDir: Path,
 ) -> GenomeConfig:
-    genomeName = _checkOptionalStr(
-        _cfgGet(configMap, "genomeParams.name", None), "genomeParams.name"
+    genomeName = checkStr(
+        _cfgGet(configMap, "genomeParams.name", None),
+        "genomeParams.name",
+        allowNone=True,
     )
-    chromSizesFileRaw = _checkOptionalStr(
+    chromSizesFileRaw = checkStr(
         _cfgGet(configMap, "genomeParams.chromSizesFile", None),
         "genomeParams.chromSizesFile",
+        allowNone=True,
     )
     chromSizesFile = (
         None
         if chromSizesFileRaw is None
         else _resolveRelativePath(chromSizesFileRaw, baseDir)
     )
-    blacklistFileRaw = _checkOptionalStr(
+    blacklistFileRaw = checkStr(
         _cfgGet(configMap, "genomeParams.blacklistFile", None),
         "genomeParams.blacklistFile",
+        allowNone=True,
     )
     blacklistFile = (
         None
         if blacklistFileRaw is None
         else _resolveRelativePath(blacklistFileRaw, baseDir)
     )
-    useBlacklist = _checkBool(
+    useBlacklist = checkBool(
         _cfgGet(configMap, "genomeParams.useBlacklist", True),
         "genomeParams.useBlacklist",
     )
@@ -1118,77 +1198,74 @@ def _parseCountingConfig(
     inputCfg: InputConfig,
     baseDir: Path,
 ) -> CountingConfig:
-    intervalSizeBP = _checkInt(
+    intervalSizeBP = checkInt(
         _cfgGet(configMap, "countingParams.intervalSizeBP", 100),
         "countingParams.intervalSizeBP",
         minVal=1,
     )
 
-    hasH5AD = any(sample.sourceKind == "H5AD" for sample in inputCfg.samples)
-    hasBAM = any(sample.sourceKind == "BAM" for sample in inputCfg.samples)
-    hasFragments = any(sample.sourceKind == "FRAGMENTS" for sample in inputCfg.samples)
-    bamCount = sum(sample.sourceKind == "BAM" for sample in inputCfg.samples)
+    allUniqueSamples = inputCfg.samples + inputCfg.uniqueControlSamples
+    hasH5AD = any(sample.sourceKind == "H5AD" for sample in allUniqueSamples)
+    hasBAM = any(sample.sourceKind == "BAM" for sample in allUniqueSamples)
+    hasFragments = any(sample.sourceKind == "FRAGMENTS" for sample in allUniqueSamples)
 
     rawNorm = _cfgGet(configMap, "countingParams.normMethod", None)
     if rawNorm is None:
-        if inputCfg.trackRole == "prescored":
-            normMethod = "NONE"
-        elif hasH5AD:
-            normMethod = "CPM"
-        else:
-            normMethod = "RPGC"
+        normMethod = "CPM" if hasH5AD else "RPGC"
     else:
-        if not isinstance(rawNorm, str) or not rawNorm.strip():
-            raise ValueError(
-                f"`countingParams.normMethod` must be one of {sorted(_VALID_NORM_METHODS)}"
-            )
-        normMethod = rawNorm.strip().upper()
-        if normMethod not in _VALID_NORM_METHODS:
-            raise ValueError(
-                f"Unsupported `countingParams.normMethod` {rawNorm!r}; "
-                f"expected one of {sorted(_VALID_NORM_METHODS)}"
-            )
+        parsedNorm = checkChoice(
+            rawNorm,
+            "countingParams.normMethod",
+            _VALID_NORM_METHODS,
+            uppercase=True,
+        )
+        assert parsedNorm is not None
+        normMethod = parsedNorm
 
-    scaleFactor = _checkFloat(
+    scaleFactor = checkFloat(
         _cfgGet(configMap, "countingParams.scaleFactor", 1.0),
         "countingParams.scaleFactor",
         minVal=0.0,
         minStrict=True,
     )
+    fixControl = checkBool(
+        _cfgGet(configMap, "countingParams.fixControl", False),
+        "countingParams.fixControl",
+    )
+    pseudocount = checkFloat(
+        _cfgGet(configMap, "countingParams.pseudocount", 1.0),
+        "countingParams.pseudocount",
+        minVal=0.0,
+        minStrict=True,
+    )
 
-    countMode = _checkOptionalStr(
+    countMode = checkChoice(
         _cfgGet(configMap, "countingParams.countMode", "conservedFractionalOverlap"),
         "countingParams.countMode",
+        _VALID_COUNT_MODES,
     )
-    if countMode not in _VALID_COUNT_MODES:
-        raise ValueError(
-            f"Unsupported `countingParams.countMode` {countMode!r}; "
-            f"expected one of {sorted(_VALID_COUNT_MODES)}"
-        )
+    assert countMode is not None
 
-    bamInputMode = _checkOptionalStr(
+    bamInputMode = checkChoice(
         _cfgGet(configMap, "countingParams.bamInputMode", "auto"),
         "countingParams.bamInputMode",
+        _VALID_BAM_INPUT_MODES,
     )
-    if bamInputMode not in _VALID_BAM_INPUT_MODES:
-        raise ValueError(
-            f"Unsupported `countingParams.bamInputMode` {bamInputMode!r}; "
-            f"expected one of {sorted(_VALID_BAM_INPUT_MODES)}"
-        )
+    assert bamInputMode is not None
 
-    flagExclude = _checkInt(
+    flagExclude = checkInt(
         _cfgGet(configMap, "countingParams.flagExclude", 3844),
         "countingParams.flagExclude",
         minVal=0,
         maxVal=65535,
     )
-    minMappingQuality = _checkInt(
+    minMappingQuality = checkInt(
         _cfgGet(configMap, "countingParams.minMappingQuality", 20),
         "countingParams.minMappingQuality",
         minVal=0,
         maxVal=255,
     )
-    minTemplateLengthBP = _checkInt(
+    minTemplateLengthBP = checkInt(
         _cfgGet(configMap, "countingParams.minTemplateLengthBP", 0),
         "countingParams.minTemplateLengthBP",
         minVal=-1,
@@ -1196,21 +1273,23 @@ def _parseCountingConfig(
     rawMaxTemplate = _cfgGet(configMap, "countingParams.maxTemplateLengthBP", None)
     maxTemplateLengthBP: int | None = None
     if rawMaxTemplate is not None:
-        maxTemplateLengthBP = _checkInt(
+        maxTemplateLengthBP = checkInt(
             rawMaxTemplate,
             "countingParams.maxTemplateLengthBP",
             minVal=1,
         )
-        if maxTemplateLengthBP < minTemplateLengthBP:
-            raise ValueError(
-                "`countingParams.maxTemplateLengthBP` cannot be smaller than `minTemplateLengthBP`"
-            )
+        checkOrderedBounds(
+            minTemplateLengthBP,
+            maxTemplateLengthBP,
+            "countingParams.minTemplateLengthBP",
+            "countingParams.maxTemplateLengthBP",
+        )
 
-    shiftForward5p = _checkInt(
+    shiftForward5p = checkInt(
         _cfgGet(configMap, "countingParams.shiftForward5p", 0),
         "countingParams.shiftForward5p",
     )
-    shiftReverse5p = _checkInt(
+    shiftReverse5p = checkInt(
         _cfgGet(configMap, "countingParams.shiftReverse5p", 0),
         "countingParams.shiftReverse5p",
     )
@@ -1219,13 +1298,8 @@ def _parseCountingConfig(
     extendFrom5pBP: int | tuple[int, ...] | None = None
     if rawExtend is not None:
         if isinstance(rawExtend, (list, tuple)):
-            if len(rawExtend) != bamCount:
-                raise ValueError(
-                    f"`countingParams.extendFrom5pBP` list length ({len(rawExtend)}) "
-                    f"must match BAM sample count ({bamCount})"
-                )
             extendFrom5pBP = tuple(
-                _checkInt(
+                checkInt(
                     item,
                     f"countingParams.extendFrom5pBP[{idx}]",
                     minVal=1,
@@ -1233,17 +1307,26 @@ def _parseCountingConfig(
                 for idx, item in enumerate(rawExtend)
             )
         else:
-            extendFrom5pBP = _checkInt(
+            extendFrom5pBP = checkInt(
                 rawExtend,
                 "countingParams.extendFrom5pBP",
                 minVal=1,
             )
+    resolvedBamExtMap = (
+        resolveBamExtensions(
+            inputCfg.samples,
+            extendFrom5pBP,
+            controlSamples=inputCfg.controlSamples,
+        )
+        if hasBAM
+        else {}
+    )
 
-    inferFragmentLength = _checkBool(
+    inferFragmentLength = checkBool(
         _cfgGet(configMap, "countingParams.inferFragmentLength", False),
         "countingParams.inferFragmentLength",
     )
-    fragmentsUseReadSupport = _checkBool(
+    fragmentsUseReadSupport = checkBool(
         _cfgGet(configMap, "countingParams.fragmentsUseReadSupport", False),
         "countingParams.fragmentsUseReadSupport",
     )
@@ -1270,49 +1353,30 @@ def _parseCountingConfig(
             )
         threads: int | str = "auto"
     else:
-        threads = _checkInt(
+        threads = checkInt(
             rawThreads,
             "countingParams.threads",
             minVal=1,
             maxVal=65535,
         )
 
-    lowMemory = _checkBool(
+    lowMemory = checkBool(
         _cfgGet(configMap, "countingParams.lowMemory", False),
         "countingParams.lowMemory",
     )
 
-    if inputCfg.trackRole == "prescored":
-        if normMethod != "NONE":
+    if normMethod == "RPGC":
+        if hasH5AD:
             raise ValueError(
-                "BEDGRAPH tracks are pre-scored and require `countingParams.normMethod: NONE`"
+                "RPGC normalization is not supported for H5AD inputs; use `CPM` or `RPKM`"
             )
-        if cellMetadata is not None or selectGroups is not None:
-            raise ValueError("Cell selection options cannot be used with BEDGRAPH inputs")
-        for sample in inputCfg.samples:
-            if (
-                sample.cellMetadata is not None
-                or sample.selectGroups is not None
-                or sample.selectedBarcodes is not None
-                or sample.barcodeAllowListFile is not None
-                or sample.barcodeGroupMapFile is not None
-            ):
+        for sample in allUniqueSamples:
+            effectiveMode = sample.countMode or countMode
+            if effectiveMode not in _RPGC_COUNT_MODES:
                 raise ValueError(
-                    f"Cell selection options cannot be used with BEDGRAPH sample {sample.name!r}"
+                    f"RPGC normalization requires countMode in {sorted(_RPGC_COUNT_MODES)}, "
+                    f"got {effectiveMode!r} for sample {sample.name!r}; use `CPM` or `RPKM`"
                 )
-    else:
-        if normMethod == "RPGC":
-            if hasH5AD:
-                raise ValueError(
-                    "RPGC normalization is not supported for H5AD inputs; use `CPM` or `RPKM`"
-                )
-            for sample in inputCfg.samples:
-                effectiveMode = sample.countMode or countMode
-                if effectiveMode not in _RPGC_COUNT_MODES:
-                    raise ValueError(
-                        f"RPGC normalization requires countMode in {sorted(_RPGC_COUNT_MODES)}, "
-                        f"got {effectiveMode!r} for sample {sample.name!r}; use `CPM` or `RPKM`"
-                    )
 
     if inferFragmentLength and extendFrom5pBP is not None:
         raise ValueError(
@@ -1320,17 +1384,11 @@ def _parseCountingConfig(
         )
 
     if hasBAM:
-        bamIndex = 0
-        for sample in inputCfg.samples:
+        for sample in allUniqueSamples:
             if sample.sourceKind != "BAM":
                 continue
             effectiveBamMode = sample.bamInputMode or bamInputMode
-            sampleExtend = (
-                extendFrom5pBP[bamIndex]
-                if isinstance(extendFrom5pBP, tuple)
-                else extendFrom5pBP
-            )
-            bamIndex += 1
+            sampleExtend = resolvedBamExtMap.get(sample.name)
             if effectiveBamMode == "fragments" and (
                 sampleExtend is not None or inferFragmentLength
             ):
@@ -1345,7 +1403,7 @@ def _parseCountingConfig(
         )
 
     if hasFragments:
-        for sample in inputCfg.samples:
+        for sample in allUniqueSamples:
             if sample.sourceKind != "FRAGMENTS":
                 continue
             effectiveMode = sample.countMode or countMode
@@ -1385,9 +1443,7 @@ def _parseCountingConfig(
             f"`countingParams.countMode={countMode!r}` applies only to BAM or FRAGMENTS inputs"
         )
 
-    for sample in inputCfg.samples:
-        if sample.sourceKind == "BEDGRAPH":
-            continue
+    for sample in allUniqueSamples:
         effectiveMeta = sample.cellMetadata or cellMetadata
         effectiveGroups = (
             sample.selectGroups if sample.selectGroups is not None else selectGroups
@@ -1439,27 +1495,26 @@ def _parseCountingConfig(
         selectGroups=selectGroups,
         threads=threads,
         lowMemory=lowMemory,
+        fixControl=fixControl,
+        pseudocount=pseudocount,
     )
 
 
 def _parsePeakConfig(
     configMap: Mapping[str, Any],
-    inputCfg: InputConfig,
 ) -> PeakConfig:
     rawBudget = _cfgGet(configMap, "peakParams.budget", None)
     budget = (
         None
         if rawBudget is None
-        else _checkFloat(
+        else checkUnitInterval(
             rawBudget,
             "peakParams.budget",
-            minVal=0.0,
-            minStrict=True,
-            maxVal=1.0,
-            maxStrict=False,
+            includeZero=False,
+            includeOne=True,
         )
     )
-    scaleChromBudgets = _checkFloat(
+    scaleChromBudgets = checkFloat(
         _cfgGet(configMap, "peakParams.scaleChromBudgets", 1.0),
         "peakParams.scaleChromBudgets",
         minVal=0.0,
@@ -1490,24 +1545,24 @@ def _parsePeakConfig(
         if rawGamma is None:
             gamma = 1.0 if gammaMode == "auto" else 0.5
         else:
-            gamma = _checkFloat(rawGamma, "peakParams.gamma", minVal=0.0)
+            gamma = checkFloat(rawGamma, "peakParams.gamma", minVal=0.0)
     rawSelectionPenalty = _cfgGet(configMap, "peakParams.selectionPenalty", None)
     selectionPenalty = (
         None
         if rawSelectionPenalty is None
-        else _checkFloat(rawSelectionPenalty, "peakParams.selectionPenalty")
+        else checkFloat(rawSelectionPenalty, "peakParams.selectionPenalty")
     )
-    scoreLowerBoundZ = _checkFloat(
+    scoreLowerBoundZ = checkFloat(
         _cfgGet(configMap, "peakParams.scoreLowerBoundZ", 0.5),
         "peakParams.scoreLowerBoundZ",
         minVal=0.0,
     )
-    broadScoreLowerBoundZ = _checkFloat(
+    broadScoreLowerBoundZ = checkFloat(
         _cfgGet(configMap, "peakParams.broadScoreLowerBoundZ", 0.25),
         "peakParams.broadScoreLowerBoundZ",
         minVal=0.0,
     )
-    scorePriorDF = _checkFloat(
+    scorePriorDF = checkFloat(
         _cfgGet(configMap, "peakParams.scorePriorDF", 10.0),
         "peakParams.scorePriorDF",
         minVal=0.0,
@@ -1517,7 +1572,7 @@ def _parsePeakConfig(
     scoreMinEffect = (
         None
         if rawScoreMinEffect is None
-        else _checkFloat(
+        else checkFloat(
             rawScoreMinEffect,
             "peakParams.scoreMinEffect",
             minVal=0.0,
@@ -1527,32 +1582,26 @@ def _parsePeakConfig(
     minLengthBP = (
         None
         if rawMinLengthBP is None
-        else _checkInt(rawMinLengthBP, "peakParams.minLengthBP", minVal=1)
+        else checkInt(rawMinLengthBP, "peakParams.minLengthBP", minVal=1)
     )
 
-    peakMode = _checkOptionalStr(
+    peakMode = checkChoice(
         _cfgGet(configMap, "peakParams.peakMode", None),
         "peakParams.peakMode",
+        _VALID_PEAK_MODES,
+        allowNone=True,
     )
-    if peakMode is not None:
-        if peakMode not in _VALID_PEAK_MODES:
-            raise ValueError(
-                f"Unsupported `peakParams.peakMode` {peakMode!r}; "
-                f"expected one of {sorted(_VALID_PEAK_MODES)}"
-            )
-        if inputCfg.trackRole == "prescored":
-            raise ValueError(
-                "`peakParams.peakMode` sidecars require count inputs (BAM, FRAGMENTS, H5AD), not BEDGRAPH"
-            )
     if peakMode in {"broad", "both"}:
-        if broadScoreLowerBoundZ > scoreLowerBoundZ:
-            raise ValueError(
-                "`peakParams.broadScoreLowerBoundZ` cannot exceed `peakParams.scoreLowerBoundZ`"
-            )
+        checkOrderedBounds(
+            broadScoreLowerBoundZ,
+            scoreLowerBoundZ,
+            "peakParams.broadScoreLowerBoundZ",
+            "peakParams.scoreLowerBoundZ",
+        )
         if scoreMinEffect is not None:
             raise ValueError("Broad peak mode requires z-score optimization (`scoreMinEffect: null`)")
 
-    minPeakScore = _checkFloat(
+    minPeakScore = checkFloat(
         _cfgGet(configMap, "peakParams.minPeakScore", 0.1),
         "peakParams.minPeakScore",
         minVal=0.0,
@@ -1561,9 +1610,9 @@ def _parsePeakConfig(
     broadMaxGapBP = (
         None
         if rawBroadMaxGapBP is None
-        else _checkInt(rawBroadMaxGapBP, "peakParams.broadMaxGapBP", minVal=1)
+        else checkInt(rawBroadMaxGapBP, "peakParams.broadMaxGapBP", minVal=1)
     )
-    broadMinPeakBP = _checkInt(
+    broadMinPeakBP = checkInt(
         _cfgGet(configMap, "peakParams.broadMinPeakBP", 1000),
         "peakParams.broadMinPeakBP",
         minVal=1,
@@ -1572,7 +1621,13 @@ def _parsePeakConfig(
     lengthScaleBP = (
         None
         if rawLengthScaleBP is None
-        else _checkInt(rawLengthScaleBP, "peakParams.lengthScaleBP", minVal=1)
+        else checkInt(rawLengthScaleBP, "peakParams.lengthScaleBP", minVal=1)
+    )
+    scaleMultiplier = checkFloat(
+        _cfgGet(configMap, "peakParams.scaleMultiplier", _DEFAULT_SCALE_MULTIPLIER),
+        "peakParams.scaleMultiplier",
+        minVal=0.0,
+        minStrict=True,
     )
     rawLengthScaleOptions = _cfgGet(configMap, "peakParams.lengthScaleOptions", {})
     if rawLengthScaleOptions is None:
@@ -1593,18 +1648,18 @@ def _parsePeakConfig(
             lengthScaleOptionValues[optionName] = _cfgGet(configMap, dottedKey)
     rawLengthScaleBinSize = lengthScaleOptionValues.get("binSizeBP")
     if rawLengthScaleBinSize is not None:
-        lengthScaleOptionValues["binSizeBP"] = _checkInt(
+        lengthScaleOptionValues["binSizeBP"] = checkInt(
             rawLengthScaleBinSize,
             "peakParams.lengthScaleOptions.binSizeBP",
             minVal=1,
         )
     lengthScaleOptions = asdict(ccounts.LengthScaleOptions(**lengthScaleOptionValues))
-    ecdfSamples = _checkInt(
+    ecdfSamples = checkInt(
         _cfgGet(configMap, "peakParams.ecdfSamples", 2000),
         "peakParams.ecdfSamples",
         minVal=1,
     )
-    ecdfSeed = _checkInt(
+    ecdfSeed = checkInt(
         _cfgGet(configMap, "peakParams.ecdfSeed", 42),
         "peakParams.ecdfSeed",
         minVal=0,
@@ -1626,6 +1681,7 @@ def _parsePeakConfig(
         broadMaxGapBP=broadMaxGapBP,
         broadMinPeakBP=broadMinPeakBP,
         lengthScaleBP=lengthScaleBP,
+        scaleMultiplier=scaleMultiplier,
         lengthScaleOptions=lengthScaleOptions,
         ecdfSamples=ecdfSamples,
         ecdfSeed=ecdfSeed,
@@ -1636,7 +1692,7 @@ def _parseOutputConfig(
     configMap: Mapping[str, Any],
     baseDir: Path,
 ) -> OutputConfig:
-    outputFileRaw = _checkOptionalStr(
+    outputFileRaw = checkStr(
         _cfgGet(configMap, "outputParams.outputFile", "rocco_peaks.bed"),
         "outputParams.outputFile",
     )
@@ -1644,16 +1700,22 @@ def _parseOutputConfig(
         raise ValueError("`outputParams.outputFile` must be a non-empty path")
     outputFile = _resolveRelativePath(outputFileRaw, baseDir)
 
-    prefixRaw = _checkOptionalStr(
-        _cfgGet(configMap, "outputParams.peakSidecarPrefix", None),
-        "outputParams.peakSidecarPrefix",
+    prefixRaw = checkStr(
+        _cfgGet(configMap, "outputParams.outputPrefix", None),
+        "outputParams.outputPrefix",
+        allowNone=True,
     )
-    peakSidecarPrefix = (
+    outputPrefix = (
         None if prefixRaw is None else _resolveRelativePath(prefixRaw, baseDir)
+    )
+    writeSensitivity = checkBool(
+        _cfgGet(configMap, "outputParams.writeSensitivity", True),
+        "outputParams.writeSensitivity",
     )
     return OutputConfig(
         outputFile=outputFile,
-        peakSidecarPrefix=peakSidecarPrefix,
+        outputPrefix=outputPrefix,
+        writeSensitivity=writeSensitivity,
     )
 
 
@@ -1675,8 +1737,10 @@ def resolveConfig(
 
     resolvedBaseDir = Path(baseDir).resolve() if baseDir is not None else Path.cwd()
     experimentName = (
-        _checkOptionalStr(
-            _cfgGet(rawConfig, "experimentName", "rocco"), "experimentName"
+        checkStr(
+            _cfgGet(rawConfig, "experimentName", "rocco"),
+            "experimentName",
+            allowNone=True,
         )
         or "rocco"
     )
@@ -1684,14 +1748,13 @@ def resolveConfig(
     inputParams = _parseSamples(rawConfig, resolvedBaseDir)
     countingParams = _parseCountingConfig(rawConfig, inputParams, resolvedBaseDir)
     if (
-        inputParams.trackRole == "counts"
-        and countingParams.normMethod != "NONE"
+        countingParams.normMethod != "NONE"
         and not genomeParams.normalizationChromosomes
     ):
         raise ValueError(
             "No normalization chromosomes remain after applying `genomeParams.excludeForNorm`"
         )
-    peakParams = _parsePeakConfig(rawConfig, inputParams)
+    peakParams = _parsePeakConfig(rawConfig)
     outputParams = _parseOutputConfig(rawConfig, resolvedBaseDir)
 
     return RoccoConfig(
@@ -1716,5 +1779,6 @@ __all__ = [
     "_configOverrideMappings",
     "applyConfigOverrides",
     "loadConfig",
+    "resolveBamExtensions",
     "resolveConfig",
 ]

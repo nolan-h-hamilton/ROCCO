@@ -31,7 +31,6 @@ from .readtracks import (
     buildNormalization,
     buildSourceSpecs,
     estimateLengthScale,
-    estimateLengthScaleFromTracks,
     openCcountsReader,
     readChromosomeTrack,
 )
@@ -39,6 +38,7 @@ from .scores import (
     EmpiricalNull,
     raw_count_matrix,
     score_peaks,
+    score_peaks_from_gls,
     score_peaks_from_tracks,
 )
 
@@ -48,7 +48,6 @@ _ROCCO_EXPORTS = {
     "cscores_quantiles",
     "main",
     "run_rocco",
-    "score_central_tendency_chrom",
 }
 _SUBMODULES = {
     "config",
@@ -75,7 +74,6 @@ __all__ = [
     "estimateDawidSkeneBudget",
     "estimateGaussianEmpiricalNull",
     "estimateLengthScale",
-    "estimateLengthScaleFromTracks",
     "finalizeChromosomeBudgets",
     "loadConfig",
     "main",
@@ -89,9 +87,9 @@ __all__ = [
     "resolveEffectiveGenomeSizeBP",
     "resolveGenomeSizes",
     "run_rocco",
-    "score_central_tendency_chrom",
     "score_loci_wls",
     "score_peaks",
+    "score_peaks_from_gls",
     "score_peaks_from_tracks",
     "solve_chrom_exact",
     "solve_penalized_chain",

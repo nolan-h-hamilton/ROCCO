@@ -30,6 +30,11 @@ with open(README_PYPI_PATH, "r", encoding="utf-8") as readme_file:
 
 extensions = [
     Extension(
+        "rocco._cChecking",
+        sources=["rocco/_cChecking.pyx"],
+        extra_compile_args=BASE_COMPILE_ARGS,
+    ),
+    Extension(
         "rocco._chain_dp",
         sources=["rocco/_chain_dp_cy.pyx", "rocco/_chain_dp.c"],
         include_dirs=["rocco"],

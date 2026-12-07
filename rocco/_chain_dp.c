@@ -788,7 +788,7 @@ int rollingMedianBaseline(
     {
         return CHAIN_DP_ERR_ARG;
     }
-    if (m > SIZE_MAX / n || n > SIZE_MAX / sizeof(double))
+    if (n > SIZE_MAX / sizeof(double) || m > SIZE_MAX / (n * sizeof(double)))
     {
         return CHAIN_DP_ERR_NOMEM;
     }

@@ -10,6 +10,16 @@ from libc.math cimport exp, fabs, isfinite, log, sqrt
 
 import numpy as np
 
+from ._cChecking cimport (
+    checkContig2dF64C,
+    checkFiniteF64C,
+    checkNonNegIntC,
+    checkPosFiniteF64C,
+    checkPosIntC,
+    checkValidMaskU8C,
+)
+from .constants import _DEFAULT_MAX_SMOOTH_BINS
+
 
 cdef inline int _bisectRightC(
     const double[::1] arrVec,
@@ -377,7 +387,7 @@ cdef void _disjointPairShrinkageC(
         return
 
     nPairs = (mAct * (mAct - 1)) >> 1
-    nDisj = <double>(mAct * (mAct - 1) * (mAct - 2) * (mAct - 3)) * 0.125
+    nDisj = (<double>mAct * <double>(mAct - 1) * <double>(mAct - 2) * <double>(mAct - 3)) * 0.125
 
     for s in range(k):
         countsVec[s] = 0.0
@@ -621,6 +631,92 @@ cdef void _singleReplicateScoreC(
         scoresVec[i] = zVal - lowerBoundZ
 
 
+cdef void _bgResidualAutocorrC(
+    const double[:, ::1] zMat,
+    const long long[::1] activeIdxVec,
+    const unsigned char *validMaskPtr,
+    const double[::1] meanVec,
+    const double[::1] bgVarActVec,
+    double bgCut,
+    int maxLag,
+    Py_ssize_t maxPairs,
+    double[::1] invSdVec,
+    double[::1] rMeanVec,
+    double[::1] sxxVec,
+    double[::1] syyVec,
+    double[::1] sxyVec,
+    double[::1] pairCntVec,
+    double[::1] rhoOutVec,
+) noexcept nogil:
+    cdef int mAct = <int>activeIdxVec.shape[0]
+    cdef Py_ssize_t n = zMat.shape[1]
+    cdef Py_ssize_t lagStride, i, j, bgAnchors = 0
+    cdef int a, h
+    cdef double vVal, rx, ry, denom, rhoVal
+
+    for h in range(maxLag):
+        rhoOutVec[h] = 0.0
+        sxxVec[h] = 0.0
+        syyVec[h] = 0.0
+        sxyVec[h] = 0.0
+        pairCntVec[h] = 0.0
+    if mAct < 2 or n < 4 or maxLag <= 0:
+        return
+
+    for a in range(mAct):
+        vVal = bgVarActVec[a]
+        invSdVec[a] = 1.0 / sqrt(vVal if vVal > 1.0e-8 else 1.0e-8)
+        rMeanVec[a] = 0.0
+
+    lagStride = n // maxPairs if n > maxPairs else 1
+    if lagStride < 1:
+        lagStride = 1
+
+    # pass 1 estimates standardized background residual mean per replicate on sampled anchors
+    i = 0
+    while i < n:
+        if (validMaskPtr == NULL or validMaskPtr[i] != 0) and meanVec[i] <= bgCut:
+            for a in range(mAct):
+                rMeanVec[a] += (zMat[activeIdxVec[a], i] - meanVec[i]) * invSdVec[a]
+            bgAnchors += 1
+        i += lagStride
+
+    if bgAnchors < 32:
+        return
+    for a in range(mAct):
+        rMeanVec[a] /= <double>bgAnchors
+
+    # pass 2 accumulates lag-h residual correlation on contiguous valid background pairs (i, i + h)
+    i = 0
+    while i < n:
+        if (validMaskPtr == NULL or validMaskPtr[i] != 0) and meanVec[i] <= bgCut:
+            for h in range(1, maxLag + 1):
+                j = i + h
+                if j >= n:
+                    break
+                if (validMaskPtr != NULL and validMaskPtr[j] == 0) or meanVec[j] > bgCut:
+                    continue
+                pairCntVec[h - 1] += 1.0
+                for a in range(mAct):
+                    rx = (zMat[activeIdxVec[a], i] - meanVec[i]) * invSdVec[a] - rMeanVec[a]
+                    ry = (zMat[activeIdxVec[a], j] - meanVec[j]) * invSdVec[a] - rMeanVec[a]
+                    sxxVec[h - 1] += rx * rx
+                    syyVec[h - 1] += ry * ry
+                    sxyVec[h - 1] += rx * ry
+        i += lagStride
+
+    for h in range(maxLag):
+        if pairCntVec[h] >= 32.0:
+            denom = sqrt(sxxVec[h] * syyVec[h])
+            if denom > 1.0e-12:
+                rhoVal = sxyVec[h] / denom
+                if rhoVal < -1.0:
+                    rhoVal = -1.0
+                elif rhoVal > 1.0:
+                    rhoVal = 1.0
+                rhoOutVec[h] = rhoVal
+
+
 def _assignIntensityStrata(xSubVec: np.ndarray, int nStrata = 16):
     qsVec = np.linspace(0.0, 1.0, nStrata + 1)
     edgesVec = np.unique(np.quantile(xSubVec, qsVec))
@@ -651,6 +747,7 @@ def scoreCenteredGls(
     double minEffect=0.0,
     int nStrata=16,
     int maxFitLoci=200000,
+    int maxLag=_DEFAULT_MAX_SMOOTH_BINS - 1,
 ):
     """Score centered log2 signal tracks via single-group (X = 1) moderated GLS.
 
@@ -658,23 +755,35 @@ def scoreCenteredGls(
     quasi-REML, fits intensity-stratified sample variance trends v_{j,i}, applies
     exact distribution-free disjoint-pair shrinkage w_s (falling back to priorDf
     for m < 4), and evaluates unit-stabilized GLS scores (mu - minEffect) / (se + 1) - lowerBoundZ.
+    Also returns background per-replicate variance at x = 0 and lag residual autocorrelations.
     """
-    zMat = np.ascontiguousarray(centeredMat, dtype=np.float64)
-    if zMat.ndim != 2:
-        raise ValueError("`centeredMat` must be two-dimensional")
+    zMat = checkContig2dF64C(
+        centeredMat,
+        "centeredMat",
+        allowEmpty=False,
+        requireFinite=True,
+    )
     cdef int m = <int>zMat.shape[0]
     cdef Py_ssize_t n = zMat.shape[1]
-    if m == 0 or n == 0:
-        raise ValueError("`centeredMat` must be non-empty")
+    checkFiniteF64C(lowerBoundZ, "lowerBoundZ")
+    checkPosFiniteF64C(priorDf, "priorDf")
+    checkFiniteF64C(minEffect, "minEffect")
+    checkPosIntC(nStrata, "nStrata")
+    checkPosIntC(maxFitLoci, "maxFitLoci")
+    checkNonNegIntC(maxLag, "maxLag")
 
     cdef double minEff = minEffect if minEffect > 0.0 else 0.0
-    if validMaskVec is not None:
-        vMask = np.asarray(validMaskVec, dtype=bool)
-        if vMask.shape != (n,):
-            raise ValueError("`validMaskVec` must have length matching locus count")
+    cdef Py_ssize_t nMaskValid
+    maskU8Vec, nMaskValid = checkValidMaskU8C(
+        validMaskVec,
+        n,
+        "validMaskVec",
+        materializeIfNone=False,
+    )
+    if maskU8Vec is not None:
         validIdxVec = (
-            np.ascontiguousarray(np.flatnonzero(vMask), dtype=np.int64)
-            if int(np.count_nonzero(vMask)) >= 128
+            np.ascontiguousarray(np.flatnonzero(maskU8Vec), dtype=np.int64)
+            if nMaskValid >= 128
             else np.arange(n, dtype=np.int64)
         )
     else:
@@ -715,6 +824,8 @@ def scoreCenteredGls(
             "sample_weights": np.ones(1, dtype=np.float64),
             "shrinkage_weights": np.zeros(1, dtype=np.float64),
             "dead_replicates": np.zeros(1, dtype=bool),
+            "bgReplicateVarVec": np.array([float(priorVarVec[0])], dtype=np.float64),
+            "bgResidualAutocorrVec": np.zeros(maxLag, dtype=np.float64),
         }
 
     cdef Py_ssize_t nValid = validIdxVec.shape[0]
@@ -815,10 +926,57 @@ def scoreCenteredGls(
             meanView, seView, priorVarView, modVarView, zScoresView, scoresView,
         )
 
+    # evaluate smoothed per-replicate variance curve directly at background x = 0
+    bgVarActVec = np.empty(mAct, dtype=np.float64)
+    cdef double[::1] bgVarActView = bgVarActVec
+    cdef int bgLeftIdx = 0, bgRightIdx = 0
+    cdef double bgFrac = 0.0, bgLogV, bgVVal
+    with nogil:
+        _interpBracketC(centersView, k, 0.0, &bgLeftIdx, &bgRightIdx, &bgFrac)
+        for a in range(mAct):
+            bgLogV = smLogVView[a, bgLeftIdx] + bgFrac * (
+                smLogVView[a, bgRightIdx] - smLogVView[a, bgLeftIdx]
+            )
+            bgVVal = exp(bgLogV)
+            bgVarActView[a] = bgVVal if bgVVal > 1.0e-5 else 1.0e-5
+
+    bgAutocorrVec = np.zeros(maxLag, dtype=np.float64)
+    cdef double[::1] bgAutocorrView
+    cdef double[::1] acInvSdView
+    cdef double[::1] acRMeanView
+    cdef double[::1] acSxxView
+    cdef double[::1] acSyyView
+    cdef double[::1] acSxyView
+    cdef double[::1] acPairCntView
+    cdef const unsigned char[::1] maskU8View
+    cdef const unsigned char *maskPtr = NULL
+    cdef double bgCut
+    if maxLag > 0:
+        bgCut = float(np.quantile(meanVec[subIdxVec], 0.70))
+        if maskU8Vec is not None and nMaskValid >= 128:
+            maskU8View = maskU8Vec
+            maskPtr = &maskU8View[0]
+        bgAutocorrView = bgAutocorrVec
+        acInvSdView = np.empty(mAct, dtype=np.float64)
+        acRMeanView = np.empty(mAct, dtype=np.float64)
+        acSxxView = np.empty(maxLag, dtype=np.float64)
+        acSyyView = np.empty(maxLag, dtype=np.float64)
+        acSxyView = np.empty(maxLag, dtype=np.float64)
+        acPairCntView = np.empty(maxLag, dtype=np.float64)
+        with nogil:
+            _bgResidualAutocorrC(
+                zView, activeIdxView, maskPtr, meanView, bgVarActView,
+                bgCut, maxLag, maxFitLoci,
+                acInvSdView, acRMeanView, acSxxView, acSyyView, acSxyView,
+                acPairCntView, bgAutocorrView,
+            )
+
     gammaFullVec = np.full(m, np.inf, dtype=np.float64)
     wFullVec = np.zeros(m, dtype=np.float64)
+    bgVarFullVec = np.full(m, np.inf, dtype=np.float64)
     gammaFullVec[activeIdxVec] = gammaActVec
     wFullVec[activeIdxVec] = wActVec
+    bgVarFullVec[activeIdxVec] = bgVarActVec
 
     return {
         "scores": scoresVec,
@@ -831,4 +989,6 @@ def scoreCenteredGls(
         "sample_weights": wFullVec,
         "shrinkage_weights": wStrataVec,
         "dead_replicates": deadMaskArr,
+        "bgReplicateVarVec": bgVarFullVec,
+        "bgResidualAutocorrVec": bgAutocorrVec,
     }

@@ -4,6 +4,14 @@ from typing import Dict, Optional, Tuple
 
 import numpy as np
 
+from ._checking import (
+    check1dArray,
+    checkFloat,
+    checkNativeExtension,
+    checkSameLength,
+    checkUnitInterval,
+)
+
 try:
     from . import _chain_dp
 except ImportError:
@@ -15,16 +23,23 @@ def objective_value(
     scores: np.ndarray,
     switch_costs: np.ndarray | float,
 ) -> float:
-    solution_ = np.asarray(solution, dtype=np.float64)
-    scores_ = np.asarray(scores, dtype=np.float64)
+    solution_ = check1dArray(solution, "solution", dtype=np.float64, allowEmpty=True)
+    scores_ = check1dArray(scores, "scores", dtype=np.float64, allowEmpty=True)
+    checkSameLength(solution_, scores_, "solution", "scores")
     if np.isscalar(switch_costs):
         switch_costs_ = np.full(
             max(solution_.shape[0] - 1, 0),
-            float(switch_costs),
+            checkFloat(switch_costs, "switch_costs"),
             dtype=np.float64,
         )
     else:
-        switch_costs_ = np.asarray(switch_costs, dtype=np.float64)
+        switch_costs_ = check1dArray(
+            switch_costs,
+            "switch_costs",
+            dtype=np.float64,
+            allowEmpty=(solution_.shape[0] <= 1),
+            expectedLen=max(solution_.shape[0] - 1, 0),
+        )
     penalty = 0.0
     if solution_.shape[0] > 1:
         penalty = float(switch_costs_ @ np.abs(np.diff(solution_, 1)))
@@ -35,12 +50,11 @@ def build_switch_costs(
     scores: np.ndarray,
     gamma: float = 1.0,
 ) -> np.ndarray:
-    scores_ = np.asarray(scores, dtype=np.float64)
-    if scores_.ndim != 1:
-        raise ValueError("`scores` must be a one-dimensional array")
+    scores_ = check1dArray(scores, "scores", dtype=np.float64, allowEmpty=True)
+    gammaVal = checkFloat(gamma, "gamma")
     if scores_.shape[0] <= 1:
         return np.zeros(0, dtype=np.float64)
-    return np.full(scores_.shape[0] - 1, float(gamma), dtype=np.float64)
+    return np.full(scores_.shape[0] - 1, gammaVal, dtype=np.float64)
 
 
 def solve_penalized_chain(
@@ -67,14 +81,29 @@ def solve_penalized_chain(
     Madrid Padilla et al. (2017, JMLR 18). For the broader chain-DP context,
     see Forney (1973, Proc. IEEE, doi:10.1109/PROC.1973.9030).
     """
-    if _chain_dp is None:
-        raise RuntimeError("Make sure native C extensions are built and available")
-    scores_ = np.ascontiguousarray(scores, dtype=np.float64)
-    switch_costs_ = np.ascontiguousarray(switch_costs, dtype=np.float64)
-    solution, penalized_objective, selected_count = _chain_dp.solve_penalized_chain(
+    chainDp = checkNativeExtension(_chain_dp, "rocco._chain_dp")
+    scores_ = check1dArray(
+        scores,
+        "scores",
+        dtype=np.float64,
+        contiguous=True,
+        allowEmpty=False,
+        requireFinite=True,
+    )
+    switch_costs_ = check1dArray(
+        switch_costs,
+        "switch_costs",
+        dtype=np.float64,
+        contiguous=True,
+        allowEmpty=(scores_.shape[0] <= 1),
+        expectedLen=max(scores_.shape[0] - 1, 0),
+        requireFinite=True,
+    )
+    penaltyVal = checkFloat(selection_penalty, "selection_penalty")
+    solution, penalized_objective, selected_count = chainDp.solve_penalized_chain(
         scores_,
         switch_costs_,
-        float(selection_penalty),
+        penaltyVal,
     )
     return (
         np.asarray(solution, dtype=np.uint8),
@@ -98,7 +127,13 @@ def solve_chrom_exact(
     If ``selection_penalty`` is supplied, skip that calibration step and
     solve the penalized chain directly with the supplied value.
     """
-    scores_ = np.ascontiguousarray(scores, dtype=np.float64)
+    scores_ = check1dArray(
+        scores,
+        "scores",
+        dtype=np.float64,
+        contiguous=True,
+        allowEmpty=True,
+    )
     switch_costs = build_switch_costs(
         scores_,
         gamma=gamma,
@@ -112,9 +147,7 @@ def solve_chrom_exact(
         budget_arr = np.asarray(budget, dtype=np.float64)
         if budget_arr.ndim != 0:
             raise ValueError("`budget` must be scalar")
-        budget_ = float(budget_arr)
-        if not np.isfinite(budget_) or budget_ < 0.0 or budget_ > 1.0:
-            raise ValueError("`budget` must be finite and lie in [0, 1]")
+        budget_ = checkUnitInterval(float(budget_arr), "budget", includeZero=True, includeOne=True)
         target_count = int(np.floor(len(scores_) * budget_))
         if budget_ >= 1.0:
             selection_penalty_ = 0.0
@@ -127,9 +160,7 @@ def solve_chrom_exact(
     elif selection_penalty is None:
         selection_penalty_ = 0.0
     else:
-        selection_penalty_ = float(selection_penalty)
-        if not np.isfinite(selection_penalty_):
-            raise ValueError("`selection_penalty` must be finite")
+        selection_penalty_ = checkFloat(selection_penalty, "selection_penalty")
         budget_mode = "manual_selection_penalty"
 
     solution, penalized_objective, selected_count = solve_penalized_chain(

@@ -1,9 +1,15 @@
-"""Grid-native peak counting, empirical-null p-values, and BH FDR q-values via ccounts."""
+"""
+ROCCO: Scores
+==================================================================================
+
+Compute peak statistics directly from cached GLS tracks or standalone count files.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import logging
+import math
 from pathlib import Path
 from typing import Any
 
@@ -11,25 +17,41 @@ import ccounts
 import numpy as np
 from scipy import stats
 
-from .config import _defaultSampleName, _detectSourceKind
+from ._checking import (
+    check1dArray,
+    check2dMatrix,
+    checkBoolMask,
+    checkChoice,
+    checkExistingFile,
+    checkInt,
+    checkLibraryTotals,
+)
+from .config import _VALID_SOURCE_KINDS, _defaultSampleName, _detectSourceKind
 from .constants import (
+    _FALLBACK_WORKING_SPAN_BP,
     resolveBlacklistRanges,
     resolveEffectiveGenomeSizeBP,
     resolveGenomeSizes,
 )
-from .readtracks import openSourceSpecsReader, readChromosomeTrack
+from .inference import estimateGaussianEmpiricalNull
+from .readtracks import _scaleNormalization, openSourceSpecsReader, readChromosomeTrack
 
 
 logger = logging.getLogger(__name__)
 
 
 class EmpiricalNull:
-    """Finite-sample empirical null distribution with plus-one right-tail survival."""
+    """Tiny helper for a finite-sample empirical null.
+
+    We keep the implementation simple on purpose. The right-tail survival gets a
+    plus-one correction so the largest observed statistic never receives a zero
+    p-value just because we drew a finite number of background regions.
+    """
 
     def __init__(self, values: np.ndarray):
-        valuesVec = np.sort(np.asarray(values, dtype=np.float64))
-        if valuesVec.ndim != 1 or valuesVec.size == 0:
-            raise ValueError("`values` must be a non-empty one-dimensional array")
+        valuesVec = np.sort(
+            check1dArray(values, "values", dtype=np.float64, allowEmpty=False)
+        )
         self.values = valuesVec
         self.size = int(valuesVec.size)
 
@@ -49,7 +71,7 @@ def _peak_signal_stat(
     pc: float = 1.0,
     percentile: float = 75.0,
 ) -> float:
-    """Compute the log2 length-scaled signal quantile used for peaks and null draws."""
+    """Use the same transformed statistic for signal and empirical-null scoring."""
     lengthBP = max(int(length), 1)
     valsVec = np.asarray(vals, dtype=np.float64)
     transformedVec = np.log2(
@@ -67,9 +89,10 @@ def _assign_length_bins(
     min_bin_width_bp: int = 100,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Group peak lengths into log-spaced representative width bins for ECDF fitting."""
-    lengthsVec = np.maximum(np.asarray(lengths, dtype=np.int64), 1)
-    if lengthsVec.ndim != 1 or lengthsVec.size == 0:
-        raise ValueError("`lengths` must be a non-empty one-dimensional array")
+    lengthsVec = np.maximum(
+        check1dArray(lengths, "lengths", dtype=np.int64, allowEmpty=False),
+        1,
+    )
 
     uniqLengthsVec = np.unique(lengthsVec)
     spanBP = int(uniqLengthsVec[-1] - uniqLengthsVec[0])
@@ -113,9 +136,7 @@ def _assign_length_bins(
 def buildPrefixSum(rawMat: np.ndarray) -> np.ndarray:
     """Compute float64 cumulative count prefix sums with a leading zero column."""
     # must be f64
-    raw = np.asarray(rawMat, dtype=np.float64)
-    if raw.ndim != 2:
-        raise ValueError("`rawMat` must be two-dimensional")
+    raw = check2dMatrix(rawMat, "rawMat", dtype=np.float64, allowEmpty=True)
     prefixMat = np.empty((raw.shape[0], raw.shape[1] + 1), dtype=np.float64)
     prefixMat[:, 0] = 0.0
     np.cumsum(raw, axis=1, out=prefixMat[:, 1:])
@@ -261,24 +282,24 @@ def _extractTrackMetadata(
             raise ValueError(
                 f"Prefix sum width ({prefixMat.shape[1]}) does not match nBins + 1 ({nBins + 1}) for {chrom}"
             )
-        mappableMaskRaw = track.get("mappableMask")
-        blMaskRaw = track.get("blacklistMask")
-        if blMaskRaw is not None:
-            blMaskVec = np.asarray(blMaskRaw, dtype=bool)
-            if blMaskVec.shape != (nBins,):
-                raise ValueError(
-                    f"blacklistMask length ({blMaskVec.size}) does not match nBins ({nBins}) for {chrom}"
-                )
-        else:
-            blMaskVec = None
-        if mappableMaskRaw is not None:
-            validMaskVec = np.asarray(mappableMaskRaw, dtype=bool)
-            if validMaskVec.shape != (nBins,):
-                raise ValueError(
-                    f"mappableMask length ({validMaskVec.size}) does not match nBins ({nBins}) for {chrom}"
-                )
-            if blMaskVec is not None:
-                validMaskVec = validMaskVec & (~blMaskVec)
+        blMaskVec = checkBoolMask(
+            track.get("blacklistMask"),
+            expectedLen=nBins,
+            name=f"blacklistMask[{chrom}]",
+            allowNone=True,
+        )
+        mappableMaskVec = checkBoolMask(
+            track.get("mappableMask"),
+            expectedLen=nBins,
+            name=f"mappableMask[{chrom}]",
+            allowNone=True,
+        )
+        if mappableMaskVec is not None:
+            validMaskVec = (
+                mappableMaskVec & (~blMaskVec)
+                if blMaskVec is not None
+                else mappableMaskVec
+            )
         elif blMaskVec is not None:
             validMaskVec = ~blMaskVec
         else:
@@ -486,11 +507,13 @@ def score_peaks_from_tracks(
     chroms, startsVec, endsVec, peakNames = _parsePeakRecords(peaks, minColumns=3)
     nPeaks = len(peakNames)
     nSamples = len(sampleIDs)
-    scalingVec = np.asarray(sampleScalingConstants, dtype=np.float64)
-    if scalingVec.shape != (nSamples,):
-        raise ValueError(
-            f"`sampleScalingConstants` length ({scalingVec.size}) must match sample count ({nSamples})"
-        )
+    scalingVec = check1dArray(
+        sampleScalingConstants,
+        "sampleScalingConstants",
+        dtype=np.float64,
+        allowEmpty=(nSamples == 0),
+        expectedLen=nSamples,
+    )
 
     if nPeaks == 0:
         if countMatrixFile is not None:
@@ -551,6 +574,7 @@ def score_peaks_from_tracks(
     if countMatrixFile is not None:
         _writeCountMatrixTSV(countMatrixFile, peakNames, sampleIDs, rawCountsMat)
 
+    # signal value for a peak is the 75th percentile of normalized log2 length-scaled counts
     scaledMat = rawCountsMat * scalingVec[None, :]
     transformedMat = np.log2(
         np.maximum(
@@ -571,6 +595,7 @@ def score_peaks_from_tracks(
         int(nPeaks),
         len(trackMeta),
     )
+    # get empirical cdf for each length bin
     ecdfDict = _fitEmpiricalNullsFromTracks(
         ecdfLengthsVec,
         trackMeta,
@@ -582,6 +607,7 @@ def score_peaks_from_tracks(
         seed=seed,
     )
 
+    # p-value for a peak is the proportion of randomly selected length-binned regions exceeding its signal
     pvalsVec = np.empty(nPeaks, dtype=np.float64)
     for lengthBin in ecdfLengthsVec:
         mask = binnedLengthsVec == int(lengthBin)
@@ -598,6 +624,7 @@ def score_peaks_from_tracks(
     if summitOffsets is not None:
         resolvedOffsets.update({str(k): int(v) for k, v in summitOffsets.items()})
 
+    # scale signal values and p-values according to narrowPeak convention
     q99 = float(np.quantile(sigValsVec, q=0.99))
     if not np.isfinite(q99) or q99 <= 0.0:
         bed6ScoresVec = np.full(nPeaks, int(ucscBase), dtype=np.int64)
@@ -630,9 +657,7 @@ def _coerceSourceSpecs(
     countOptions: ccounts.CountOptions | None = None,
 ) -> list[ccounts.SourceSpec]:
     if isinstance(sources, (str, Path)):
-        listPath = Path(sources)
-        if not listPath.is_file():
-            raise FileNotFoundError(f"Source list file not found: {listPath}")
+        listPath = checkExistingFile(sources, "Source list file")
         entries: list[str | Path | ccounts.SourceSpec] = [
             line.strip()
             for line in listPath.read_text(encoding="utf-8").splitlines()
@@ -648,9 +673,10 @@ def _coerceSourceSpecs(
     usedIDs: set[str] = set()
     for entry in entries:
         if isinstance(entry, ccounts.SourceSpec):
-            if entry.sourceKind == "BEDGRAPH":
+            if entry.sourceKind not in _VALID_SOURCE_KINDS:
                 raise ValueError(
-                    f"BEDGRAPH input {entry.path!r} is pre-scored and cannot be scored via count matrices"
+                    f"Unsupported sourceKind {entry.sourceKind!r} for {entry.path!r}; "
+                    f"expected one of {sorted(_VALID_SOURCE_KINDS)}"
                 )
             if entry.sampleID in usedIDs:
                 raise ValueError(f"Duplicate sampleID {entry.sampleID!r}")
@@ -659,10 +685,6 @@ def _coerceSourceSpecs(
             continue
         pathStr = str(entry)
         sourceKind = _detectSourceKind(pathStr)
-        if sourceKind == "BEDGRAPH":
-            raise ValueError(
-                f"BEDGRAPH input {pathStr!r} is pre-scored and cannot be scored via count matrices"
-            )
         baseID = _defaultSampleName(pathStr)
         sampleID = baseID
         suffixIdx = 1
@@ -715,10 +737,7 @@ def _resolveStandaloneStepBP(
     stepBP: int | None,
 ) -> int:
     if stepBP is not None:
-        step = int(stepBP)
-        if step <= 0:
-            raise ValueError("`stepBP` must be a positive integer")
-        return step
+        return checkInt(stepBP, "stepBP", minVal=1)
     if startsVec.size == 0:
         return 50
     coords = np.concatenate((startsVec, endsVec, np.maximum(endsVec - startsVec, 1)))
@@ -743,7 +762,11 @@ def raw_count_matrix(
     threads: int | str = "auto",
     bedColumns: int = 3,
 ) -> str:
-    """Count conserved reads or fragments over peak intervals using ccounts prefix sums."""
+    """Generate a raw count matrix from input sources and a ROCCO output peak file.
+
+    Preserves the supplied sample order in the TSV header and expects BED3+
+    intervals (use `bedColumns` if additional columns must be validated).
+    """
     specs = _coerceSourceSpecs(sources, countOptions=countOptions)
     chroms, startsVec, endsVec, peakNames = _parsePeakRecords(
         peakFile, minColumns=bedColumns
@@ -841,7 +864,13 @@ def score_peaks(
     summitOffsets: Mapping[str, int] | None = None,
     summitOffsetsFile: str | Path | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Standalone ccounts-backed peak scoring using identical filters for peaks and null ECDF."""
+    """Score ROCCO peaks and write narrowPeak-like output.
+
+    The signal column is a robust high quantile of log2-transformed,
+    length-scaled counts. The p-values come from an empirical null built on
+    that exact same statistic. Lengths are grouped into nearby bins first, so
+    we do not waste time fitting a separate ECDF for every exact width.
+    """
     specs = _coerceSourceSpecs(sources, countOptions=countOptions)
     peakChromList, startsVec, endsVec, peakNames = _parsePeakRecords(
         peakFile, minColumns=3
@@ -885,12 +914,14 @@ def score_peaks(
     resolvedNormMethod = (
         ("RPGC" if rpgcEligible else "CPM")
         if normMethod is None
-        else str(normMethod).strip().upper()
-    )
-    if resolvedNormMethod not in {"RPGC", "CPM", "RPKM", "NONE"}:
-        raise ValueError(
-            f"Unsupported `normMethod` {normMethod!r}; expected RPGC, CPM, RPKM, or NONE"
+        else checkChoice(
+            normMethod,
+            "normMethod",
+            {"RPGC", "CPM", "RPKM", "NONE"},
+            uppercase=True,
         )
+    )
+    assert resolvedNormMethod is not None
     if resolvedNormMethod == "RPGC" and not rpgcEligible:
         raise ValueError(
             "RPGC normalization requires BAM or FRAGMENTS sources with countMode in "
@@ -946,30 +977,7 @@ def score_peaks(
                     "No shared normalization chromosomes are present across sources"
                 )
             totals = reader.libraryTotals(chromosomes=usedNormChroms)
-            for sampleID, record in totals.records.items():
-                if record.get("selectedCellCount") == 0:
-                    raise ValueError(
-                        f"Sample {sampleID!r} matched 0 cells after applying barcode/group selection"
-                    )
-                eventMass = record.get("eventMass")
-                if (
-                    eventMass is None
-                    or not np.isfinite(float(eventMass))
-                    or float(eventMass) <= 0.0
-                ):
-                    raise ValueError(
-                        f"Sample {sampleID!r} has zero post-filter count mass over normalization chromosomes"
-                    )
-                if resolvedNormMethod == "RPGC" and record.get("countMode") == "coverage":
-                    spanBP = record.get("spanBP")
-                    if (
-                        spanBP is None
-                        or not np.isfinite(float(spanBP))
-                        or float(spanBP) <= 0.0
-                    ):
-                        raise ValueError(
-                            f"Sample {sampleID!r} has zero coverage span over normalization chromosomes"
-                        )
+            checkLibraryTotals(totals, normMethod=resolvedNormMethod)
             if resolvedNormMethod == "RPGC":
                 egsBP = resolveEffectiveGenomeSizeBP(
                     genomeName=genomeName,
@@ -989,16 +997,7 @@ def score_peaks(
                     totals,
                     method=resolvedNormMethod,
                 )
-            if float(scaleFactor) != 1.0:
-                normalization = ccounts.Normalization(
-                    normalization.sampleIDs,
-                    normalization.sourceFactors * float(scaleFactor),
-                    normalization.widthRules,
-                    normalization.units,
-                    normalization.grid,
-                    normalization.method,
-                    normalization.records,
-                )
+            normalization = _scaleNormalization(normalization, scaleFactor)
 
         chromTracks: dict[str, dict[str, Any]] = {}
         sampleScalingVec: np.ndarray | None = None
@@ -1048,6 +1047,293 @@ def score_peaks(
     )
 
 
+def _loadGlsTrackArray(
+    track: Mapping[str, Any],
+    memKey: str,
+    spoolKey: str,
+) -> np.ndarray | None:
+    arr = track.get(memKey)
+    if arr is not None:
+        return np.asarray(arr, dtype=np.float64)
+    spoolPath = track.get(spoolKey)
+    if spoolPath is not None:
+        return np.asarray(np.load(spoolPath, mmap_mode="r", allow_pickle=False), dtype=np.float64)
+    return None
+
+
+def _bhAdjustLogPValues(logPVec: np.ndarray) -> np.ndarray:
+    """Compute Benjamini-Hochberg adjusted log q-values directly in log space without underflow."""
+    n = int(logPVec.size)
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    order = np.argsort(logPVec, kind="mergesort")
+    sortedLogP = logPVec[order]
+    ranks = np.arange(1, n + 1, dtype=np.float64)
+    adjLog = sortedLogP + math.log(float(n)) - np.log(ranks)
+    # enforce monotone non-decreasing q-values via reverse cumulative minimum
+    cumMinLog = np.minimum.accumulate(adjLog[::-1])[::-1]
+    sortedLogQ = np.minimum(0.0, cumMinLog)
+    logQVec = np.empty(n, dtype=np.float64)
+    logQVec[order] = sortedLogQ
+    return logQVec
+
+
+def score_peaks_from_gls(
+    peaks: str | Path | Sequence[tuple[Any, ...]],
+    chromTracks: Mapping[str, Mapping[str, Any]],
+    *,
+    outputFile: str | Path,
+    workingSpanBP: float | None = None,
+    computeSummits: bool = True,
+    summitOffsets: Mapping[str, int] | None = None,
+    excludeForNorm: Sequence[str] = ("chrX", "chrY", "chrM"),
+    ucscBase: int = 250,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Score called peak intervals directly from cached per-bin GLS effectMean and standardError.
+
+    Calibrates the genome-wide empirical null of moderated GLS test statistics
+    t_i = effectMean_i / standardError_i once via `estimateGaussianEmpiricalNull`,
+    computes autocorrelation-adjusted one-sided peak p-values scaled by effective
+    independent spans sqrt(max(1, width / workingSpanBP)), applies exact log-space
+    Benjamini-Hochberg FDR, and writes a 10-column narrowPeak file.
+    """
+    chroms, startsVec, endsVec, peakNames = _parsePeakRecords(peaks, minColumns=3)
+    nPeaks = len(peakNames)
+    outPath = Path(outputFile)
+    if nPeaks == 0:
+        outPath.write_text("", encoding="utf-8")
+        return (
+            np.empty(0, dtype=np.float64),
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.float64),
+            np.empty(0, dtype=np.float64),
+        )
+
+    glsMeta: dict[str, dict[str, Any]] = {}
+    for chrom, track in chromTracks.items():
+        intervalsVec = np.asarray(track["intervals"], dtype=np.int64)
+        nBins = int(intervalsVec.size)
+        if nBins == 0:
+            continue
+        step = _resolveTrackBinSize(track, intervalsVec)
+        origin = int(intervalsVec[0])
+        endBP = int(track.get("endBP", origin + nBins * step))
+        binEndsVec = np.minimum(intervalsVec + step, endBP)
+        centersVec = (intervalsVec + binEndsVec) // 2
+
+        effectMeanVec = _loadGlsTrackArray(track, "effectMean", "effectMeanSpoolPath")
+        seVec = _loadGlsTrackArray(track, "standardError", "standardErrorSpoolPath")
+        scoresRaw = track.get("scores")
+        scoresVec = (
+            None if scoresRaw is None else np.asarray(scoresRaw, dtype=np.float64)
+        )
+        if effectMeanVec is not None and seVec is not None:
+            tStatVec = effectMeanVec / np.maximum(seVec, 1.0e-6)
+        elif effectMeanVec is not None:
+            tStatVec = effectMeanVec
+        elif scoresVec is not None:
+            tStatVec = scoresVec
+        else:
+            raise ValueError(
+                f"Chromosome track {chrom!r} must provide GLS `effectMean`/`standardError` or `scores`"
+            )
+
+        blMaskVec = checkBoolMask(
+            track.get("blacklistMask"),
+            expectedLen=nBins,
+            name=f"blacklistMask[{chrom}]",
+            allowNone=True,
+        )
+        mappableMaskVec = checkBoolMask(
+            track.get("mappableMask"),
+            expectedLen=nBins,
+            name=f"mappableMask[{chrom}]",
+            allowNone=True,
+        )
+        if mappableMaskVec is not None:
+            validMaskVec = (
+                mappableMaskVec & (~blMaskVec)
+                if blMaskVec is not None
+                else mappableMaskVec
+            )
+        elif blMaskVec is not None:
+            validMaskVec = ~blMaskVec
+        else:
+            validMaskVec = np.ones(nBins, dtype=bool)
+
+        budgetMeta = track.get("budgetMetadata")
+        isDegenerate = bool(
+            isinstance(budgetMeta, Mapping)
+            and "budgetFraction" in budgetMeta
+            and float(budgetMeta["budgetFraction"]) <= 0.0
+        )
+        glsMeta[str(chrom)] = {
+            "startsVec": intervalsVec,
+            "centersVec": centersVec,
+            "origin": origin,
+            "endBP": endBP,
+            "step": step,
+            "nBins": nBins,
+            "effectMeanVec": effectMeanVec,
+            "scoresVec": scoresVec,
+            "tStatVec": tStatVec,
+            "validMaskVec": validMaskVec,
+            "isDegenerate": isDegenerate,
+        }
+
+    # calibrate genome-wide empirical null on mappable moderated GLS statistics t_i = mu_i / se_i
+    excludeSet = set(excludeForNorm or ())
+    activeChroms = [c for c, m in glsMeta.items() if not m["isDegenerate"]]
+    if not activeChroms:
+        activeChroms = list(glsMeta.keys())
+    nonExcludedChroms = [c for c in activeChroms if c not in excludeSet]
+    nonExclCount = sum(
+        int(np.count_nonzero(glsMeta[c]["validMaskVec"])) for c in nonExcludedChroms
+    )
+    poolChroms = nonExcludedChroms if nonExclCount >= 64 else activeChroms
+    totalMappable = sum(
+        int(np.count_nonzero(glsMeta[c]["validMaskVec"])) for c in poolChroms
+    )
+    useMappable = totalMappable >= 64
+    targetCount = totalMappable if useMappable else sum(
+        int(glsMeta[c]["nBins"]) for c in poolChroms
+    )
+    stride = max(1, targetCount // 500_000)
+    pooledPieces: list[np.ndarray] = []
+    for chrom in poolChroms:
+        meta = glsMeta[chrom]
+        tVec = meta["tStatVec"]
+        selVec = tVec[meta["validMaskVec"]] if useMappable else tVec
+        selVec = selVec[np.isfinite(selVec)]
+        if selVec.size > 0:
+            pooledPieces.append(selVec[::stride])
+    pooledTVec = (
+        np.ascontiguousarray(np.concatenate(pooledPieces), dtype=np.float64)
+        if pooledPieces
+        else np.empty(0, dtype=np.float64)
+    )
+    if pooledTVec.size >= 16 and float(np.ptp(pooledTVec)) > 1.0e-12:
+        mu0Raw, sig0Raw, nullMeta = estimateGaussianEmpiricalNull(
+            pooledTVec,
+            maxFitLoci=None,
+        )
+        mu0 = float(mu0Raw) if np.isfinite(mu0Raw) else 0.0
+        sig0 = float(sig0Raw) if (np.isfinite(sig0Raw) and sig0Raw > 1.0e-6) else 1.0
+        logger.info(
+            "GLS peak empirical null (%d pooled loci): mu0=%.4f, sig0=%.4f (%s)",
+            int(pooledTVec.size),
+            mu0,
+            sig0,
+            nullMeta.get("method", "empirical"),
+        )
+    else:
+        mu0 = 0.0
+        sig0 = 1.0
+
+    resolvedSpanBP = (
+        float(workingSpanBP)
+        if workingSpanBP is not None and np.isfinite(float(workingSpanBP)) and float(workingSpanBP) > 0.0
+        else float(_FALLBACK_WORKING_SPAN_BP)
+    )
+    resolvedOffsets = (
+        {str(k): int(v) for k, v in summitOffsets.items()}
+        if summitOffsets is not None
+        else {}
+    )
+
+    lengthsVec = np.maximum(endsVec - startsVec, 1)
+    sigValsVec = np.zeros(nPeaks, dtype=np.float64)
+    zPeakVec = np.zeros(nPeaks, dtype=np.float64)
+    offsetsVec = np.full(nPeaks, -1, dtype=np.int64)
+
+    for idx in range(nPeaks):
+        chrom = chroms[idx]
+        start = int(startsVec[idx])
+        end = int(endsVec[idx])
+        width = int(lengthsVec[idx])
+        peakName = peakNames[idx]
+        meta = glsMeta.get(chrom)
+        if meta is None:
+            continue
+        startsArr = meta["startsVec"]
+        origin = int(meta["origin"])
+        step = int(meta["step"])
+        nBins = int(meta["nBins"])
+        if end <= origin or start >= origin + nBins * step:
+            continue
+        i0 = int(np.searchsorted(startsArr, start, side="left"))
+        i1 = int(np.searchsorted(startsArr, end, side="left"))
+        if i1 <= i0:
+            i0 = max(0, min(nBins - 1, (start - origin) // step))
+            i1 = min(nBins, i0 + 1)
+
+        localTVec = meta["tStatVec"][i0:i1]
+        finiteTVec = localTVec[np.isfinite(localTVec)]
+        if finiteTVec.size > 0:
+            stdMeanT = float(np.mean((finiteTVec - mu0) / sig0))
+            spanEffBP = max(resolvedSpanBP, float(step))
+            nEffSpans = max(1.0, float(width) / spanEffBP)
+            zPeakVec[idx] = stdMeanT * math.sqrt(nEffSpans)
+
+        meanSource = meta["effectMeanVec"]
+        localMean = None if meanSource is None else meanSource[i0:i1]
+        if localMean is not None and np.any(np.isfinite(localMean)):
+            sigValsVec[idx] = max(0.0, float(np.nanmean(localMean)))
+        elif meta["scoresVec"] is not None:
+            localScores = meta["scoresVec"][i0:i1]
+            if np.any(np.isfinite(localScores)):
+                sigValsVec[idx] = max(0.0, float(np.nanmean(localScores)))
+
+        if computeSummits:
+            if peakName in resolvedOffsets:
+                offsetsVec[idx] = int(
+                    np.clip(resolvedOffsets[peakName], 0, max(width - 1, 0))
+                )
+            else:
+                summitArr = (
+                    localMean
+                    if (localMean is not None and np.any(np.isfinite(localMean)))
+                    else (
+                        meta["scoresVec"][i0:i1]
+                        if meta["scoresVec"] is not None
+                        else None
+                    )
+                )
+                if summitArr is not None and np.any(np.isfinite(summitArr)):
+                    localIdx = int(np.nanargmax(summitArr))
+                    summitBP = int(meta["centersVec"][i0 + localIdx])
+                    offsetsVec[idx] = int(
+                        np.clip(summitBP - start, 0, max(width - 1, 0))
+                    )
+
+    logPVec = np.asarray(stats.norm.logsf(zPeakVec), dtype=np.float64)
+    logQVec = _bhAdjustLogPValues(logPVec)
+    invLn10 = 1.0 / math.log(10.0)
+    negLog10PVec = np.round(np.clip(-logPVec * invLn10, 0.0, 9999.0), 4)
+    negLog10QVec = np.round(np.clip(-logQVec * invLn10, 0.0, 9999.0), 4)
+    pvalsVec = np.clip(np.exp(np.maximum(logPVec, -745.0)), 0.0, 1.0)
+    qvalsVec = np.clip(np.exp(np.maximum(logQVec, -745.0)), 0.0, 1.0)
+
+    q99 = float(np.quantile(sigValsVec, q=0.99))
+    if not np.isfinite(q99) or q99 <= 0.0:
+        bed6ScoresVec = np.full(nPeaks, int(ucscBase), dtype=np.int64)
+    else:
+        scaledUCSC = float(ucscBase) + (sigValsVec / q99) * float(1000 - int(ucscBase))
+        bed6ScoresVec = np.clip(np.asarray(scaledUCSC, dtype=np.int64), 0, 1000)
+    sigValsOutVec = np.round(sigValsVec, 4)
+
+    with outPath.open("w", encoding="utf-8") as handle:
+        for idx in range(nPeaks):
+            handle.write(
+                f"{chroms[idx]}\t{int(startsVec[idx])}\t{int(endsVec[idx])}\t"
+                f"{peakNames[idx]}\t{int(bed6ScoresVec[idx])}\t.\t"
+                f"{sigValsOutVec[idx]}\t{negLog10PVec[idx]}\t{negLog10QVec[idx]}\t"
+                f"{int(offsetsVec[idx])}\n"
+            )
+    logger.info("GLS-scored narrowPeak output written to %s (%d peaks)", outPath, nPeaks)
+    return sigValsVec, bed6ScoresVec, pvalsVec, qvalsVec
+
+
 __all__ = [
     "EmpiricalNull",
     "_assign_length_bins",
@@ -1055,5 +1341,6 @@ __all__ = [
     "buildPrefixSum",
     "raw_count_matrix",
     "score_peaks",
+    "score_peaks_from_gls",
     "score_peaks_from_tracks",
 ]

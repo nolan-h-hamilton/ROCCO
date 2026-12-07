@@ -6,7 +6,9 @@ on:
     paths:
       - rocco/**/*.py
       - rocco/**/*.pyx
+      - rocco/**/*.pxd
       - rocco/**/*.c
+      - rocco/**/*.h
     branches:
       - main
       - develop

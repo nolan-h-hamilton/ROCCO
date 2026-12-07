@@ -1,13 +1,64 @@
-"""Assembly sizes, blacklists, and effective genome size helpers backed by ccounts."""
+"""
+ROCCO: Constants
+====================
+
+Default effective genome sizes, blacklists, and chromosome size helpers backed
+by `ccounts`, along with shared calibration and sensitivity constants.
+
+Universally optimal parameters/default values cannot be established for all datasets.
+When possible, users may find improved results by tuning the configuration options
+to their specific data.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import gzip
+import math
 from pathlib import Path
 
 import ccounts
 import numpy as np
+from scipy import stats
+
+from ._checking import checkBool, checkExistingFile, checkFloat
+
+
+def rightTruncNormalSdScale(q: float) -> float:
+    """Compute exact SD inflation factor for a right-truncated standard normal at quantile q."""
+    qVal = checkFloat(q, "q", minVal=0.0, minStrict=True, maxVal=1.0, maxStrict=True)
+    zq = float(stats.norm.ppf(qVal))
+    lam = float(stats.norm.pdf(zq) / qVal)
+    varTrunc = 1.0 - zq * lam - lam * lam
+    return float(1.0 / math.sqrt(max(varTrunc, 1.0e-12)))
+
+
+_DEFAULT_SCALE_MULTIPLIER: float = 10.0
+_DEFAULT_TILE_BP: int = 5000
+_DEFAULT_MIN_BUDGET: float = 0.0025
+_DEFAULT_MAX_BUDGET: float = 0.25
+_DEFAULT_MIN_LOG_LIK_GAIN: float = 5.0e-4
+_DEFAULT_MIN_CLASS_SEPARATION: float = 0.25
+_DEFAULT_DAWID_SKENE_Z_THRESHOLDS: tuple[float, ...] = (1.75, 2.25, 2.75)
+_DEFAULT_SPATIAL_BLOCKS: int = 8
+_DEFAULT_EB_PRIOR_DF: float = 1.0
+_DEFAULT_BUDGET_SUBSAMPLE: int = 200_000
+_DEFAULT_PROBE_MAX_SUBSAMPLE: int = 50_000
+_DEFAULT_PRIOR_BLOCK_COUNT: int = 64
+_DEFAULT_PRIOR_BLOCK_FACTOR: int = 4
+_DEFAULT_MAX_SMOOTH_BINS: int = 7
+_SENSITIVITY_WINDOW_LADDER_BP: tuple[int, ...] = (30_000, 100_000, 250_000, 500_000)
+_SENSITIVITY_GAMMA_FACTORS: tuple[float, ...] = (0.5, 1.0, 2.0)
+_UNMAPPABLE_SCORE_FLOOR: float = -1.0e6
+_SHARED_BG_DOMINANCE_ICC: float = 0.5
+_FALLBACK_LENGTH_SCALE_BP: float = 3000.0
+_FALLBACK_WORKING_SPAN_BP: float = 5000.0
+_LONG_ZERO_WINDOW_BP: int = 50_000
+_NORM_PPF_75: float = float(stats.norm.ppf(0.75))
+_NORM_PPF_875: float = float(stats.norm.ppf(0.875))
+_MAD_TO_SD: float = float(1.0 / _NORM_PPF_75)
+_TRUNC_NORM_SD_SCALE_75: float = rightTruncNormalSdScale(0.75)
+_TRUNC_NORM_SD_SCALE_80: float = rightTruncNormalSdScale(0.80)
 
 
 DEFAULT_EFFECTIVE_GENOME_SIZES: dict[str, int] = {
@@ -56,9 +107,7 @@ def resolveGenomeSizes(
 ) -> dict[str, int]:
     """Resolve chromosome lengths from a TSV file or a built-in ccounts assembly."""
     if chromSizesFile is not None:
-        sizesPath = Path(chromSizesFile)
-        if not sizesPath.is_file():
-            raise FileNotFoundError(f"Chromosome sizes file not found: {sizesPath}")
+        sizesPath = checkExistingFile(chromSizesFile, "Chromosome sizes file")
         return dict(ccounts.readChromSizes(str(sizesPath)))
 
     if genomeName is not None:
@@ -81,16 +130,12 @@ def resolveBlacklistRanges(
     chromSizes: Mapping[str, int] | None = None,
 ) -> dict[str, tuple[tuple[int, int], ...]]:
     """Resolve merged per-chromosome blacklist intervals clamped to chromosome lengths."""
-    if isinstance(useBlacklist, bool) and not useBlacklist:
+    if not checkBool(useBlacklist, "useBlacklist"):
         return {}
-    if not isinstance(useBlacklist, bool):
-        raise ValueError("`useBlacklist` must be a boolean")
 
     rawByChrom: dict[str, list[tuple[int, int]]] = {}
     if blacklistFile is not None:
-        bedPath = Path(blacklistFile)
-        if not bedPath.is_file():
-            raise FileNotFoundError(f"Blacklist BED file not found: {bedPath}")
+        bedPath = checkExistingFile(blacklistFile, "Blacklist BED file")
         opener = gzip.open if _isGzipFile(bedPath) else open
         with opener(bedPath, "rt", encoding="utf-8") as handle:
             for lineNum, line in enumerate(handle, start=1):
@@ -157,13 +202,12 @@ def resolveEffectiveGenomeSizeBP(
 ) -> int:
     """Resolve effective genome size in base pairs for RPGC normalization."""
     if effectiveGenomeSizeBP is not None:
-        if isinstance(effectiveGenomeSizeBP, (bool, np.bool_)):
-            raise ValueError("`effectiveGenomeSizeBP` must be a positive number, not a boolean")
-        if not isinstance(effectiveGenomeSizeBP, (int, float, np.integer, np.floating)):
-            raise ValueError("`effectiveGenomeSizeBP` must be a positive number")
-        val = float(effectiveGenomeSizeBP)
-        if not np.isfinite(val) or val <= 0.0:
-            raise ValueError("`effectiveGenomeSizeBP` must be finite and positive")
+        val = checkFloat(
+            effectiveGenomeSizeBP,
+            "effectiveGenomeSizeBP",
+            minVal=0.0,
+            minStrict=True,
+        )
         return int(round(val))
 
     if genomeName is not None and genomeName in DEFAULT_EFFECTIVE_GENOME_SIZES:
@@ -203,4 +247,5 @@ __all__ = [
     "resolveBlacklistRanges",
     "resolveEffectiveGenomeSizeBP",
     "resolveGenomeSizes",
+    "rightTruncNormalSdScale",
 ]

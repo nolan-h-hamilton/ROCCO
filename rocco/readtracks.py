@@ -1,21 +1,34 @@
-"""ccounts adapter for track reading, library normalization, length-scale estimation, and blacklist masking."""
+"""
+ROCCO: Readtracks
+==================================================================================
+
+Functions for calculating normalized count tracks, pairwise control-adjusted
+log2 enrichment tracks, length-scale estimates, and blacklist masks via `ccounts`.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
-from dataclasses import replace
+from contextlib import contextmanager
+from dataclasses import dataclass
 import logging
 import math
 import os
 from pathlib import Path
-import tempfile
 from typing import Any
 
 import ccounts
 import numpy as np
 
-from .config import RoccoConfig, SampleConfig
+from ._checking import checkExistingFile, checkInt, checkLibraryTotals
+from .config import RoccoConfig, SampleConfig, resolveBamExtensions
+from .constants import (
+    _DEFAULT_PRIOR_BLOCK_COUNT,
+    _DEFAULT_PRIOR_BLOCK_FACTOR,
+    _FALLBACK_LENGTH_SCALE_BP,
+    _FALLBACK_WORKING_SPAN_BP,
+    _LONG_ZERO_WINDOW_BP,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -23,26 +36,24 @@ logger = logging.getLogger(__name__)
 _MAX_DIRECT_READ_BINS = 500_000
 _SF_TARGET_ELIGIBLE_BINS = 10_000
 _SF_MIN_REF_DIST = 10
-_FALLBACK_LENGTH_SCALE_BP = 3000.0
-_FALLBACK_WORKING_SPAN_BP = 5000.0
 _CCOUNTS_DEFAULT_LENGTH_SCALE_BIN_BP = 150
 _DEFAULT_SCALE_START_BP = 500
 _MAX_CI_SCALE_MULTIPLIER = 4.0
-_PRESCORED_QUANT_LEVELS = 100_000.0
+
+_resolveBamExtensions = resolveBamExtensions
 
 
-def _resolveBamExtensions(
-    samples: Sequence[SampleConfig],
-    configured: int | tuple[int, ...] | None,
-) -> dict[str, int | None]:
-    bamSamples = [sample for sample in samples if sample.sourceKind == "BAM"]
-    if configured is None or isinstance(configured, int):
-        return {sample.name: configured for sample in bamSamples}
-    if len(configured) != len(bamSamples):
-        raise ValueError(
-            f"extendFrom5pBP length ({len(configured)}) must match BAM sample count ({len(bamSamples)})"
-        )
-    return {sample.name: int(ext) for sample, ext in zip(bamSamples, configured)}
+@dataclass(frozen=True)
+class PairedNormalization:
+    """Pairwise treatment-control scaling and log-ratio transform configuration."""
+
+    treatmentIDs: tuple[str, ...]
+    controlIDs: tuple[str, ...]
+    pairNormalizations: tuple[ccounts.Normalization, ...] | None
+    pseudocount: float = 1.0
+    scaleFactor: float = 1.0
+    fixControl: bool = False
+    method: str = "RPGC"
 
 
 def _buildSelectionSpec(
@@ -50,8 +61,6 @@ def _buildSelectionSpec(
     sharedMetadata: Mapping[str, str] | None,
     sharedGroups: tuple[str, ...] | None,
 ) -> dict[str, Any] | None:
-    if sample.sourceKind == "BEDGRAPH":
-        return None
     metadata = sample.cellMetadata if sample.cellMetadata is not None else sharedMetadata
     selection: dict[str, Any] = dict(metadata or {})
     if metadata is not None and metadata.get("sampleColumn") is not None:
@@ -81,11 +90,16 @@ def _buildSelectionSpec(
 def buildSourceSpecs(config: RoccoConfig) -> list[ccounts.SourceSpec]:
     """Construct validated ccounts.SourceSpec objects from a resolved RoccoConfig."""
     counting = config.countingParams
-    samples = config.inputParams.samples
-    bamExtensions = _resolveBamExtensions(samples, counting.extendFrom5pBP)
+    inputCfg = config.inputParams
+    allUniqueSamples = inputCfg.samples + inputCfg.uniqueControlSamples
+    bamExtensions = _resolveBamExtensions(
+        inputCfg.samples,
+        counting.extendFrom5pBP,
+        controlSamples=inputCfg.controlSamples,
+    )
 
     specs: list[ccounts.SourceSpec] = []
-    for sample in samples:
+    for sample in allUniqueSamples:
         selection = _buildSelectionSpec(
             sample,
             counting.cellMetadata,
@@ -93,6 +107,10 @@ def buildSourceSpecs(config: RoccoConfig) -> list[ccounts.SourceSpec]:
         )
         options: ccounts.CountOptions | None = None
         if sample.sourceKind == "BAM":
+            # never infer fragment length directly from flat input controls
+            inferLen = (
+                counting.inferFragmentLength if sample.role == "treatment" else False
+            )
             # force fragmentsUseReadSupport=False on BAM even in mixed BAM+FRAGMENTS runs
             options = ccounts.CountOptions(
                 countMode=sample.countMode or counting.countMode,
@@ -104,7 +122,7 @@ def buildSourceSpecs(config: RoccoConfig) -> list[ccounts.SourceSpec]:
                 shiftForward5p=counting.shiftForward5p,
                 shiftReverse5p=counting.shiftReverse5p,
                 extendFrom5pBP=bamExtensions.get(sample.name),
-                inferFragmentLength=counting.inferFragmentLength,
+                inferFragmentLength=inferLen,
                 fragmentsUseReadSupport=False,
             )
         elif sample.sourceKind == "FRAGMENTS":
@@ -164,13 +182,9 @@ def _automaticThreadCount(specs: Sequence[ccounts.SourceSpec]) -> int:
 
 def _prepareSourceSpecForReader(
     spec: ccounts.SourceSpec,
-    indexSlot: int,
-    tempDirPath: Path,
     threads: int,
 ) -> ccounts.SourceSpec:
-    sourcePath = Path(spec.path)
-    if not sourcePath.is_file():
-        raise FileNotFoundError(f"Input file not found: {spec.path}")
+    sourcePath = checkExistingFile(spec.path, "Input file")
 
     if spec.sourceKind == "BAM":
         indexCandidates = (
@@ -194,25 +208,6 @@ def _prepareSourceSpecForReader(
             ccounts.prepareIndex(spec.path, "FRAGMENTS", threads=threads)
         return spec
 
-    if spec.sourceKind == "BEDGRAPH":
-        if Path(spec.path + ".tbi").is_file() or Path(spec.path + ".csi").is_file():
-            return spec
-        siblingBgz = spec.path + ".bgz"
-        if Path(siblingBgz).is_file() and (
-            Path(siblingBgz + ".tbi").is_file() or Path(siblingBgz + ".csi").is_file()
-        ):
-            return replace(spec, path=siblingBgz)
-        # route unindexed bedgraph or unindexed bgz through a temp target to avoid OutputExistsError
-        tempTarget = str(tempDirPath / f"bedgraph_{indexSlot}.bgz")
-        logger.info("Indexing BEDGRAPH %s -> %s", spec.path, tempTarget)
-        ccounts.prepareIndex(
-            spec.path,
-            "BEDGRAPH",
-            targetPath=tempTarget,
-            threads=threads,
-        )
-        return replace(spec, path=tempTarget)
-
     return spec
 
 
@@ -235,24 +230,16 @@ def openSourceSpecsReader(
         if threads == "auto"
         else int(threads)
     )
-    with ExitStack() as stack:
-        tempDirPath = Path(
-            stack.enter_context(
-                tempfile.TemporaryDirectory(prefix="rocco_ccounts_idx_")
-            )
-        )
-        preparedSpecs = [
-            _prepareSourceSpecForReader(spec, idx, tempDirPath, resolvedThreads)
-            for idx, spec in enumerate(specList)
-        ]
-        reader = stack.enter_context(
-            ccounts.openSources(
-                preparedSpecs,
-                grid,
-                threads=resolvedThreads,
-                dtype=dtype,
-            )
-        )
+    preparedSpecs = [
+        _prepareSourceSpecForReader(spec, resolvedThreads)
+        for spec in specList
+    ]
+    with ccounts.openSources(
+        preparedSpecs,
+        grid,
+        threads=resolvedThreads,
+        dtype=dtype,
+    ) as reader:
         yield reader
 
 
@@ -261,7 +248,7 @@ def openCcountsReader(
     config: RoccoConfig,
     chromSizes: Mapping[str, int] | None = None,
 ) -> Iterator[ccounts.Reader]:
-    """Open a ccounts.Reader for a validated RoccoConfig and clean up temp indices on exit."""
+    """Open a ccounts.Reader for a validated RoccoConfig."""
     resolvedChromSizes = (
         dict(chromSizes)
         if chromSizes is not None
@@ -276,6 +263,43 @@ def openCcountsReader(
         threads=config.countingParams.threads,
         dtype=dtype,
     ) as reader:
+        if config.inputParams.hasControls and config.countingParams.inferFragmentLength:
+            # copy inferred fragment length from paired treatment BAMs onto control BAMs
+            for ctrl in config.inputParams.uniqueControlSamples:
+                if ctrl.sourceKind != "BAM":
+                    continue
+                ctrlInfo = reader.getSourceInfo(ctrl.name)
+                ctrlOpts = ctrlInfo.get("countOptions")
+                if (
+                    ctrlOpts is None
+                    or ctrlOpts.bamInputMode == "fragments"
+                    or ctrlOpts.extendFrom5pBP is not None
+                ):
+                    continue
+                pairedTreatIDs = [
+                    treat.name
+                    for treat, pairedCtrl in zip(
+                        config.inputParams.samples,
+                        config.inputParams.controlSamples,
+                    )
+                    if pairedCtrl.name == ctrl.name and treat.sourceKind == "BAM"
+                ]
+                inferredLengths: list[int] = []
+                for treatID in pairedTreatIDs:
+                    treatInfo = reader.getSourceInfo(treatID)
+                    treatOpts = treatInfo.get("countOptions")
+                    extVal = (
+                        treatOpts.extendFrom5pBP if treatOpts is not None else None
+                    )
+                    if extVal is None:
+                        extVal = reader.estimateFragmentLength(treatID)
+                    if extVal is not None and int(extVal) > 0:
+                        inferredLengths.append(int(extVal))
+                if inferredLengths:
+                    ctrlExtBP = int(
+                        round(sum(inferredLengths) / float(len(inferredLengths)))
+                    )
+                    reader.setReadExtension(ctrl.name, ctrlExtBP)
         yield reader
 
 
@@ -418,13 +442,35 @@ def buildNormalization(
     config: RoccoConfig,
     chromSizes: Mapping[str, int],
     blacklistRanges: Mapping[str, Sequence[tuple[int, int]]] | None = None,
-) -> tuple[ccounts.Normalization | None, dict[str, Any]]:
-    """Build a ccounts.Normalization object over the shared normalization territory."""
+) -> tuple[ccounts.Normalization | PairedNormalization | None, dict[str, Any]]:
+    """Build a ccounts.Normalization (or PairedNormalization when controls exist) over the shared normalization territory."""
     counting = config.countingParams
+    inputCfg = config.inputParams
+    hasControls = inputCfg.hasControls
     normMethod = counting.normMethod
     scaleFactor = float(counting.scaleFactor)
+    treatmentIDs = tuple(sample.name for sample in inputCfg.samples)
+    controlIDs = tuple(sample.name for sample in inputCfg.controlSamples)
 
-    if config.inputParams.trackRole == "prescored" or normMethod == "NONE":
+    if normMethod == "NONE":
+        if hasControls:
+            pairedNorm = PairedNormalization(
+                treatmentIDs=treatmentIDs,
+                controlIDs=controlIDs,
+                pairNormalizations=None,
+                pseudocount=float(counting.pseudocount),
+                scaleFactor=scaleFactor,
+                fixControl=bool(counting.fixControl),
+                method="NONE",
+            )
+            return pairedNorm, {
+                "method": "NONE",
+                "scaleFactor": scaleFactor,
+                "usedChromosomes": (),
+                "controlsPresent": True,
+                "fixControl": bool(counting.fixControl),
+                "pseudocount": float(counting.pseudocount),
+            }
         return None, {
             "method": "NONE",
             "scaleFactor": scaleFactor,
@@ -450,6 +496,53 @@ def buildNormalization(
         )
 
     if normMethod == "SF":
+        if hasControls:
+            jointSfNorm, sfMeta = _estimateSizeFactorNormalization(
+                reader,
+                usedChroms,
+                chromSizes,
+                blacklistRanges,
+                1.0,
+            )
+            factorByID = {
+                sid: float(val)
+                for sid, val in zip(jointSfNorm.sampleIDs, jointSfNorm.sourceFactors)
+            }
+            pairNorms: list[ccounts.Normalization] = []
+            for treatID, ctrlID in zip(treatmentIDs, controlIDs):
+                aVal = factorByID[treatID]
+                bVal = factorByID[ctrlID]
+                if counting.fixControl:
+                    fTreat = 1.0 if aVal >= bVal else aVal / bVal
+                    fCtrl = 1.0
+                else:
+                    denom = max(aVal, bVal)
+                    fTreat = aVal / denom
+                    fCtrl = bVal / denom
+                pairNorms.append(
+                    ccounts.Normalization.fromFactors(
+                        (treatID, ctrlID),
+                        (fTreat * scaleFactor, fCtrl * scaleFactor),
+                    )
+                )
+            pairedNorm = PairedNormalization(
+                treatmentIDs=treatmentIDs,
+                controlIDs=controlIDs,
+                pairNormalizations=tuple(pairNorms),
+                pseudocount=float(counting.pseudocount),
+                scaleFactor=scaleFactor,
+                fixControl=bool(counting.fixControl),
+                method="SF",
+            )
+            meta = {
+                **sfMeta,
+                "scaleFactor": scaleFactor,
+                "controlsPresent": True,
+                "fixControl": bool(counting.fixControl),
+                "pseudocount": float(counting.pseudocount),
+                "pairFactors": [p.sourceFactors.tolist() for p in pairNorms],
+            }
+            return pairedNorm, meta
         return _estimateSizeFactorNormalization(
             reader,
             usedChroms,
@@ -459,34 +552,57 @@ def buildNormalization(
         )
 
     totals = reader.libraryTotals(chromosomes=usedChroms)
-    for sampleID, record in totals.records.items():
-        if record.get("selectedCellCount") == 0:
-            raise ValueError(
-                f"Sample {sampleID!r} matched 0 cells after applying barcode/group selection"
-            )
-        eventMass = record.get("eventMass")
-        if eventMass is None or not np.isfinite(float(eventMass)) or float(eventMass) <= 0.0:
-            raise ValueError(
-                f"Sample {sampleID!r} has zero post-filter count mass over normalization chromosomes"
-            )
-        if normMethod == "RPGC" and record.get("countMode") == "coverage":
-            spanBP = record.get("spanBP")
-            if spanBP is None or not np.isfinite(float(spanBP)) or float(spanBP) <= 0.0:
-                raise ValueError(
-                    f"Sample {sampleID!r} has zero coverage span over normalization chromosomes"
-                )
+    checkLibraryTotals(totals, normMethod=normMethod)
     if normMethod == "RPGC":
         egsBP = int(config.genomeParams.effectiveGenomeSizeBP)
-        norm = ccounts.Normalization.fromTotals(
+        jointNorm = ccounts.Normalization.fromTotals(
             totals,
             method="RPGC",
             effectiveGenomeSizeBP=egsBP,
             effectiveGenomeSizeChromosomes=usedChroms,
         )
     else:
-        norm = ccounts.Normalization.fromTotals(totals, method=normMethod)
+        jointNorm = ccounts.Normalization.fromTotals(totals, method=normMethod)
 
-    norm = _scaleNormalization(norm, scaleFactor)
+    if hasControls:
+        pairNormsTuple = tuple(
+            _scaleNormalization(
+                jointNorm.forPair(
+                    treatID,
+                    ctrlID,
+                    fixReference=bool(counting.fixControl),
+                ),
+                scaleFactor,
+            )
+            for treatID, ctrlID in zip(treatmentIDs, controlIDs)
+        )
+        pairedNorm = PairedNormalization(
+            treatmentIDs=treatmentIDs,
+            controlIDs=controlIDs,
+            pairNormalizations=pairNormsTuple,
+            pseudocount=float(counting.pseudocount),
+            scaleFactor=scaleFactor,
+            fixControl=bool(counting.fixControl),
+            method=normMethod,
+        )
+        meta = {
+            "method": normMethod,
+            "usedChromosomes": usedChroms,
+            "scaleFactor": scaleFactor,
+            "effectiveGenomeSizeBP": (
+                int(config.genomeParams.effectiveGenomeSizeBP)
+                if normMethod == "RPGC"
+                else None
+            ),
+            "controlsPresent": True,
+            "fixControl": bool(counting.fixControl),
+            "pseudocount": float(counting.pseudocount),
+            "sourceFactors": jointNorm.sourceFactors.tolist(),
+            "pairFactors": [p.sourceFactors.tolist() for p in pairNormsTuple],
+        }
+        return pairedNorm, meta
+
+    norm = _scaleNormalization(jointNorm, scaleFactor)
     meta = {
         "method": normMethod,
         "usedChromosomes": usedChroms,
@@ -501,62 +617,157 @@ def buildNormalization(
     return norm, meta
 
 
-def readChromosomeTrack(
+def _longTrueRunMask(flagVec: np.ndarray, minBins: int) -> np.ndarray:
+    """Flag contiguous True runs of length at least `minBins`."""
+    boolVec = np.asarray(flagVec, dtype=bool)
+    nBins = int(boolVec.size)
+    maskVec = np.zeros(nBins, dtype=bool)
+    if nBins == 0 or not np.any(boolVec):
+        return maskVec
+    paddedVec = np.empty(nBins + 2, dtype=np.int8)
+    paddedVec[0] = 0
+    paddedVec[1 : nBins + 1] = boolVec
+    paddedVec[nBins + 1] = 0
+    edgesVec = np.diff(paddedVec)
+    startsVec = np.flatnonzero(edgesVec == 1)
+    endsVec = np.flatnonzero(edgesVec == -1)
+    minRun = max(1, int(minBins))
+    for startIdx, endIdx in zip(startsVec, endsVec):
+        if int(endIdx - startIdx) >= minRun:
+            maskVec[int(startIdx) : int(endIdx)] = True
+    return maskVec
+
+
+def longAllZeroMask(normMat: np.ndarray, minBins: int) -> np.ndarray:
+    """Flag contiguous all-zero runs of length at least `minBins` across all samples."""
+    return _longTrueRunMask(np.all(normMat <= 0.0, axis=0), minBins)
+
+
+def _readNormalizedRegion(
     reader: ccounts.Reader,
-    normalization: ccounts.Normalization | None,
+    normalization: ccounts.Normalization | PairedNormalization | None,
     chrom: str,
-    chromSizes: Mapping[str, int],
-    blacklistRanges: Mapping[str, Sequence[tuple[int, int]]] | None = None,
+    startBP: int,
+    endBP: int,
+    chromLen: int,
+    chromBlacklist: Sequence[tuple[int, int]] | None,
     *,
     scaleFactor: float = 1.0,
     lowMemory: bool = False,
     retainRawCounts: bool = False,
 ) -> dict[str, Any] | None:
-    """Read, normalize, and blacklist-mask one chromosome track from a ccounts.Reader."""
-    if chrom not in chromSizes or chrom not in reader.grid.chromosomeSizes:
-        logger.warning("Skipping %s: chromosome not in grid", chrom)
-        return None
-
-    # guard against missing H5AD var contigs or absent BAM contigs before calling chromRange
-    territory = reader.commonFeatureTerritory(chromosomes=[chrom])
-    if chrom not in territory["usedChromosomes"]:
-        logger.warning(
-            "Skipping %s: absent from one or more input sources", chrom
-        )
-        return None
-
-    chromLen = int(chromSizes[chrom])
     binSizeBP = int(reader.grid.binSizeBP)
-    validRanges: list[tuple[int, int]] = []
-    for sampleID in reader.sampleIDs:
-        try:
-            start, end = reader.chromRange(sampleID, chrom)
-        except ccounts.exceptions.SourceError:
-            logger.warning(
-                "Skipping %s: source %s has no feature range", chrom, sampleID
-            )
-            return None
-        if int(end) > int(start):
-            validRanges.append((int(start), int(end)))
-
-    if not validRanges:
-        logger.warning("Skipping %s: no data found in any input source", chrom)
-        return None
-
-    rawStart = min(s for s, _ in validRanges)
-    rawEnd = max(e for _, e in validRanges)
-    startBP = (rawStart // binSizeBP) * binSizeBP
-    endBP = min(chromLen, ((rawEnd + binSizeBP - 1) // binSizeBP) * binSizeBP)
-    if endBP <= startBP:
-        logger.warning("Skipping %s: snapped interval is empty", chrom)
-        return None
-
     nBins = (endBP - startBP + binSizeBP - 1) // binSizeBP
-    nSamples = len(reader.sampleIDs)
+    if nBins <= 0:
+        return None
     normDtype = np.float32 if lowMemory else np.float64
     rawDtype = np.float32
     scale = float(scaleFactor)
 
+    if isinstance(normalization, PairedNormalization):
+        nTreat = len(normalization.treatmentIDs)
+        idToRow = {sid: idx for idx, sid in enumerate(reader.sampleIDs)}
+        treatRows = [idToRow[sid] for sid in normalization.treatmentIDs]
+        ctrlRows = [idToRow[sid] for sid in normalization.controlIDs]
+        normMat = np.empty((nTreat, nBins), dtype=normDtype)
+        treatmentAllZeroVec = np.empty(nBins, dtype=bool)
+        rawMat = (
+            np.empty((nTreat, nBins), dtype=rawDtype) if retainRawCounts else None
+        )
+        sampleMultipliersVec: np.ndarray | None = None
+        pairScale = float(normalization.scaleFactor)
+        pseudocount = float(normalization.pseudocount)
+
+        def _processPairedBlock(
+            block: ccounts.CountBlock,
+            dstStart: int,
+            dstEnd: int,
+        ) -> None:
+            nonlocal sampleMultipliersVec
+            treatRawSlice = block.values[treatRows]
+            treatmentAllZeroVec[dstStart:dstEnd] = np.all(
+                treatRawSlice <= 0.0, axis=0
+            )
+            if rawMat is not None:
+                rawMat[:, dstStart:dstEnd] = treatRawSlice.astype(
+                    rawDtype, copy=False
+                )
+            mults: list[float] | None = (
+                [] if sampleMultipliersVec is None else None
+            )
+            for pairIdx, (treatID, _ctrlID) in enumerate(
+                zip(normalization.treatmentIDs, normalization.controlIDs)
+            ):
+                if normalization.pairNormalizations is not None:
+                    pairNorm = normalization.pairNormalizations[pairIdx]
+                    pairVals = pairNorm.apply(block)
+                    scaledTreat, scaledCtrl = pairVals[0], pairVals[1]
+                    if mults is not None:
+                        mults.append(
+                            float(pairNorm.multipliers(block, sampleID=treatID))
+                        )
+                else:
+                    scaledTreat = np.asarray(
+                        block.values[treatRows[pairIdx]], dtype=normDtype
+                    )
+                    scaledCtrl = np.asarray(
+                        block.values[ctrlRows[pairIdx]], dtype=normDtype
+                    )
+                    if pairScale != 1.0:
+                        scaledTreat = scaledTreat * normDtype(pairScale)
+                        scaledCtrl = scaledCtrl * normDtype(pairScale)
+                    if mults is not None:
+                        mults.append(pairScale)
+                logRatio = ccounts.logTransform(
+                    scaledTreat,
+                    reference=scaledCtrl,
+                    pseudocount=pseudocount,
+                )
+                normMat[pairIdx, dstStart:dstEnd] = logRatio.astype(
+                    normDtype, copy=False
+                )
+            if mults is not None:
+                sampleMultipliersVec = np.asarray(mults, dtype=np.float64)
+
+        if nBins <= _MAX_DIRECT_READ_BINS:
+            block = reader.readRegion(chrom, startBP, endBP)
+            _processPairedBlock(block, 0, int(block.values.shape[1]))
+        else:
+            chunkStepBP = _MAX_DIRECT_READ_BINS * binSizeBP
+            for chunkStart in range(startBP, endBP, chunkStepBP):
+                chunkEnd = min(endBP, chunkStart + chunkStepBP)
+                block = reader.readRegion(chrom, chunkStart, chunkEnd)
+                dstStart = (chunkStart - startBP) // binSizeBP
+                dstEnd = dstStart + int(block.values.shape[1])
+                _processPairedBlock(block, dstStart, dstEnd)
+        if sampleMultipliersVec is None:
+            return None
+
+        intervalsVec = startBP + np.arange(nBins, dtype=np.int64) * binSizeBP
+        blacklistMaskVec = _buildBlacklistMask(
+            intervalsVec,
+            binSizeBP,
+            chromLen,
+            chromBlacklist,
+        )
+        if np.any(blacklistMaskVec):
+            normMat[:, blacklistMaskVec] = 0.0
+            if rawMat is not None:
+                rawMat[:, blacklistMaskVec] = 0.0
+        return {
+            "intervals": intervalsVec,
+            "normMatrix": normMat,
+            "rawMatrix": rawMat,
+            "sampleMultipliers": sampleMultipliersVec,
+            "blacklistMask": blacklistMaskVec,
+            "treatmentAllZeroMask": treatmentAllZeroVec,
+            "controlsApplied": True,
+            "binSizeBP": binSizeBP,
+            "startBP": startBP,
+            "endBP": endBP,
+        }
+
+    nSamples = len(reader.sampleIDs)
     if nBins <= _MAX_DIRECT_READ_BINS:
         block = reader.readRegion(chrom, startBP, endBP)
         rawMat = block.values.astype(rawDtype, copy=True) if retainRawCounts else None
@@ -620,15 +831,8 @@ def readChromosomeTrack(
         intervalsVec,
         binSizeBP,
         chromLen,
-        (blacklistRanges or {}).get(chrom, ()),
+        chromBlacklist,
     )
-    if np.all(blacklistMaskVec):
-        logger.warning(
-            "Skipping %s: all %d bins are masked by blacklist",
-            chrom,
-            nBins,
-        )
-        return None
     if np.any(blacklistMaskVec):
         normMat[:, blacklistMaskVec] = 0.0
         if rawMat is not None:
@@ -640,10 +844,86 @@ def readChromosomeTrack(
         "rawMatrix": rawMat,
         "sampleMultipliers": sampleMultipliersVec,
         "blacklistMask": blacklistMaskVec,
+        "treatmentAllZeroMask": None,
+        "controlsApplied": False,
         "binSizeBP": binSizeBP,
         "startBP": startBP,
         "endBP": endBP,
     }
+
+
+def readChromosomeTrack(
+    reader: ccounts.Reader,
+    normalization: ccounts.Normalization | PairedNormalization | None,
+    chrom: str,
+    chromSizes: Mapping[str, int],
+    blacklistRanges: Mapping[str, Sequence[tuple[int, int]]] | None = None,
+    *,
+    scaleFactor: float = 1.0,
+    lowMemory: bool = False,
+    retainRawCounts: bool = False,
+) -> dict[str, Any] | None:
+    """Read, normalize, and blacklist-mask one chromosome track from a ccounts.Reader."""
+    if chrom not in chromSizes or chrom not in reader.grid.chromosomeSizes:
+        logger.warning("Skipping %s: chromosome not in grid", chrom)
+        return None
+
+    # guard against missing H5AD var contigs or absent BAM contigs before calling chromRange
+    territory = reader.commonFeatureTerritory(chromosomes=[chrom])
+    if chrom not in territory["usedChromosomes"]:
+        logger.warning(
+            "Skipping %s: absent from one or more input sources", chrom
+        )
+        return None
+
+    chromLen = int(chromSizes[chrom])
+    binSizeBP = int(reader.grid.binSizeBP)
+    validRanges: list[tuple[int, int]] = []
+    for sampleID in reader.sampleIDs:
+        try:
+            start, end = reader.chromRange(sampleID, chrom)
+        except ccounts.exceptions.SourceError:
+            logger.warning(
+                "Skipping %s: source %s has no feature range", chrom, sampleID
+            )
+            return None
+        if int(end) > int(start):
+            validRanges.append((int(start), int(end)))
+
+    if not validRanges:
+        logger.warning("Skipping %s: no data found in any input source", chrom)
+        return None
+
+    rawStart = min(s for s, _ in validRanges)
+    rawEnd = max(e for _, e in validRanges)
+    startBP = (rawStart // binSizeBP) * binSizeBP
+    endBP = min(chromLen, ((rawEnd + binSizeBP - 1) // binSizeBP) * binSizeBP)
+    if endBP <= startBP:
+        logger.warning("Skipping %s: snapped interval is empty", chrom)
+        return None
+
+    region = _readNormalizedRegion(
+        reader,
+        normalization,
+        chrom,
+        startBP,
+        endBP,
+        chromLen,
+        (blacklistRanges or {}).get(chrom, ()),
+        scaleFactor=scaleFactor,
+        lowMemory=lowMemory,
+        retainRawCounts=retainRawCounts,
+    )
+    if region is None:
+        return None
+    if np.all(region["blacklistMask"]):
+        logger.warning(
+            "Skipping %s: all %d bins are masked by blacklist",
+            chrom,
+            int(region["intervals"].size),
+        )
+        return None
+    return region
 
 
 def _mergeExclusionIntervals(
@@ -1009,10 +1289,16 @@ def estimateLengthScale(
     chromosomes: Sequence[str] | None = None,
     coveredRanges: Mapping[str, tuple[int, int]] | None = None,
 ) -> dict[str, Any]:
-    """Estimate feature length scale and dependence span from count inputs via ccounts."""
+    """Estimate feature length scale and dependence span from treatment count inputs via ccounts."""
     peakCfg = config.peakParams
     intervalBP = int(reader.grid.binSizeBP)
-    nSamples = len(reader.sampleIDs)
+    # estimate length scale strictly on treatment sources so flat input controls cannot dilute it
+    treatmentIDs = tuple(
+        sample.name
+        for sample in config.inputParams.samples
+        if sample.name in reader.sampleIDs
+    ) or tuple(reader.sampleIDs)
+    nSamples = len(treatmentIDs)
 
     if peakCfg.lengthScaleBP is not None:
         return _providedLengthScaleSummary(
@@ -1029,7 +1315,8 @@ def estimateLengthScale(
 
     if chromosomes is None:
         territory = reader.commonFeatureTerritory(
-            chromosomes=list(config.genomeParams.chromosomes)
+            chromosomes=list(config.genomeParams.chromosomes),
+            sampleIDs=treatmentIDs,
         )
         candidateChroms = [
             chrom
@@ -1053,10 +1340,6 @@ def estimateLengthScale(
         )
 
     hasH5AD = any(sample.sourceKind == "H5AD" for sample in config.inputParams.samples)
-    hasBinnedSource = any(
-        sample.sourceKind in {"H5AD", "BEDGRAPH"}
-        for sample in config.inputParams.samples
-    )
     configuredBinSizeBP = baseOptions.get("binSizeBP")
     if hasH5AD and configuredBinSizeBP not in (None, intervalBP):
         logger.warning(
@@ -1066,9 +1349,9 @@ def estimateLengthScale(
         )
         explicitBinSizeBP: int | None = intervalBP
         effectiveBinSizeBP = intervalBP
-    elif hasBinnedSource:
-        explicitBinSizeBP = intervalBP if configuredBinSizeBP is None else int(configuredBinSizeBP)
-        effectiveBinSizeBP = explicitBinSizeBP
+    elif hasH5AD:
+        explicitBinSizeBP = intervalBP
+        effectiveBinSizeBP = intervalBP
     elif configuredBinSizeBP is not None:
         explicitBinSizeBP = int(configuredBinSizeBP)
         effectiveBinSizeBP = explicitBinSizeBP
@@ -1089,7 +1372,7 @@ def estimateLengthScale(
             else:
                 ranges: list[tuple[int, int]] = []
                 missingSample = False
-                for sampleID in reader.sampleIDs:
+                for sampleID in treatmentIDs:
                     try:
                         startRaw, endRaw = reader.chromRange(sampleID, chrom)
                     except ccounts.exceptions.SourceError:
@@ -1182,7 +1465,7 @@ def estimateLengthScale(
     )
     if (
         gridChoice is None
-        and not hasBinnedSource
+        and not hasH5AD
         and configuredBinSizeBP is None
         and intervalBP < effectiveBinSizeBP
     ):
@@ -1236,6 +1519,7 @@ def estimateLengthScale(
         )
         try:
             rawResult = reader.estimateLengthScale(
+                sampleIDs=treatmentIDs,
                 options=options,
                 excludeRanges=excludeRanges,
             )
@@ -1292,246 +1576,273 @@ def estimateLengthScale(
             )
 
 
-def estimateLengthScaleFromTracks(
-    chromTracks: Mapping[str, tuple[np.ndarray, np.ndarray]],
-    *,
-    binSizeBP: int,
-    sampleIDs: Sequence[str],
+def sampleCalibrationBlocks(
+    reader: ccounts.Reader,
+    normalization: ccounts.Normalization | PairedNormalization | None,
     config: RoccoConfig,
-) -> dict[str, Any]:
-    """Estimate feature length scale and dependence span from prescored tracks via ccounts."""
-    peakCfg = config.peakParams
-    step = max(int(binSizeBP), 1)
-    sampleTuple = tuple(str(sid) for sid in sampleIDs)
-    nSamples = len(sampleTuple)
+    baselineWindowBP: int,
+    *,
+    chromSizes: Mapping[str, int] | None = None,
+    blacklistRanges: Mapping[str, Sequence[tuple[int, int]]] | None = None,
+    scaleFactor: float = 1.0,
+    nBlocks: int = _DEFAULT_PRIOR_BLOCK_COUNT,
+    lowMemory: bool = False,
+) -> Iterator[dict[str, Any]]:
+    """Yield deterministic stratified 4w calibration blocks across normalization chromosomes."""
+    baselineBP = checkInt(baselineWindowBP, "baselineWindowBP", minVal=1)
+    nBlocksVal = checkInt(nBlocks, "nBlocks", minVal=1)
+    sizes = (
+        dict(chromSizes)
+        if chromSizes is not None
+        else dict(config.genomeParams.chromSizes)
+    )
+    blRanges = (
+        blacklistRanges
+        if blacklistRanges is not None
+        else config.genomeParams.blacklistRanges
+    )
+    binSizeBP = int(reader.grid.binSizeBP)
+    blockWidthBP = max(
+        binSizeBP,
+        int(round((_DEFAULT_PRIOR_BLOCK_FACTOR * baselineBP) / float(binSizeBP)))
+        * binSizeBP,
+    )
+    trimHalfBins = int(round((0.5 * baselineBP) / float(binSizeBP)))
+    minLongZeroBins = max(1, _LONG_ZERO_WINDOW_BP // binSizeBP)
 
-    if peakCfg.lengthScaleBP is not None:
-        return _providedLengthScaleSummary(
-            peakCfg.lengthScaleBP,
-            intervalBP=step,
-            sampleCount=nSamples,
-        )
-
-    baseOptions = dict(peakCfg.lengthScaleOptions)
-    method = str(baseOptions["method"])
-    requestedBlockCount = int(baseOptions["blockCount"])
-    requestedBlockWidthBP = int(baseOptions["blockWidthBP"])
-    configuredScaleStartBP = baseOptions.get("scaleStartBP")
-    randomSeed = int(baseOptions["randomSeed"])
-    if baseOptions.get("binSizeBP") not in (None, step):
-        logger.warning(
-            "Prescored BEDGRAPH tracks cannot be rebinned; using intervalSizeBP=%d instead of lengthScaleOptions.binSizeBP=%d",
-            step,
-            int(baseOptions["binSizeBP"]),
-        )
-
-    excludeForNorm = set(config.genomeParams.excludeForNorm)
-    primaryChroms = [c for c in chromTracks if c not in excludeForNorm]
-    fallbackChroms = [c for c in chromTracks if c in excludeForNorm]
-
-    if (not primaryChroms and not fallbackChroms) or nSamples == 0:
-        return _summarizeCcountsLengthScale(
-            None,
-            intervalBP=step,
-            method=method,
-            blockWidthBP=requestedBlockWidthBP,
-            binSizeBP=step,
-            sampleCount=nSamples,
-            fallbackReason="no_tracks",
-        )
-
-    def _collectTrackRuns(
-        chromList: Sequence[str],
-    ) -> tuple[
-        dict[str, list[tuple[int, int]]],
-        int,
-        np.ndarray,
-        np.ndarray,
-        np.ndarray,
-    ]:
-        collectedRuns: dict[str, list[tuple[int, int]]] = {}
-        localMaxRun = 0
-        minVec = np.full(nSamples, np.inf, dtype=np.float64)
-        maxVec = np.full(nSamples, -np.inf, dtype=np.float64)
-        allIntVec = np.ones(nSamples, dtype=bool)
-        for chrom in chromList:
-            trackMat, blMaskVec = chromTracks[chrom]
-            if trackMat.ndim != 2 or trackMat.shape[0] != nSamples:
-                raise ValueError(
-                    f"Track matrix for {chrom!r} must have shape ({nSamples}, nBins)"
-                )
-            nBins = int(trackMat.shape[1])
-            if nBins == 0:
+    def _resolveSpans(
+        chromCandidates: Sequence[str],
+    ) -> tuple[dict[str, tuple[int, int]], dict[str, list[tuple[int, int]]]]:
+        inGrid = [
+            c
+            for c in chromCandidates
+            if c in sizes and c in reader.grid.chromosomeSizes
+        ]
+        if not inGrid:
+            return {}, {}
+        territory = reader.commonFeatureTerritory(chromosomes=inGrid)
+        usedChroms = [c for c in territory["usedChromosomes"] if c in sizes]
+        covered: dict[str, tuple[int, int]] = {}
+        spansMap: dict[str, list[tuple[int, int]]] = {}
+        for chrom in usedChroms:
+            chromLen = int(sizes[chrom])
+            ranges: list[tuple[int, int]] = []
+            missingSample = False
+            for sampleID in reader.sampleIDs:
+                try:
+                    startRaw, endRaw = reader.chromRange(sampleID, chrom)
+                except ccounts.exceptions.SourceError:
+                    missingSample = True
+                    break
+                if int(endRaw) > int(startRaw):
+                    ranges.append((int(startRaw), int(endRaw)))
+            if missingSample or not ranges:
                 continue
-            validVec = (~np.asarray(blMaskVec, dtype=bool)) & np.all(
-                np.isfinite(trackMat), axis=0
+            startBP = (min(s for s, _ in ranges) // binSizeBP) * binSizeBP
+            endBP = min(
+                chromLen,
+                ((max(e for _, e in ranges) + binSizeBP - 1) // binSizeBP) * binSizeBP,
             )
-            if not np.any(validVec):
+            if endBP - startBP < 16 * binSizeBP:
                 continue
+            rawExcl: list[tuple[int, int]] = []
+            if startBP > 0:
+                rawExcl.append((0, startBP))
+            if blRanges and chrom in blRanges:
+                rawExcl.extend(blRanges[chrom])
+            if endBP < chromLen:
+                rawExcl.append((endBP, chromLen))
+            mergedExcl = _mergeExclusionIntervals(rawExcl, chromLen)
+            snappedSpans: list[tuple[int, int]] = []
+            for sRaw, eRaw in _unmaskedSpans(chromLen, mergedExcl):
+                sSnap = ((int(sRaw) + binSizeBP - 1) // binSizeBP) * binSizeBP
+                eSnap = (int(eRaw) // binSizeBP) * binSizeBP
+                if eSnap - sSnap >= 16 * binSizeBP:
+                    snappedSpans.append((sSnap, eSnap))
+            if snappedSpans:
+                covered[chrom] = (startBP, endBP)
+                spansMap[chrom] = snappedSpans
+        return covered, spansMap
 
-            validMat = np.asarray(trackMat[:, validVec], dtype=np.float64)
-            rowMinVec = np.min(validMat, axis=1)
-            rowMaxVec = np.max(validMat, axis=1)
-            # skip constant or all-zero contigs so flat tracks do not dilute block sampling or affine bounds
-            if not np.any((rowMaxVec - rowMinVec) > 1.0e-12):
+    coveredByChrom, spansByChrom = _resolveSpans(
+        config.genomeParams.normalizationChromosomes
+    )
+    if not spansByChrom:
+        coveredByChrom, spansByChrom = _resolveSpans(config.genomeParams.chromosomes)
+    if not spansByChrom:
+        return
+
+    def _loadBlock(
+        chrom: str,
+        bStart: int,
+        bEnd: int,
+        trimLeft: int,
+        trimRight: int,
+        requireDenseValid: bool,
+    ) -> dict[str, Any] | None:
+        region = _readNormalizedRegion(
+            reader,
+            normalization,
+            chrom,
+            bStart,
+            bEnd,
+            int(sizes[chrom]),
+            (blRanges or {}).get(chrom, ()),
+            scaleFactor=scaleFactor,
+            lowMemory=lowMemory,
+            retainRawCounts=False,
+        )
+        if region is None or np.all(region["blacklistMask"]):
+            return None
+        controlsApplied = bool(region.get("controlsApplied", False))
+        normMat = np.asarray(region["normMatrix"])
+        if controlsApplied:
+            # preserve signed log2 ratios and derive long-zero mask strictly from raw treatment counts
+            signalMat = normMat
+            treatZeroVec = np.asarray(region["treatmentAllZeroMask"], dtype=bool)
+            longZeroMask = _longTrueRunMask(treatZeroVec, minLongZeroBins)
+        else:
+            if normMat.flags.writeable:
+                np.maximum(normMat, 0.0, out=normMat)
+                signalMat = normMat
+            else:
+                signalMat = np.maximum(normMat, 0.0)
+            treatZeroVec = None
+            longZeroMask = longAllZeroMask(signalMat, minLongZeroBins)
+        validMask = (~np.asarray(region["blacklistMask"], dtype=bool)) & (
+            ~longZeroMask
+        )
+        nBins = int(signalMat.shape[1])
+        iStart = max(0, int(trimLeft))
+        iEnd = min(nBins, nBins - max(0, int(trimRight)))
+        if iEnd - iStart < 16:
+            iStart = 0
+            iEnd = nBins
+        interiorValidMask = validMask[iStart:iEnd]
+        nInteriorValid = int(np.count_nonzero(interiorValidMask))
+        if nInteriorValid < 16:
+            return None
+        if requireDenseValid:
+            if nInteriorValid < max(16, (iEnd - iStart) // 2):
+                return None
+            if controlsApplied and treatZeroVec is not None:
+                if not bool(np.any(~treatZeroVec[iStart:iEnd][interiorValidMask])):
+                    return None
+            elif not bool(np.any(signalMat[:, iStart:iEnd][:, interiorValidMask] > 0.0)):
+                return None
+        return {
+            "chrom": chrom,
+            "startBP": int(bStart),
+            "endBP": int(bEnd),
+            "binSizeBP": int(binSizeBP),
+            "normMatrix": signalMat,
+            "validMask": validMask,
+            "interiorStart": int(iStart),
+            "interiorEnd": int(iEnd),
+            "controlsApplied": controlsApplied,
+        }
+
+    totalMappableBP = sum(
+        e - s for spans in spansByChrom.values() for s, e in spans
+    )
+    if totalMappableBP <= nBlocksVal * blockWidthBP:
+        # small-genome fallback evaluates all covered normalization chromosomes directly
+        interiorStepBP = max(binSizeBP, blockWidthBP - 2 * trimHalfBins * binSizeBP)
+        for chrom, (covStartBP, covEndBP) in coveredByChrom.items():
+            if covEndBP - covStartBP <= blockWidthBP:
+                blk = _loadBlock(chrom, covStartBP, covEndBP, 0, 0, False)
+                if blk is not None:
+                    yield blk
                 continue
+            starts: list[int] = []
+            pos = covStartBP
+            while pos + blockWidthBP < covEndBP:
+                starts.append(pos)
+                pos += interiorStepBP
+            lastStart = max(covStartBP, covEndBP - blockWidthBP)
+            if not starts or starts[-1] != lastStart:
+                starts.append(lastStart)
+            for bStart in starts:
+                bEnd = min(covEndBP, bStart + blockWidthBP)
+                trimL = trimHalfBins if bStart > covStartBP else 0
+                trimR = trimHalfBins if bEnd < covEndBP else 0
+                blk = _loadBlock(chrom, bStart, bEnd, trimL, trimR, False)
+                if blk is not None:
+                    yield blk
+        return
 
-            paddedVec = np.empty(nBins + 2, dtype=np.int8)
-            paddedVec[0] = 0
-            paddedVec[1 : nBins + 1] = validVec
-            paddedVec[nBins + 1] = 0
-            edgesVec = np.diff(paddedVec)
-            runStartsVec = np.flatnonzero(edgesVec == 1)
-            runEndsVec = np.flatnonzero(edgesVec == -1)
-            runs = [(int(s), int(e)) for s, e in zip(runStartsVec, runEndsVec) if e > s]
-            if not runs:
-                continue
-            collectedRuns[chrom] = runs
-            localMaxRun = max(localMaxRun, max(e - s for s, e in runs))
+    eligibleSpans = [
+        (chrom, s, e)
+        for chrom, spans in spansByChrom.items()
+        for s, e in spans
+        if (e - s) >= blockWidthBP
+    ]
+    if not eligibleSpans:
+        allSpans = [
+            (chrom, s, e)
+            for chrom, spans in spansByChrom.items()
+            for s, e in spans
+        ]
+        stride = max(1, len(allSpans) // nBlocksVal)
+        for chrom, s, e in allSpans[::stride][:nBlocksVal]:
+            blk = _loadBlock(chrom, s, e, 0, 0, False)
+            if blk is not None:
+                yield blk
+        return
 
-            minVec = np.minimum(minVec, rowMinVec)
-            maxVec = np.maximum(maxVec, rowMaxVec)
-            allIntVec &= (minVec >= 0.0) & np.all(
-                validMat == np.rint(validMat), axis=1
+    cumEnds: list[int] = []
+    running = 0
+    for _, s, e in eligibleSpans:
+        running += e - s
+        cumEnds.append(running)
+    totalEligBP = running
+    usedKeys: set[tuple[str, int, int]] = set()
+    shiftSteps = (0, 1, -1, 2, -2, 3, -3, 4, -4)
+
+    for bIdx in range(nBlocksVal):
+        targetBP = (bIdx + 0.5) * (float(totalEligBP) / float(nBlocksVal))
+        lo = 0
+        hi = len(cumEnds) - 1
+        while lo < hi:
+            mid = (lo + hi) >> 1
+            if cumEnds[mid] <= targetBP:
+                lo = mid + 1
+            else:
+                hi = mid
+        chrom, spanStart, spanEnd = eligibleSpans[lo]
+        cumStart = 0 if lo == 0 else cumEnds[lo - 1]
+        centerBP = float(spanStart) + (targetBP - float(cumStart))
+        baseStart = int(round((centerBP - 0.5 * blockWidthBP) / float(binSizeBP))) * binSizeBP
+        maxStart = spanEnd - blockWidthBP
+        baseStart = max(spanStart, min(maxStart, baseStart))
+        covStartBP, covEndBP = coveredByChrom[chrom]
+
+        for shift in shiftSteps:
+            candStart = max(
+                spanStart, min(maxStart, baseStart + shift * blockWidthBP)
             )
-        return collectedRuns, localMaxRun, minVec, maxVec, allIntVec
-
-    runsByChrom, maxRunBins, sampleMinVec, sampleMaxVec, sampleAllIntVec = (
-        _collectTrackRuns(primaryChroms)
-    )
-    if not runsByChrom and fallbackChroms:
-        runsByChrom, maxRunBins, sampleMinVec, sampleMaxVec, sampleAllIntVec = (
-            _collectTrackRuns(fallbackChroms)
-        )
-
-    gridChoice = _resolveLengthScaleGrid(
-        method,
-        step,
-        requestedBlockWidthBP,
-        maxRunBins * step,
-        scaleStartBP=configuredScaleStartBP,
-    )
-    if gridChoice is None:
-        return _summarizeCcountsLengthScale(
-            None,
-            intervalBP=step,
-            method=method,
-            blockWidthBP=requestedBlockWidthBP,
-            binSizeBP=step,
-            sampleCount=nSamples,
-            fallbackReason="insufficient_unmasked_span",
-        )
-
-    blockWidthBP, scaleStartBP, _ = gridChoice
-    blockBins = blockWidthBP // step
-
-    startRanges: list[tuple[str, int]] = []
-    rangeEnds: list[int] = []
-    eligibleCount = 0
-    for chrom, runs in runsByChrom.items():
-        for runStart, runEnd in runs:
-            spanStarts = runEnd - runStart - blockBins + 1
-            if spanStarts > 0:
-                startRanges.append((chrom, runStart))
-                eligibleCount += spanStarts
-                rangeEnds.append(eligibleCount)
-
-    if eligibleCount <= 0:
-        return _summarizeCcountsLengthScale(
-            None,
-            intervalBP=step,
-            method=method,
-            blockWidthBP=blockWidthBP,
-            binSizeBP=step,
-            sampleCount=nSamples,
-            fallbackReason="insufficient_eligible_blocks",
-        )
-
-    nSelected = min(requestedBlockCount, eligibleCount)
-    rng = np.random.default_rng(randomSeed)
-    ranksVec = np.sort(rng.choice(eligibleCount, nSelected, replace=False))
-    rangeEndsVec = np.asarray(rangeEnds, dtype=np.int64)
-    rangeIdxVec = np.searchsorted(rangeEndsVec, ranksVec, side="right")
-
-    # global per-sample affine map keeps DoB cross-energy and IJ CIs invariant
-    maxQuantLevel = min(_PRESCORED_QUANT_LEVELS, float(2**50) / float(max(blockBins, 1)))
-    useDirectIntVec = sampleAllIntVec & (sampleMaxVec * float(blockBins) <= float(2**51))
-    scaleVec = np.zeros(nSamples, dtype=np.float64)
-    for sampleIdx in range(nSamples):
-        if useDirectIntVec[sampleIdx]:
-            continue
-        span = float(sampleMaxVec[sampleIdx] - sampleMinVec[sampleIdx])
-        if np.isfinite(span) and span > 0.0:
-            scaleVec[sampleIdx] = maxQuantLevel / span
-
-    blocksArr = np.zeros((nSelected, nSamples, blockBins), dtype=np.int64)
-    for blockIdx, (rankVal, rIdx) in enumerate(zip(ranksVec.tolist(), rangeIdxVec.tolist())):
-        chrom, runStart = startRanges[rIdx]
-        prevEnd = rangeEnds[rIdx - 1] if rIdx > 0 else 0
-        startBin = runStart + (rankVal - prevEnd)
-        trackMat = chromTracks[chrom][0]
-        sliceMat = np.asarray(
-            trackMat[:, startBin : startBin + blockBins], dtype=np.float64
-        )
-        for sampleIdx in range(nSamples):
-            if useDirectIntVec[sampleIdx]:
-                blocksArr[blockIdx, sampleIdx] = np.rint(sliceMat[sampleIdx]).astype(
-                    np.int64
-                )
-            elif scaleVec[sampleIdx] > 0.0:
-                blocksArr[blockIdx, sampleIdx] = np.rint(
-                    (sliceMat[sampleIdx] - sampleMinVec[sampleIdx]) * scaleVec[sampleIdx]
-                ).astype(np.int64)
-
-    options = _buildLengthScaleOptions(
-        baseOptions,
-        binSizeBP=step,
-        effectiveBinSizeBP=step,
-        blockCount=nSelected,
-        blockWidthBP=blockWidthBP,
-        scaleStartBP=scaleStartBP,
-    )
-    try:
-        rawResult = ccounts.estimateLengthScaleCounts(
-            blocksArr,
-            step,
-            sampleIDs=sampleTuple,
-            options=options,
-        )
-    except (
-        ccounts.exceptions.EstimateError,
-        ccounts.exceptions.CountError,
-        ccounts.exceptions.InputError,
-    ) as exc:
-        logger.warning(
-            "ccounts length-scale estimation on prescored tracks failed (%s); using fallback",
-            exc,
-        )
-        return _summarizeCcountsLengthScale(
-            None,
-            intervalBP=step,
-            method=method,
-            blockWidthBP=blockWidthBP,
-            binSizeBP=step,
-            sampleCount=nSamples,
-            fallbackReason=type(exc).__name__,
-        )
-    return _summarizeCcountsLengthScale(
-        rawResult,
-        intervalBP=step,
-        method=method,
-        blockWidthBP=blockWidthBP,
-        binSizeBP=step,
-        sampleCount=nSamples,
-    )
+            candEnd = candStart + blockWidthBP
+            key = (chrom, candStart, candEnd)
+            if key in usedKeys:
+                continue
+            trimL = trimHalfBins if candStart > covStartBP else 0
+            trimR = trimHalfBins if candEnd < covEndBP else 0
+            blk = _loadBlock(chrom, candStart, candEnd, trimL, trimR, True)
+            if blk is not None:
+                usedKeys.add(key)
+                yield blk
+                break
 
 
 __all__ = [
+    "PairedNormalization",
+    "_longTrueRunMask",
     "buildNormalization",
     "buildSourceSpecs",
     "estimateLengthScale",
-    "estimateLengthScaleFromTracks",
+    "longAllZeroMask",
     "openCcountsReader",
     "openSourceSpecsReader",
     "readChromosomeTrack",
+    "sampleCalibrationBlocks",
 ]
