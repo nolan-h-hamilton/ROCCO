@@ -5032,3 +5032,120 @@ def test_baseline_floor_desert_suppression_and_pipeline_wiring(tmp_path, monkeyp
     assert seenWlsFloors == [None] and seenBudFloors == [None]
 
 
+@pytest.mark.correctness
+def test_budget_mode_proportional_and_flat(tmp_path, monkeypatch):
+    # flat mode applies explicit budget * scaleChromBudgets uniformly across all chromosomes
+    chromCache = {
+        c: {
+            "budgetMetadata": {
+                "budgetFraction": rawBud,
+                "validFraction": valFrac,
+                "numLoci": 1000,
+                "numValidLoci": int(round(1000 * valFrac)),
+            }
+        }
+        for c, (rawBud, valFrac) in {
+            "chrZero": (0.0, 0.8),
+            "chrLow": (0.02, 0.75),
+            "chrHigh": (0.12, 1.0),
+            "chrUnmap": (0.05, 0.0),
+        }.items()
+    }
+    flatBuds, flatMeta = ROCCO_IMPL._resolve_budgets(
+        chromCache,
+        {"budget": 0.05, "budgetMode": "flat", "scaleChromBudgets": 1.2, "selectionPenalty": None},
+    )
+    assert flatMeta["budgetMode"] == "flat"
+    assert flatMeta["uniformExplicitBudget"] is True
+    assert flatMeta["budgetRescale"] == pytest.approx(1.0)
+    assert flatMeta["genomeWideMappableBudgetFraction"] == pytest.approx(0.06)
+    for chrom, valFrac in (("chrZero", 0.8), ("chrLow", 0.75), ("chrHigh", 1.0), ("chrUnmap", 0.0)):
+        assert flatBuds[chrom]["resolvedMappableBudgetFraction"] == pytest.approx(0.06)
+        assert flatBuds[chrom]["resolvedBudgetFraction"] == pytest.approx(0.06 * valFrac)
+
+    propBuds, propMeta = ROCCO_IMPL._resolve_budgets(
+        chromCache,
+        {"budget": 0.05, "budgetMode": "proportional", "scaleChromBudgets": 1.0, "selectionPenalty": None},
+    )
+    assert propMeta["budgetMode"] == "proportional"
+    assert propMeta["uniformExplicitBudget"] is False
+    assert propBuds["chrZero"]["resolvedMappableBudgetFraction"] == 0.0
+    assert propBuds["chrHigh"]["resolvedMappableBudgetFraction"] > propBuds["chrLow"]["resolvedMappableBudgetFraction"]
+
+    # config validation rejects flat mode without explicit budget and unknown mode values
+    sizesPath, tBams, _ = _make_control_bams(tmp_path, 20261209)
+    baseCfg = {
+        "genomeParams": {"chromSizesFile": str(sizesPath), "useBlacklist": False, "excludeForNorm": []},
+        "inputParams": {"bamFiles": tBams},
+        "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC", "threads": 1},
+        "peakParams": {"lengthScaleBP": 1200, "peakMode": None},
+        "outputParams": {"outputFile": str(tmp_path / "bm.bed"), "writeSensitivity": False},
+    }
+    with pytest.raises(ValueError, match="budgetMode"):
+        resolveConfig({**baseCfg, "peakParams": {**baseCfg["peakParams"], "budgetMode": "flat"}})
+    with pytest.raises(ValueError, match="budgetMode"):
+        resolveConfig({**baseCfg, "peakParams": {**baseCfg["peakParams"], "budget": 0.05, "budgetMode": "equal"}})
+
+    # verify --set override parses case-insensitive flat mode together with explicit budget
+    parsedCfg = resolveConfig(
+        baseCfg,
+        overrides=["peakParams.budget=0.05", "peakParams.budgetMode=FLAT"],
+    )
+    assert parsedCfg.peakParams.budget == pytest.approx(0.05)
+    assert parsedCfg.peakParams.budgetMode == "flat"
+
+    # end-to-end 2-chromosome run applies identical flat mappable budget on peak-rich vs peak-poor contigs
+    twoChromSizes = {"chrRich": 80_000, "chrPoor": 80_000}
+    twoSizesFile = tmp_path / "two_chrom.sizes"
+    twoSizesFile.write_text("chrRich\t80000\nchrPoor\t80000\n", encoding="utf-8")
+    rng = np.random.default_rng(202612091)
+    twoBams = []
+    for rep in range(3):
+        fragsByC = {"chrRich": [], "chrPoor": []}
+        for c in ("chrRich", "chrPoor"):
+            for s in rng.integers(0, 79_800, size=120):
+                fragsByC[c].append((int(s), 150, 60, 0))
+        # plant 8 strong peaks on chrRich and 1 peak on chrPoor
+        for pStart in range(8_000, 72_000, 8_000):
+            for _ in range(30):
+                fragsByC["chrRich"].append((int(pStart + rng.integers(0, 400)), 150, 60, 0))
+        for _ in range(30):
+            fragsByC["chrPoor"].append((int(35_000 + rng.integers(0, 400)), 150, 60, 0))
+        bp = tmp_path / f"two_{rep}.bam"
+        _write_paired_bam(bp, twoChromSizes, fragsByC)
+        twoBams.append(str(bp))
+
+    capturedBuds: dict[str, dict[str, float]] = {}
+    origSolve = ROCCO_IMPL._solve_cached_chromosomes
+
+    def _spySolve(chrom_cache, chrom_budgets, resolvedConfig, run_id, output_dir=None):
+        mode = resolvedConfig.peakParams.budgetMode
+        capturedBuds[mode] = {
+            c: float(chrom_budgets[c]["resolvedMappableBudgetFraction"])
+            for c in chrom_budgets
+        }
+        return origSolve(chrom_cache, chrom_budgets, resolvedConfig, run_id, output_dir=output_dir)
+
+    monkeypatch.setattr(ROCCO_IMPL, "_solve_cached_chromosomes", _spySolve)
+
+    for mode in ("proportional", "flat"):
+        outBed = tmp_path / f"two_{mode}.bed"
+        res = run_rocco({
+            "genomeParams": {"chromSizesFile": str(twoSizesFile), "useBlacklist": False, "excludeForNorm": []},
+            "inputParams": {"bamFiles": twoBams},
+            "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC", "threads": 1},
+            "peakParams": {"lengthScaleBP": 1200, "budget": 0.05, "budgetMode": mode, "peakMode": None},
+            "outputParams": {"outputFile": str(outBed), "writeSensitivity": mode == "flat"},
+        })
+        if mode == "flat":
+            sensLines = Path(res["sensitivityFile"]).read_text(encoding="utf-8").splitlines()
+            assert len(sensLines) > 5
+            gwRows = [ln.split("\t") for ln in sensLines[1:] if ln.startswith("GENOME_WIDE\t")]
+            assert all(float(r[5]) == pytest.approx(5.0, abs=1.0e-4) for r in gwRows)
+
+    assert capturedBuds["proportional"]["chrRich"] > capturedBuds["proportional"]["chrPoor"]
+    assert capturedBuds["flat"]["chrRich"] == pytest.approx(0.05)
+    assert capturedBuds["flat"]["chrPoor"] == pytest.approx(0.05)
+
+
+
