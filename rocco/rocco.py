@@ -11,7 +11,7 @@ ROCCO consensus peak caller and YAML-driven CLI.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 import logging
 import math
 import os
@@ -849,6 +849,7 @@ def _build_chrom_cache(
             chrom_cache,
             scoreKey="scores",
             maxLoci=500_000,
+            excludeChroms=genomeCfg.excludeForNorm,
         )
         _, pooledNullScale, pooledNullMeta = estimateGaussianEmpiricalNull(
             pooledScoresVec,
@@ -919,14 +920,32 @@ def _poolMappableScores(
     scoreKey: str = "scores",
     *,
     maxLoci: int = 500_000,
+    excludeChroms: Collection[str] | None = None,
 ) -> np.ndarray:
     """Pool mappable chromosome scores with uniform striding up to `maxLoci`."""
-    activeChroms = [
+    excludeSet = set(excludeChroms) if excludeChroms else set()
+    activeNonExcluded = [
         chromData
-        for chromData in chromCache.values()
-        if not _isDegenerateChrom(chromData)
+        for chromName, chromData in chromCache.items()
+        if chromName not in excludeSet and not _isDegenerateChrom(chromData)
     ]
-    poolChroms = activeChroms if activeChroms else list(chromCache.values())
+    if activeNonExcluded:
+        poolChroms = activeNonExcluded
+    else:
+        activeChroms = [
+            chromData
+            for chromData in chromCache.values()
+            if not _isDegenerateChrom(chromData)
+        ]
+        if activeChroms:
+            poolChroms = activeChroms
+        else:
+            nonExcluded = [
+                chromData
+                for chromName, chromData in chromCache.items()
+                if chromName not in excludeSet
+            ]
+            poolChroms = nonExcluded if nonExcluded else list(chromCache.values())
     totalMappable = 0
     totalAll = 0
     for chromData in poolChroms:
@@ -979,6 +998,7 @@ def _extractPeakConfig(configOrPeak: RoccoConfig | PeakConfig | Mapping[str, Any
         "selectionPenalty": cfg.selectionPenalty,
         "scoreLowerBoundZ": cfg.scoreLowerBoundZ,
         "broadScoreLowerBoundZ": cfg.broadScoreLowerBoundZ,
+        "minLengthBP": cfg.minLengthBP,
         "broadMaxGapBP": cfg.broadMaxGapBP,
         "broadMinPeakBP": cfg.broadMinPeakBP,
     }
@@ -1292,6 +1312,14 @@ def _build_broad_parent_records(
             chrom_end_bp=chrom_end_bp,
             step_bp=chrom_step_bp,
         )
+        min_length_bp = cfg.get("minLengthBP")
+        if min_length_bp is not None:
+            min_len_int = int(min_length_bp)
+            strong_runs = [
+                run
+                for run in strong_runs
+                if (int(run[3]) - int(run[2])) >= min_len_int
+            ]
         if len(strong_runs) == 0:
             continue
         z_scores = chrom_data.get("zScores")
@@ -1306,7 +1334,8 @@ def _build_broad_parent_records(
         strongPen = float(
             chrom_data.get("solveMetadata", {}).get("selectionPenalty", 0.0)
         )
-        weakPenalty = 0.5 * max(strongPen, 0.0)
+        # keep broad penalty no stricter than strong penalty even under programmatic negative inputs
+        weakPenalty = 0.5 * strongPen if strongPen >= 0.0 else strongPen
         weak_solution, _, weak_meta = solve_chrom_exact(
             weak_scores,
             budget=None,
@@ -1403,6 +1432,46 @@ def _build_broad_parent_records(
     return records, block_map
 
 
+def _formatGappedPeakBlocks(
+    start: int,
+    end: int,
+    blocks: Sequence[tuple[int, int]],
+) -> tuple[int, int, list[tuple[int, int]]]:
+    """Normalize strong sub-peak blocks and pad 1 bp BED12 boundary anchors when broad wings extend past them."""
+    clipped: list[tuple[int, int]] = []
+    for blockStart, blockEnd in blocks:
+        bs = max(int(blockStart), start)
+        be = min(int(blockEnd), end)
+        if be > bs:
+            clipped.append((bs, be))
+    clipped.sort()
+
+    strongBlocks: list[tuple[int, int]] = []
+    for bs, be in clipped:
+        if strongBlocks and bs <= strongBlocks[-1][1]:
+            strongBlocks[-1] = (strongBlocks[-1][0], max(strongBlocks[-1][1], be))
+        else:
+            strongBlocks.append((bs, be))
+
+    if not strongBlocks:
+        bed12Blocks = (
+            [(start, end)]
+            if end - start <= 1
+            else [(start, start + 1), (end - 1, end)]
+        )
+        return start, start, bed12Blocks
+
+    thickStart = strongBlocks[0][0]
+    thickEnd = strongBlocks[-1][1]
+    bed12Blocks = list(strongBlocks)
+    # pad 1 bp boundary anchors so blockStarts[0]==0 and last block reaches end per UCSC/BEDv1
+    if bed12Blocks[0][0] > start:
+        bed12Blocks.insert(0, (start, start + 1))
+    if bed12Blocks[-1][1] < end:
+        bed12Blocks.append((end - 1, end))
+    return thickStart, thickEnd, bed12Blocks
+
+
 def _write_gapped_peak_file(
     scored_parent_file: str,
     output_file: str,
@@ -1430,16 +1499,18 @@ def _write_gapped_peak_file(
             signal_value = float(fields[6])
             if signal_value < float(min_peak_score):
                 continue
-            blocks = block_map[(chrom, start, end)]
+            thick_start, thick_end, bed12_blocks = _formatGappedPeakBlocks(
+                start,
+                end,
+                block_map[(chrom, start, end)],
+            )
             block_sizes = ",".join(
                 str(int(block_end) - int(block_start))
-                for block_start, block_end in blocks
+                for block_start, block_end in bed12_blocks
             )
             block_starts = ",".join(
-                str(int(block_start) - start) for block_start, _ in blocks
+                str(int(block_start) - start) for block_start, _ in bed12_blocks
             )
-            thick_start = int(blocks[0][0])
-            thick_end = int(blocks[-1][1])
             dst.write(
                 "\t".join(
                     [
@@ -1452,7 +1523,7 @@ def _write_gapped_peak_file(
                         str(thick_start),
                         str(thick_end),
                         "0",
-                        str(len(blocks)),
+                        str(len(bed12_blocks)),
                         block_sizes,
                         block_starts,
                         str(fields[6]),
@@ -1866,6 +1937,7 @@ def _write_sensitivity_tsv(
 
     # axis 2: gamma transition penalty across configured multipliers
     defaultWindowMeta = _windowSettingMeta(chosenWindowBP, True)
+    baseEffectiveGamma = float(chrom_cache[chromKeys[0]]["gamma"])
     for factor in _SENSITIVITY_GAMMA_FACTORS:
         isDef = abs(float(factor) - 1.0) <= 1.0e-12
         gammaMeta = {
@@ -1881,7 +1953,7 @@ def _write_sensitivity_tsv(
         _recordSetting(
             "gamma",
             f"{float(factor):g}x",
-            round(float(peakCfg.gamma) * float(factor), 6),
+            round(baseEffectiveGamma * float(factor), 6),
             isDef,
             gammaMeta,
         )

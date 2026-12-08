@@ -2312,6 +2312,8 @@ def test_pipeline_bam_linear_input_defaults_both_peak_modes_and_low_memory(
         gp_rows = Path(res["gappedPeakFile"]).read_text(encoding="utf-8").splitlines()
         assert len(gp_rows) >= 1
         assert all(len(row.split("\t")) == 15 and row.split("\t")[14] != "-1" for row in gp_rows)
+        for row in gp_rows:
+            _assertValidBed12GappedPeakRow(row.split("\t"))
 
     # verify linear non-negative matrix (max >> log2(1 + max)) and mappable mask passed to GLS
     mat0, kw0 = captured_wls[0]
@@ -4861,6 +4863,8 @@ def test_w6_direct_gls_peak_scoring_and_control_adjusted_peaks(tmp_path):
     gpRows = [ln.split("\t") for ln in Path(res["gappedPeakFile"]).read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert npRows and all(len(r) == 10 and 0 <= int(r[9]) < int(r[2]) - int(r[1]) for r in npRows)
     assert gpRows and all(len(r) == 15 and int(r[9]) >= 1 for r in gpRows)
+    for r in gpRows:
+        _assertValidBed12GappedPeakRow(r)
     assert not any(int(r[1]) < 21_500 and int(r[2]) > 19_800 for r in npRows)
     medSig = max(float(r[6]) for r in npRows if int(r[1]) < 39_500 and int(r[2]) > 37_800)
     hiSig = max(float(r[6]) for r in npRows if int(r[1]) < 56_500 and int(r[2]) > 54_800)
@@ -5270,6 +5274,316 @@ def test_uncached_chrom_single_pass_parity_and_concise_info_logging(tmp_path, ca
     np.testing.assert_array_equal(trUnc["intervals"], trCac["intervals"])
     np.testing.assert_allclose(trUnc["normMatrix"], trCac["normMatrix"], rtol=0.0, atol=1e-12)
     assert Path(res["outputFile"]).is_file()
+
+
+def _assertValidBed12GappedPeakRow(row: list[str]) -> None:
+    assert len(row) == 15
+    start = int(row[1])
+    end = int(row[2])
+    span = end - start
+    assert 0 <= start < end
+    assert 0 <= int(row[4]) <= 1000
+    thickStart = int(row[6])
+    thickEnd = int(row[7])
+    assert start <= thickStart <= thickEnd <= end
+    blockCount = int(row[9])
+    blockSizes = [int(x) for x in row[10].split(",")]
+    blockStarts = [int(x) for x in row[11].split(",")]
+    assert blockCount >= 1
+    assert len(blockSizes) == blockCount and len(blockStarts) == blockCount
+    assert all(sz >= 1 for sz in blockSizes)
+    assert blockStarts[0] == 0
+    assert blockStarts[-1] + blockSizes[-1] == span
+    for i in range(blockCount - 1):
+        assert blockStarts[i] + blockSizes[i] <= blockStarts[i + 1]
+
+
+@pytest.mark.correctness
+def test_tier0_gapped_peak_bed12_anchors_and_edge_cases(tmp_path):
+    scoredParent = tmp_path / "parents.narrowPeak"
+    outGapped = tmp_path / "out.gappedPeak"
+    # cover interior single block, flush-left, flush-right, flush-both, touching/overlapping blocks, and 1-2 bp spans
+    rows = [
+        ("chr8", 11059300, 11060400, "interior_single", "481", ".", "1.0496", "1.6676", "1.6537", "-1"),
+        ("chr8", 1000, 2000, "flush_left", "600", ".", "1.5000", "2.0000", "1.8000", "-1"),
+        ("chr8", 3000, 4000, "flush_right", "600", ".", "1.5000", "2.0000", "1.8000", "-1"),
+        ("chr8", 5000, 6000, "flush_both", "600", ".", "1.5000", "2.0000", "1.8000", "-1"),
+        ("chr8", 7000, 8000, "overlap_unsorted", "600", ".", "1.5000", "2.0000", "1.8000", "-1"),
+        ("chr8", 9000, 9001, "span_1bp", "600", ".", "1.5000", "2.0000", "1.8000", "-1"),
+        ("chr8", 9100, 9102, "span_2bp", "600", ".", "1.5000", "2.0000", "1.8000", "-1"),
+        ("chr8", 9200, 9204, "touching_anchors", "600", ".", "1.5000", "2.0000", "1.8000", "-1"),
+    ]
+    scoredParent.write_text(
+        "\n".join("\t".join(map(str, r)) for r in rows) + "\n",
+        encoding="utf-8",
+    )
+    blockMap = {
+        ("chr8", 11059300, 11060400): [(11060100, 11060300)],
+        ("chr8", 1000, 2000): [(1000, 1300)],
+        ("chr8", 3000, 4000): [(3700, 4000)],
+        ("chr8", 5000, 6000): [(5000, 5300), (5700, 6000)],
+        ("chr8", 7000, 8000): [(7500, 7700), (7200, 7550)],
+        ("chr8", 9000, 9001): [(9000, 9001)],
+        ("chr8", 9100, 9102): [(9101, 9102)],
+        ("chr8", 9200, 9204): [(9201, 9203)],
+    }
+
+    written = ROCCO_IMPL._write_gapped_peak_file(
+        str(scoredParent),
+        str(outGapped),
+        blockMap,
+        min_peak_score=0.1,
+    )
+    assert written == len(rows)
+    outRows = [ln.split("\t") for ln in outGapped.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(outRows) == len(rows)
+    for r in outRows:
+        _assertValidBed12GappedPeakRow(r)
+
+    byName = {r[3]: r for r in outRows}
+    # interior single strong block gets 1 bp thin anchors at 0 and span-1 while thickStart/End track the strong core
+    assert byName["interior_single"][6:8] == ["11060100", "11060300"]
+    assert byName["interior_single"][9:12] == ["3", "1,200,1", "0,800,1099"]
+    assert byName["flush_left"][9:12] == ["2", "300,1", "0,999"]
+    assert byName["flush_right"][9:12] == ["2", "1,300", "0,700"]
+    assert byName["flush_both"][9:12] == ["2", "300,300", "0,700"]
+    # unsorted overlapping blocks merge into one thick core [7200, 7700) flanked by 1 bp anchors
+    assert byName["overlap_unsorted"][6:8] == ["7200", "7700"]
+    assert byName["overlap_unsorted"][9:12] == ["3", "1,500,1", "0,200,999"]
+    assert byName["span_1bp"][9:12] == ["1", "1", "0"]
+    assert byName["span_2bp"][6:8] == ["9101", "9102"]
+    assert byName["span_2bp"][9:12] == ["2", "1,1", "0,1"]
+    assert byName["touching_anchors"][6:8] == ["9201", "9203"]
+    assert byName["touching_anchors"][9:12] == ["3", "1,2,1", "0,1,3"]
+
+
+@pytest.mark.correctness
+def test_tier0_hygiene_config_dp_pooling_minlength_sensitivity_and_probes(tmp_path, monkeypatch):
+    sizesFile = tmp_path / "hygiene.sizes"
+    sizesFile.write_text("chr1\t20000\nchrX\t20000\n", encoding="utf-8")
+    bams = []
+    rng = np.random.default_rng(202612079)
+    for rep in range(3):
+        frags = {
+            "chr1": [(int(s), 150, 60, 0) for s in rng.integers(1_000, 19_000, size=60)],
+            "chrX": [(int(s), 150, 60, 0) for s in rng.integers(1_000, 19_000, size=60)],
+        }
+        bp = tmp_path / f"hyg_{rep}.bam"
+        _write_paired_bam(bp, {"chr1": 20_000, "chrX": 20_000}, frags)
+        bams.append(str(bp))
+
+    baseCfg = {
+        "genomeParams": {"chromSizesFile": str(sizesFile), "useBlacklist": False, "excludeForNorm": ["chrX"]},
+        "inputParams": {"bamFiles": bams},
+        "countingParams": {"intervalSizeBP": 50, "normMethod": "RPGC", "threads": 1},
+        "peakParams": {"lengthScaleBP": 1200},
+        "outputParams": {"outputPrefix": str(tmp_path / "hyg_out")},
+    }
+
+    # explicit broadScoreLowerBoundZ null resolves to min(quarter, scoreLowerBoundZ) instead of raising
+    cfgNullLo = resolveConfig(
+        {**baseCfg, "peakParams": {**baseCfg["peakParams"], "scoreLowerBoundZ": 0.15, "broadScoreLowerBoundZ": None}}
+    )
+    assert cfgNullLo.peakParams.broadScoreLowerBoundZ == pytest.approx(0.15)
+    cfgNullHi = resolveConfig(
+        {**baseCfg, "peakParams": {**baseCfg["peakParams"], "scoreLowerBoundZ": 0.6, "broadScoreLowerBoundZ": None}}
+    )
+    assert cfgNullHi.peakParams.broadScoreLowerBoundZ == pytest.approx(0.25)
+
+    # negative peakParams selectionPenalty is rejected
+    with pytest.raises(ValueError, match="selectionPenalty"):
+        resolveConfig({**baseCfg, "peakParams": {**baseCfg["peakParams"], "selectionPenalty": -0.1}})
+
+    # solve_chrom_exact handles empty scores cleanly when budget is None while rejecting empty with budget
+    emptySol, emptyObj, emptyMeta = solve_chrom_exact(
+        np.empty(0, dtype=np.float64),
+        budget=None,
+        gamma=0.5,
+        selection_penalty=0.25,
+        return_details=True,
+    )
+    assert emptySol.shape == (0,) and emptySol.dtype == np.uint8
+    assert emptyObj == 0.0 and emptyMeta["selected_count"] == 0 and emptyMeta["selected_fraction"] == 0.0
+    with pytest.raises(ValueError, match="at least one score"):
+        solve_chrom_exact(np.empty(0, dtype=np.float64), budget=0.05)
+
+    # _poolMappableScores excludes excludeForNorm contigs when non-excluded active contigs exist
+    activeAuto = {
+        "scores": np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64),
+        "mappableMask": np.ones(4, dtype=bool),
+        "budgetMetadata": {"budgetFraction": 0.05},
+    }
+    activeChrX = {
+        "scores": np.array([99.0, 99.0, 99.0, 99.0], dtype=np.float64),
+        "mappableMask": np.ones(4, dtype=bool),
+        "budgetMetadata": {"budgetFraction": 0.05},
+    }
+    pooled = ROCCO_IMPL._poolMappableScores(
+        {"chr1": activeAuto, "chrX": activeChrX},
+        excludeChroms=["chrX"],
+    )
+    np.testing.assert_array_equal(pooled, activeAuto["scores"])
+    pooledFallback = ROCCO_IMPL._poolMappableScores(
+        {"chrX": activeChrX},
+        excludeChroms=["chrX"],
+    )
+    np.testing.assert_array_equal(pooledFallback, activeChrX["scores"])
+
+    # minLengthBP filters strong runs before broad seeding and programmatic negative strongPen stays <= strongPen
+    capturedWeakPens: list[float] = []
+    realSolve = ROCCO_IMPL.solve_chrom_exact
+
+    def _spySolve(scores, **kwargs):
+        capturedWeakPens.append(float(kwargs.get("selection_penalty", 0.0)))
+        return realSolve(scores, **kwargs)
+
+    monkeypatch.setattr(ROCCO_IMPL, "solve_chrom_exact", _spySolve)
+    # bin 1 is a 100 bp strong peak (< 300 bp) while bins 6-8 form a 300 bp strong peak (>= 300 bp)
+    solVec = np.array([0, 1, 0, 0, 0, 0, 1, 1, 1, 0], dtype=np.uint8)
+    zVec = np.array([-1.0, 3.0, 2.0, -1.0, -1.0, 2.0, 3.0, 3.0, 3.0, 2.0], dtype=np.float64)
+    broadCache = {
+        "chr1": {
+            "intervals": np.arange(10, dtype=np.int64) * 100,
+            "endBP": 1000,
+            "intervalBP": 100,
+            "solution": solVec,
+            "zScores": zVec,
+            "blacklistMask": np.zeros(10, dtype=bool),
+            "gamma": 0.1,
+            "solveMetadata": {"selectionPenalty": -0.4},
+            "lengthScale": {"scaleBP": 100.0},
+        }
+    }
+    recs, bmap = ROCCO_IMPL._build_broad_parent_records(
+        broadCache,
+        {"chr1": {"resolvedBudgetFraction": 0.2}},
+        {"broadScoreLowerBoundZ": 0.25, "broadMaxGapBP": 100, "broadMinPeakBP": 100, "minLengthBP": 300},
+    )
+    assert capturedWeakPens == [-0.4]
+    assert recs == [("chr1", 500, 1000)]
+    assert bmap[("chr1", 500, 1000)] == [(600, 900)]
+    monkeypatch.undo()
+
+    # auto gamma null scale ignores excludeForNorm contigs (chrX)
+    cfgAutoExcl = resolveConfig(
+        {
+            **baseCfg,
+            "peakParams": {"lengthScaleBP": 1200, "gammaMode": "auto", "gamma": 0.5, "budget": 0.05, "peakMode": None},
+        }
+    )
+    cfgAutoOnlyChr1 = resolveConfig(
+        {
+            **baseCfg,
+            "genomeParams": {"chromSizesFile": str(sizesFile), "useBlacklist": False, "chromosomes": ["chr1"], "excludeForNorm": ["chrX"]},
+            "peakParams": {"lengthScaleBP": 1200, "gammaMode": "auto", "gamma": 0.5, "budget": 0.05, "peakMode": None},
+        }
+    )
+    cacheBoth, _ = ROCCO_IMPL._build_chrom_cache(cfgAutoExcl)
+    cacheChr1Only, _ = ROCCO_IMPL._build_chrom_cache(cfgAutoOnlyChr1)
+    assert cacheBoth["chr1"]["gammaNullScale"] == pytest.approx(cacheChr1Only["chr1"]["gammaNullScale"], rel=0.0, abs=1e-12)
+
+    # sensitivity TSV gamma axis logs effective gamma (incorporating 100/intervalBP and auto null scaling)
+    resFixed = run_rocco(
+        {
+            **baseCfg,
+            "peakParams": {"lengthScaleBP": 1200, "gammaMode": "fixed", "gamma": 0.5, "budget": 0.05, "peakMode": None},
+            "outputParams": {"outputPrefix": str(tmp_path / "sens_gamma_fixed"), "writeSensitivity": True},
+        }
+    )
+    fixedRows = [
+        ln.split("\t")
+        for ln in Path(resFixed["sensitivityFile"]).read_text(encoding="utf-8").splitlines()[1:]
+        if ln.strip()
+    ]
+    gwFixedGamma = {r[2]: float(r[3]) for r in fixedRows if r[0] == "GENOME_WIDE" and r[1] == "gamma"}
+    assert gwFixedGamma["1x"] == pytest.approx(1.0, abs=1e-6)
+    assert gwFixedGamma["0.5x"] == pytest.approx(0.5, abs=1e-6)
+    assert gwFixedGamma["2x"] == pytest.approx(2.0, abs=1e-6)
+
+    resAuto = run_rocco(
+        {
+            **baseCfg,
+            "peakParams": {"lengthScaleBP": 1200, "gammaMode": "auto", "gamma": 0.5, "budget": 0.05, "peakMode": None},
+            "outputParams": {"outputPrefix": str(tmp_path / "sens_gamma_auto"), "writeSensitivity": True},
+        }
+    )
+    sensRows = [
+        ln.split("\t")
+        for ln in Path(resAuto["sensitivityFile"]).read_text(encoding="utf-8").splitlines()[1:]
+        if ln.strip()
+    ]
+    gwGammaRows = {r[2]: float(r[3]) for r in sensRows if r[0] == "GENOME_WIDE" and r[1] == "gamma"}
+    assert gwGammaRows["0.5x"] == pytest.approx(0.5 * gwGammaRows["1x"], abs=1e-5)
+    assert gwGammaRows["2x"] == pytest.approx(2.0 * gwGammaRows["1x"], abs=1e-5)
+    assert gwGammaRows["1x"] != pytest.approx(0.5, abs=1e-3)
+    assert gwGammaRows["1x"] != pytest.approx(1.0, abs=1e-3)
+
+    # probeSubView smoothed floor deficit matches standalone summarizeChromosomeNullScale when smoothBins > 1
+    rngP = np.random.default_rng(202612080)
+    nBins = 8_000
+    # baseline wave crosses baselineFloor so the floor clamp transitions across smoothBins > 1
+    waveVec = 0.6 + 1.4 * (0.5 + 0.5 * np.sin(2.0 * np.pi * np.arange(nBins) / 1600.0))
+    probeMat = rngP.poisson(waveVec[None, :], size=(4, nBins)).astype(np.float64) + rngP.uniform(0.0, 0.15, size=(4, nBins))
+    for st in range(200, nBins - 200, 500):
+        probeMat[:, st : st + 25] += rngP.poisson(10.0, size=(4, 25))
+    probeWins = (25_000, 100_000, 250_000)
+    primFloorSum = summarizeChromosomeNullScale(
+        probeMat,
+        stepBP=100,
+        scaleBP=20_000.0,
+        baselineWindowBP=25_000,
+        baselineFloor=1.5,
+        probeWindowsBP=probeWins,
+        probeMaxSubsample=50_000,
+    )
+    assert primFloorSum["smoothBins"] > 1
+    # primary probe window must match smoothedSubMat bit-for-bit on floored smoothed exceedances
+    primProbe = primFloorSum["probeSummaries"][25_000]
+    np.testing.assert_allclose(
+        primProbe["smoothedSubMat"],
+        primFloorSum["smoothedSubMat"],
+        rtol=0.0,
+        atol=1e-6,
+    )
+    # non-primary probe window budget matches direct standalone summary with baselineFloor
+    probeFloorBuds = ROCCO_INFERENCE.finalizeProbeWindowBudgets({"chr1": primFloorSum}, probeWins)
+    dirFloorSum = summarizeChromosomeNullScale(
+        probeMat,
+        stepBP=100,
+        scaleBP=20_000.0,
+        baselineWindowBP=100_000,
+        baselineFloor=1.5,
+    )
+    dirFloorBud = finalizeChromosomeBudgets({"chr1": dirFloorSum})["chr1"]
+    assert probeFloorBuds[100_000]["chr1"]["budgetFraction"] == pytest.approx(
+        dirFloorBud["budgetFraction"], abs=0.005
+    )
+
+
+@pytest.mark.correctness
+def test_tier0_gls_prior_df_shrinkage_ceiling_guards_small_se():
+    rng = np.random.default_rng(202612081)
+    n = 12_000
+    # extreme heavy-tailed locus variance where unconstrained varTheta / varR exceeds unity
+    thetaVec = np.exp(rng.normal(0.0, 2.2, size=n))
+    zMat = rng.normal(0.0, 0.5, size=(4, n)) * np.sqrt(thetaVec)[None, :]
+    # inject an exact concordant locus (zero sample dispersion across replicates)
+    zMat[:, 100] = 2.0
+
+    _, detDefault = ROCCO_INFERENCE._score_centered_wls_matrix(zMat, prior_df=10.0)
+    wMax4 = 3.0 / (3.0 + 2.0)
+    assert float(np.max(detDefault["shrinkage_weights"])) <= wMax4 + 1e-12
+    assert float(np.max(detDefault["shrinkage_weights"])) == pytest.approx(wMax4, abs=1e-6)
+    # concordant locus SE cannot collapse below sqrt((1 - wMax4) * priorVar / m)
+    minExpectedSe = np.sqrt((1.0 - wMax4) * float(detDefault["prior_variance"][100]) / 4.0)
+    assert float(detDefault["standard_error"][100]) >= minExpectedSe * 0.99
+
+    # smaller explicit prior_df (< 2) sets ceiling to (m - 1) / (m - 1 + prior_df)
+    _, detSmallDf = ROCCO_INFERENCE._score_centered_wls_matrix(zMat, prior_df=1.0)
+    wMaxSmall = 3.0 / (3.0 + 1.0)
+    assert float(np.max(detSmallDf["shrinkage_weights"])) <= wMaxSmall + 1e-12
+    assert float(np.max(detSmallDf["shrinkage_weights"])) == pytest.approx(wMaxSmall, abs=1e-6)
+
 
 
 

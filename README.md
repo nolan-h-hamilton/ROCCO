@@ -92,6 +92,9 @@ tuning burden should be low in typical use cases. But users can
 choose to override these if needed for problem-specific tuning. Some
 key parameters include:
 
+* `countingParams.intervalSizeBP` (default: `100`): size of counting bins in bp. Smaller
+values typically increase peak resolution, and larger values can reduce noisy calls (FPR).
+
 * `peakParams.budget` (default: `null`, domain: `(0, 1]`): bounds the proportion of the genome which can be covered by peaks, i.e., smaller budgets make ROCCO more selective. When left unset, budgets are data-derived for each chromosome automatically.
 
 * `peakParams.budgetMode` (default: `'proportional'`, domain: `'proportional'` or `'flat'`): controls how a manual `peakParams.budget` is applied across chromosomes. `'proportional'` rescales data-derived per-chromosome budgets so their genome-wide mean matches `budget`. `'flat'` applies a single scalar `budget` uniformly to every chromosome (requires `peakParams.budget` to be set). Note that `flat` will raise if `peakParams.budget` is not set.
@@ -101,7 +104,7 @@ key parameters include:
 * `peakParams.gamma` (default: `0.5`, domain: `[0, inf.)` or `'auto'`): controls peak resolution - smaller gammas yield finer, more numerous peaks. Setting `gamma: auto` scales the transition penalty automatically with an *experimental* weight on the data-derived null SD of scores (and bin size).
 
 
-* `peakParams.lengthScaleBP` (default: `null`, domain: positive integer in bp): overrides automatic feature length-scale estimation, controlling the local background window, smoothing, and correlation span for budget estimation and peak significance scoring.
+* `peakParams.lengthScaleBP` (default: `null`, domain: positive integer in bp): overrides automatic feature length-scale estimation, controlling the local background window, smoothing, and correlation span for budget estimation and peak significance scoring
 
 ### Diagnostics
 
@@ -119,11 +122,15 @@ to those obtained using the chosen/estimated parameters.
 
 #### Bulk ATAC-seq (`hg38`)
 
+Download four LCL atac-seq BAM files directly from ENCODE:
+
 ```shell
 for acc in ENCFF326QXM ENCFF447ZRG ENCFF462RHM ENCFF495DQP; do
   wget "https://www.encodeproject.org/files/${acc}/@@download/${acc}.bam"
 done
 ```
+
+Specify the input files in a YAML file named `demoAtac.yaml` in your working directory:
 
 ```yaml
 genomeParams:
@@ -135,6 +142,13 @@ inputParams:
     - ENCFF462RHM.bam
     - ENCFF495DQP.bam
 ```
+
+Run ROCCO
+
+```shell
+rocco --config demoAtac.yaml
+```
+
 
 
 ## Paper/Citation

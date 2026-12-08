@@ -347,7 +347,6 @@ cdef int _windowBPToTileCountC(
     Py_ssize_t numTiles,
     Py_ssize_t windowBP,
 ) noexcept nogil:
-    r"""Convert a resolved baseline window in bp to an odd tile-smoothing span."""
     cdef double tileBP = <double>tileBins * <double>stepBP
     cdef double rawTiles
     cdef int maxOddTiles, targetTiles
@@ -358,7 +357,6 @@ cdef int _windowBPToTileCountC(
         tileBP = 1.0
     maxOddTiles = <int>(numTiles if (numTiles & 1) == 1 else numTiles - 1)
     rawTiles = floor((<double>windowBP / tileBP) + 0.5)
-    # clamp in double precision before int cast to avoid overflow on huge baseline windows
     if rawTiles < 1.0:
         targetTiles = 1
     elif rawTiles >= <double>maxOddTiles:
@@ -393,6 +391,57 @@ cdef inline double _interpTileCenterC(
     leftTileIdx = <Py_ssize_t>floor(tilePos)
     tileFrac = tilePos - <double>leftTileIdx
     return tilesPtr[leftTileIdx] + tileFrac * (tilesPtr[leftTileIdx + 1] - tilesPtr[leftTileIdx])
+
+
+cdef void _fillFloorDeficitC(
+    const double *tilesPtr,
+    Py_ssize_t numTiles,
+    double invTileBins,
+    const unsigned char *validMaskPtr,
+    Py_ssize_t evalStart,
+    Py_ssize_t evalEnd,
+    double effBaselineFloor,
+    double *outDeficitPtr) noexcept nogil:
+    r"""Pack per-locus baseline floor deficits max(0, floor - b_u) over valid loci
+
+    This avoids redetrending and resmoothing the full row.
+    """
+    cdef Py_ssize_t validIdx = 0
+    cdef Py_ssize_t locusIdx
+    cdef double baseVal
+
+    for locusIdx in range(evalStart, evalEnd):
+        if validMaskPtr[locusIdx] != 0:
+            baseVal = _interpTileCenterC(tilesPtr, numTiles, invTileBins, locusIdx)
+            outDeficitPtr[validIdx] = effBaselineFloor - baseVal if baseVal < effBaselineFloor else 0.0
+            validIdx += 1
+
+
+cdef inline double _boxcarMeanAtC(
+    const double *valsPtr,
+    Py_ssize_t n,
+    Py_ssize_t centerIdx,
+    int leftRadius,
+    int rightRadius,
+    double invWidth,
+) noexcept nogil:
+    r"""Average values in a small window around ``centerIdx`` (clamped at array ends).
+
+    Lets strided and probe loci apply the same local smoothing as
+    ``_uniformFilter1dNearestC`` at one index without smoothing the whole row.
+    """
+    cdef double acc = 0.0
+    cdef int offset
+    cdef Py_ssize_t nbrIdx
+
+    for offset in range(-leftRadius, rightRadius + 1):
+        nbrIdx = centerIdx + offset
+        if nbrIdx < 0:
+            nbrIdx = 0
+        elif nbrIdx >= n:
+            nbrIdx = n - 1
+        acc += valsPtr[nbrIdx]
+    return acc * invWidth
 
 
 cdef int _tileMedianCenterRowC(
@@ -1226,12 +1275,10 @@ def summarizeDawidSkeneNullC(
     cdef double pMedianVal, pSLowVal, pSTrimVal, pTieFracVal
     cdef double invSampleCount, invActiveDof, welfordDelta, crossVarVal, deltaVal
     cdef double invTileBins = 1.0 / <double>tileBins
-    cdef double fallbackBaseline = 0.0, baseVal = 0.0, shiftVal = 0.0, shiftSum = 0.0
+    cdef double fallbackBaseline = 0.0, baseVal = 0.0, shiftVal = 0.0
     cdef int smoothLeftRadius = smoothBins >> 1
     cdef int smoothRightRadius = smoothBins - 1 - smoothLeftRadius
-    cdef int smoothOffset
     cdef double invSmoothBins = 1.0 / <double>smoothBins if smoothBins > 1 else 1.0
-    cdef Py_ssize_t nbrIdx
     cdef Py_ssize_t repPosCount, pRepPosCount
     cdef Py_ssize_t bStart, bEnd, bLen, bSubStart, bSubEnd, bSubLen, bPosCount
 
@@ -1271,12 +1318,10 @@ def summarizeDawidSkeneNullC(
 
             # cache per-locus baseline-floor deficit in free scratchView so smoothed shifts match pass 2
             if returnSubsampled != 0 and applyBaselineFloor != 0 and hasValidTiles != 0 and smoothBins > 1:
-                validIdx = 0
-                for locusIdx in range(evalStart, evalEnd):
-                    if validMaskU8View[locusIdx] != 0:
-                        baseVal = _interpTileCenterC(&smoothTilesView[0], numTiles, invTileBins, locusIdx)
-                        scratchView[validIdx] = effBaselineFloor - baseVal if baseVal < effBaselineFloor else 0.0
-                        validIdx += 1
+                _fillFloorDeficitC(
+                    &smoothTilesView[0], numTiles, invTileBins, &validMaskU8View[0],
+                    evalStart, evalEnd, effBaselineFloor, &scratchView[0],
+                )
 
             # online mean and variance recurrence keeps unfloored null scales while flooring only cached exceedances
             invSampleCount = 1.0 / <double>(activePos + 1)
@@ -1289,15 +1334,10 @@ def summarizeDawidSkeneNullC(
                         if hasValidTiles == 0:
                             shiftVal = effBaselineFloor - fallbackBaseline if fallbackBaseline < effBaselineFloor else 0.0
                         elif smoothBins > 1:
-                            shiftSum = 0.0
-                            for smoothOffset in range(-smoothLeftRadius, smoothRightRadius + 1):
-                                nbrIdx = validIdx + smoothOffset
-                                if nbrIdx < 0:
-                                    nbrIdx = 0
-                                elif nbrIdx >= numEvalValid:
-                                    nbrIdx = numEvalValid - 1
-                                shiftSum += scratchView[nbrIdx]
-                            shiftVal = shiftSum * invSmoothBins
+                            shiftVal = _boxcarMeanAtC(
+                                &scratchView[0], numEvalValid, validIdx,
+                                smoothLeftRadius, smoothRightRadius, invSmoothBins,
+                            )
                         else:
                             baseVal = _interpTileCenterC(
                                 &smoothTilesView[0],
@@ -1377,12 +1417,22 @@ def summarizeDawidSkeneNullC(
                 for probeIdx in range(numProbes):
                     probeTileWin = probeTileWinsView[probeIdx]
                     if hasValidTiles == 0 or probeTileWin == smoothTileWindow:
+                        if applyBaselineFloor != 0 and hasValidTiles != 0 and smoothBins > 1:
+                            _fillFloorDeficitC(
+                                &smoothTilesView[0], numTiles, invTileBins, &validMaskU8View[0],
+                                evalStart, evalEnd, effBaselineFloor, &scratchView[0],
+                            )
                         for probePos in range(numProbeSubLoci):
                             curVal = rowView[<Py_ssize_t>probeValidPosView[probePos]]
                             probeRowTmpView[probePos] = curVal
                             if applyBaselineFloor != 0:
                                 if hasValidTiles == 0:
-                                    baseVal = fallbackBaseline
+                                    shiftVal = effBaselineFloor - fallbackBaseline if fallbackBaseline < effBaselineFloor else 0.0
+                                elif smoothBins > 1:
+                                    shiftVal = _boxcarMeanAtC(
+                                        &scratchView[0], numEvalValid, <Py_ssize_t>probeValidPosView[probePos],
+                                        smoothLeftRadius, smoothRightRadius, invSmoothBins,
+                                    )
                                 else:
                                     baseVal = _interpTileCenterC(
                                         &smoothTilesView[0],
@@ -1390,7 +1440,7 @@ def summarizeDawidSkeneNullC(
                                         invTileBins,
                                         <Py_ssize_t>probeLocusIdxView[probePos],
                                     )
-                                shiftVal = effBaselineFloor - baseVal if baseVal < effBaselineFloor else 0.0
+                                    shiftVal = effBaselineFloor - baseVal if baseVal < effBaselineFloor else 0.0
                                 probeSubView[probeIdx, activePos, probePos] = <float>(curVal - shiftVal)
                             else:
                                 probeSubView[probeIdx, activePos, probePos] = <float>curVal
@@ -1413,6 +1463,11 @@ def summarizeDawidSkeneNullC(
                                 probeSmoothTilesView[tileIdx] = interpTilesView[tileIdx]
                         for tileIdx in range(numTiles):
                             probeDeltaTilesView[tileIdx] = smoothTilesView[tileIdx] - probeSmoothTilesView[tileIdx]
+                        if applyBaselineFloor != 0 and smoothBins > 1:
+                            _fillFloorDeficitC(
+                                &probeSmoothTilesView[0], numTiles, invTileBins, &validMaskU8View[0],
+                                evalStart, evalEnd, effBaselineFloor, &scratchView[0],
+                            )
                         for probePos in range(numProbeSubLoci):
                             deltaVal = _interpTileCenterC(
                                 &probeDeltaTilesView[0],
@@ -1423,13 +1478,19 @@ def summarizeDawidSkeneNullC(
                             curVal = rowView[<Py_ssize_t>probeValidPosView[probePos]] + deltaVal
                             probeRowTmpView[probePos] = curVal
                             if applyBaselineFloor != 0:
-                                baseVal = _interpTileCenterC(
-                                    &probeSmoothTilesView[0],
-                                    numTiles,
-                                    invTileBins,
-                                    <Py_ssize_t>probeLocusIdxView[probePos],
-                                )
-                                shiftVal = effBaselineFloor - baseVal if baseVal < effBaselineFloor else 0.0
+                                if smoothBins > 1:
+                                    shiftVal = _boxcarMeanAtC(
+                                        &scratchView[0], numEvalValid, <Py_ssize_t>probeValidPosView[probePos],
+                                        smoothLeftRadius, smoothRightRadius, invSmoothBins,
+                                    )
+                                else:
+                                    baseVal = _interpTileCenterC(
+                                        &probeSmoothTilesView[0],
+                                        numTiles,
+                                        invTileBins,
+                                        <Py_ssize_t>probeLocusIdxView[probePos],
+                                    )
+                                    shiftVal = effBaselineFloor - baseVal if baseVal < effBaselineFloor else 0.0
                                 probeSubView[probeIdx, activePos, probePos] = <float>(curVal - shiftVal)
                             else:
                                 probeSubView[probeIdx, activePos, probePos] = <float>curVal

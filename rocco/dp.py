@@ -163,6 +163,20 @@ def solve_chrom_exact(
         selection_penalty_ = checkFloat(selection_penalty, "selection_penalty")
         budget_mode = "manual_selection_penalty"
 
+    if scores_.size == 0:
+        empty_solution = np.zeros(0, dtype=np.uint8)
+        if not return_details:
+            return empty_solution, 0.0
+        empty_details = {
+            "penalized_objective": 0.0,
+            "selected_count": 0,
+            "selected_fraction": 0.0,
+            "selection_penalty": float(selection_penalty_),
+            "budget_mode": budget_mode,
+            "soft_budget_penalty": float(selection_penalty_),
+        }
+        return empty_solution, 0.0, empty_details
+
     solution, penalized_objective, selected_count = solve_penalized_chain(
         scores_,
         switch_costs,

@@ -379,6 +379,7 @@ cdef void _disjointPairShrinkageC(
     cdef Py_ssize_t t, idx
     cdef double xVal, frac, logV, vVal, diff, qVal, eqVal, rDiff
     cdef double za, zb, denom, dabC, sTot, sqSum, rowSq, dof, varR, varTheta, nDisj, wVal
+    cdef double d0Floor, wMax
 
     if mAct < 4:
         wVal = <double>(mAct - 1) / (<double>(mAct - 1) + (fallbackDf if fallbackDf > 1.0e-6 else 1.0e-6))
@@ -481,6 +482,9 @@ cdef void _disjointPairShrinkageC(
             rowSq += rowSumVec[a] * rowSumVec[a]
         covSumVec[s] += (sTot * sTot) - rowSq + sqSum
 
+    d0Floor = 2.0 if fallbackDf >= 2.0 else (fallbackDf if fallbackDf > 1.0e-6 else 1.0e-6)
+    wMax = <double>(mAct - 1) / (<double>(mAct - 1) + d0Floor)
+
     for s in range(k):
         wStrataVec[s] = 0.0
         if countsVec[s] >= 32.0:
@@ -490,7 +494,8 @@ cdef void _disjointPairShrinkageC(
                 varTheta = covSumVec[s] / (2.0 * dof * nDisj)
                 if varTheta > 0.0:
                     wVal = varTheta / varR
-                    wStrataVec[s] = 1.0 if wVal > 1.0 else wVal
+                    # enforce minimum prior df so concordant bins cannot collapse SE
+                    wStrataVec[s] = wMax if wVal > wMax else wVal
 
 
 cdef void _fusedGlsScorePassC(
@@ -753,8 +758,9 @@ def scoreCenteredGls(
 
     Estimates replicate variance scales gamma_j (prod = 1) by leverage-corrected
     quasi-REML, fits intensity-stratified sample variance trends v_{j,i}, applies
-    exact distribution-free disjoint-pair shrinkage w_s (falling back to priorDf
-    for m < 4), and evaluates unit-stabilized GLS scores (mu - minEffect) / (se + 1) - lowerBoundZ.
+    distribution-free disjoint-pair shrinkage w_s capped by a minimum prior-df
+    ceiling (falling back to priorDf for m < 4), and evaluates unit-stabilized
+    GLS scores (mu - minEffect) / (se + 1) - lowerBoundZ.
     Also returns background per-replicate variance at x = 0 and lag residual autocorrelations.
     """
     zMat = checkContig2dF64C(

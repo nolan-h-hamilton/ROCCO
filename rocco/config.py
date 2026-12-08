@@ -1569,25 +1569,29 @@ def _parsePeakConfig(
     selectionPenalty = (
         None
         if rawSelectionPenalty is None
-        else checkFloat(rawSelectionPenalty, "peakParams.selectionPenalty")
+        else checkFloat(
+            rawSelectionPenalty,
+            "peakParams.selectionPenalty",
+            minVal=0.0,
+        )
     )
     scoreLowerBoundZ = checkFloat(
         _cfgGet(configMap, "peakParams.scoreLowerBoundZ", 0.5),
         "peakParams.scoreLowerBoundZ",
         minVal=0.0,
     )
-    hasBroadLowerBound = _cfgHas(configMap, "peakParams.broadScoreLowerBoundZ")
+    rawBroadLowerBoundZ = _cfgGet(
+        configMap, "peakParams.broadScoreLowerBoundZ", None
+    )
     defaultBroadLowerBoundZ = min(0.25, float(scoreLowerBoundZ))
-    broadScoreLowerBoundZ = checkFloat(
-        _cfgGet(
-            configMap,
+    broadScoreLowerBoundZ = (
+        defaultBroadLowerBoundZ
+        if rawBroadLowerBoundZ is None
+        else checkFloat(
+            rawBroadLowerBoundZ,
             "peakParams.broadScoreLowerBoundZ",
-            defaultBroadLowerBoundZ,
+            minVal=0.0,
         )
-        if hasBroadLowerBound
-        else defaultBroadLowerBoundZ,
-        "peakParams.broadScoreLowerBoundZ",
-        minVal=0.0,
     )
     scorePriorDF = checkFloat(
         _cfgGet(configMap, "peakParams.scorePriorDF", 10.0),
