@@ -128,8 +128,6 @@ _configOverrideKeys: frozenset[str] = (
             "peakParams.gamma",
             "peakParams.gammaMode",
             "peakParams.selectionPenalty",
-            "peakParams.scoreLowerBoundZ",
-            "peakParams.broadScoreLowerBoundZ",
             "peakParams.scorePriorDF",
             "peakParams.scoreMinEffect",
             "peakParams.minLengthBP",
@@ -259,8 +257,6 @@ class PeakConfig:
     gamma: float
     gammaMode: str
     selectionPenalty: float | None
-    scoreLowerBoundZ: float
-    broadScoreLowerBoundZ: float
     scorePriorDF: float
     scoreMinEffect: float | None
     minLengthBP: int | None
@@ -1575,24 +1571,6 @@ def _parsePeakConfig(
             minVal=0.0,
         )
     )
-    scoreLowerBoundZ = checkFloat(
-        _cfgGet(configMap, "peakParams.scoreLowerBoundZ", 0.5),
-        "peakParams.scoreLowerBoundZ",
-        minVal=0.0,
-    )
-    rawBroadLowerBoundZ = _cfgGet(
-        configMap, "peakParams.broadScoreLowerBoundZ", None
-    )
-    defaultBroadLowerBoundZ = min(0.25, float(scoreLowerBoundZ))
-    broadScoreLowerBoundZ = (
-        defaultBroadLowerBoundZ
-        if rawBroadLowerBoundZ is None
-        else checkFloat(
-            rawBroadLowerBoundZ,
-            "peakParams.broadScoreLowerBoundZ",
-            minVal=0.0,
-        )
-    )
     scorePriorDF = checkFloat(
         _cfgGet(configMap, "peakParams.scorePriorDF", 10.0),
         "peakParams.scorePriorDF",
@@ -1627,12 +1605,6 @@ def _parsePeakConfig(
         allowNone=True,
     )
     if peakMode in {"broad", "both"}:
-        checkOrderedBounds(
-            broadScoreLowerBoundZ,
-            scoreLowerBoundZ,
-            "peakParams.broadScoreLowerBoundZ",
-            "peakParams.scoreLowerBoundZ",
-        )
         if scoreMinEffect is not None:
             raise ValueError("Broad peak mode requires z-score optimization (`scoreMinEffect: null`)")
 
@@ -1707,8 +1679,6 @@ def _parsePeakConfig(
         gamma=gamma,
         gammaMode=gammaMode,
         selectionPenalty=selectionPenalty,
-        scoreLowerBoundZ=scoreLowerBoundZ,
-        broadScoreLowerBoundZ=broadScoreLowerBoundZ,
         scorePriorDF=scorePriorDF,
         scoreMinEffect=scoreMinEffect,
         minLengthBP=minLengthBP,

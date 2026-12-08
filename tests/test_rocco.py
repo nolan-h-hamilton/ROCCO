@@ -271,7 +271,6 @@ def test_score_loci_wls_log_scales_input():
     scores, details = score_loci_wls(
         np.array([[1.0, 3.0, 15.0]]),
         interval_bp=50,
-        lower_bound_z=0.5,
         return_details=True,
     )
     assert details["input_scale"] == "log2p1"
@@ -281,7 +280,7 @@ def test_score_loci_wls_log_scales_input():
     assert details["centeringWindowBins"] == 3
     expectedZ = details["mean"] / (details["standard_error"] + 1.0)
     assert np.allclose(details["z_scores"], expectedZ)
-    assert np.allclose(scores, expectedZ - 0.5)
+    assert np.allclose(scores, expectedZ)
 
 
 @pytest.mark.correctness
@@ -289,16 +288,13 @@ def test_score_loci_wls_explicit_min_effect_shrinks_standardized_score():
     scores, details = score_loci_wls(
         np.array([[1.0, 3.0, 15.0]]),
         interval_bp=50,
-        lower_bound_z=0.5,
         min_effect=0.5,
         return_details=True,
     )
     assert np.isclose(details["min_effect"], 0.5)
     expectedZ = (details["mean"] - 0.5) / (details["standard_error"] + 1.0)
     assert np.allclose(details["z_scores"], expectedZ)
-    assert np.allclose(scores, expectedZ - 0.5)
-    broadScores = details["z_scores"] - 0.25
-    assert np.all(broadScores >= scores)
+    assert np.allclose(scores, expectedZ)
 
 
 @pytest.mark.correctness
@@ -315,10 +311,7 @@ def test_gls_quasi_reml_downweights_noisy_and_dead_replicates():
         [signalVec + rng.normal(0.0, 0.25, size=n) for _ in range(3)]
         + [signalVec + rng.normal(0.0, 1.5, size=n)]
     )
-    _, noisyDetails = ROCCO_INFERENCE._score_centered_wls_matrix(
-        noisyMat,
-        lower_bound_z=0.5,
-    )
+    _, noisyDetails = ROCCO_INFERENCE._score_centered_wls_matrix(noisyMat)
     assert not np.any(noisyDetails["dead_replicates"])
     assert noisyDetails["sample_weights"][3] < 0.05
     assert np.mean(noisyDetails["sample_weights"][:3]) > 0.30
@@ -329,10 +322,7 @@ def test_gls_quasi_reml_downweights_noisy_and_dead_replicates():
         [signalVec + rng.normal(0.0, 0.25, size=n) for _ in range(3)]
         + [np.zeros(n, dtype=np.float64)]
     )
-    _, deadDetails = ROCCO_INFERENCE._score_centered_wls_matrix(
-        deadMat,
-        lower_bound_z=0.5,
-    )
+    _, deadDetails = ROCCO_INFERENCE._score_centered_wls_matrix(deadMat)
     assert bool(deadDetails["dead_replicates"][3])
     assert deadDetails["sample_weights"][3] == 0.0
     assert abs(float(np.mean(deadDetails["mean"][peakMask])) - 4.0) < 0.15
@@ -356,12 +346,12 @@ def test_gls_disjoint_pair_shrinkage_concordance_se_and_tied_matrix():
     n = 12000
     baseVec = rng.normal(0.0, 0.2, size=n)
     homMat = baseVec[None, :] + rng.normal(0.0, 0.5, size=(6, n))
-    _, homDetails = ROCCO_INFERENCE._score_centered_wls_matrix(homMat, lower_bound_z=0.5)
+    _, homDetails = ROCCO_INFERENCE._score_centered_wls_matrix(homMat)
     assert float(np.mean(homDetails["shrinkage_weights"])) < 0.10
 
     thetaVec = np.exp(rng.normal(0.0, 0.9, size=n))
     hetMat = baseVec[None, :] + rng.normal(0.0, 0.5, size=(6, n)) * np.sqrt(thetaVec)[None, :]
-    _, hetDetails = ROCCO_INFERENCE._score_centered_wls_matrix(hetMat, lower_bound_z=0.5)
+    _, hetDetails = ROCCO_INFERENCE._score_centered_wls_matrix(hetMat)
     assert float(np.mean(hetDetails["shrinkage_weights"])) > 0.35
 
     # discordant locus (+6,+6,0,0) must have larger SE and lower score than concordant (+3,+3,+3,+3)
@@ -370,25 +360,21 @@ def test_gls_disjoint_pair_shrinkage_concordance_se_and_tied_matrix():
     discMat[:, 1000:1010] = 3.0
     discMat[:2, 1100:1110] = 6.0
     discMat[2:, 1100:1110] = 0.0
-    discScores, discDetails = ROCCO_INFERENCE._score_centered_wls_matrix(
-        discMat,
-        lower_bound_z=0.5,
-    )
+    discScores, discDetails = ROCCO_INFERENCE._score_centered_wls_matrix(discMat)
     assert discDetails["standard_error"][1105] > discDetails["standard_error"][1005] * 3.0
     assert discScores[1005] > discScores[1105]
 
-    # tied all-zero large matrix stays finite with positive SE and exact z relation
+    # tied all-zero large matrix stays finite with positive SE and zero-centered scores
     tiedMat = np.zeros((3, 250000), dtype=np.float64)
     tiedScores, tiedDetails = ROCCO_INFERENCE._score_centered_wls_matrix(
         tiedMat,
-        lower_bound_z=0.5,
         prior_df=10.0,
     )
     assert tiedScores.shape == (250000,)
     assert np.allclose(tiedDetails["mean"], 0.0)
     assert np.all(tiedDetails["standard_error"] > 0.0)
     assert np.allclose(tiedDetails["z_scores"], 0.0)
-    assert np.allclose(tiedScores, -0.5)
+    assert np.allclose(tiedScores, 0.0)
 
 
 @pytest.mark.correctness
@@ -1548,7 +1534,7 @@ def test_broad_parent_merging_uses_working_span_and_masks_blacklist(monkeypatch)
         "chr1": {
             "solution": np.array([1, 0, 0, 0, 0, 0, 1, 0], dtype=np.uint8),
             "intervals": intervals,
-            "zScores": np.ones(8),
+            "scores": np.ones(8),
             "blacklistMask": np.array(
                 [False, False, True, False, False, False, False, False], dtype=bool
             ),
@@ -1562,7 +1548,6 @@ def test_broad_parent_merging_uses_working_span_and_masks_blacklist(monkeypatch)
         chrom_cache_bl,
         {"chr1": {"resolvedBudgetFraction": 0.05}},
         {
-            "broadScoreLowerBoundZ": 0.25,
             "broadMaxGapBP": None,
             "broadMinPeakBP": 1,
         },
@@ -1578,7 +1563,7 @@ def test_broad_parent_merging_uses_working_span_and_masks_blacklist(monkeypatch)
         "chr1": {
             "solution": np.array([1, 0, 0, 0, 0, 0, 1, 0], dtype=np.uint8),
             "intervals": intervals,
-            "zScores": np.array([2.0, 1.5, -0.5, -0.4, -0.4, -0.5, 2.0, 1.5]),
+            "scores": np.array([2.0, 1.5, -0.5, -0.4, -0.4, -0.5, 2.0, 1.5]),
             "gamma": 1.0,
             "intervalBP": 50,
             "solveMetadata": {"selectionPenalty": 1.0},
@@ -1588,7 +1573,7 @@ def test_broad_parent_merging_uses_working_span_and_masks_blacklist(monkeypatch)
     records_neg, _ = ROCCO_IMPL._build_broad_parent_records(
         chrom_cache_neg,
         {"chr1": {"resolvedBudgetFraction": 0.05}},
-        {"broadScoreLowerBoundZ": 0.25, "broadMaxGapBP": None, "broadMinPeakBP": 1},
+        {"broadMaxGapBP": None, "broadMinPeakBP": 1},
     )
     assert records_neg == [("chr1", 0, 100), ("chr1", 300, 400)]
 
@@ -1596,7 +1581,7 @@ def test_broad_parent_merging_uses_working_span_and_masks_blacklist(monkeypatch)
         "chr1": {
             "solution": np.array([1, 0, 0, 0, 0, 0, 1, 0], dtype=np.uint8),
             "intervals": intervals,
-            "zScores": np.array([2.0, 1.5, 0.5, 0.4, 0.4, 0.5, 2.0, 1.5]),
+            "scores": np.array([2.0, 1.5, 0.5, 0.4, 0.4, 0.5, 2.0, 1.5]),
             "gamma": 1.0,
             "intervalBP": 50,
             "solveMetadata": {"selectionPenalty": 1.0},
@@ -1606,7 +1591,7 @@ def test_broad_parent_merging_uses_working_span_and_masks_blacklist(monkeypatch)
     records_pos, block_map_pos = ROCCO_IMPL._build_broad_parent_records(
         chrom_cache_pos,
         {"chr1": {"resolvedBudgetFraction": 0.05}},
-        {"broadScoreLowerBoundZ": 0.25, "broadMaxGapBP": None, "broadMinPeakBP": 1},
+        {"broadMaxGapBP": None, "broadMinPeakBP": 1},
     )
     assert records_pos == [("chr1", 0, 400)]
     assert block_map_pos[("chr1", 0, 400)] == [(0, 50), (300, 350)]
@@ -1632,7 +1617,7 @@ def test_broad_parent_merging_uses_working_span_and_masks_blacklist(monkeypatch)
         "chr1": {
             "solution": np.array([1, 0, 0, 0, 0, 0, 0, 0, 1, 0], dtype=np.uint8),
             "intervals": wide_intervals,
-            "zScores": np.full(10, 1.0),
+            "scores": np.full(10, 1.0),
             "gamma": 1.0,
             "intervalBP": 1000,
             "solveMetadata": {"selectionPenalty": 0.0},
@@ -1642,7 +1627,7 @@ def test_broad_parent_merging_uses_working_span_and_masks_blacklist(monkeypatch)
     records_cap, _ = ROCCO_IMPL._build_broad_parent_records(
         chrom_cache_cap,
         {"chr1": {"resolvedBudgetFraction": 0.05}},
-        {"broadScoreLowerBoundZ": 0.25, "broadMaxGapBP": None, "broadMinPeakBP": 1},
+        {"broadMaxGapBP": None, "broadMinPeakBP": 1},
     )
     assert records_cap == [("chr1", 0, 2000), ("chr1", 8000, 10000)]
 
@@ -4892,9 +4877,9 @@ def test_baseline_floor_desert_suppression_and_pipeline_wiring(tmp_path, monkeyp
     bumpMask = np.zeros(nBins, dtype=bool)
     for start in range(100, 2800, 40):
         bumpMask[start : start + 8] = True
-    # floor suppresses zero-cliff desert bumps while leaving open-chromatin centering unchanged
-    assert float(np.median(scUnfl[bumpMask])) > 0.25
-    assert float(np.median(scFloor[bumpMask])) < 0.0
+    # floor collapses zero-cliff desert bumps near zero while leaving open-chromatin centering unchanged
+    assert float(np.median(scUnfl[bumpMask])) > 0.75
+    assert float(np.median(scFloor[bumpMask])) < 0.10
     assert np.allclose(
         detFloor["centered_matrix"][:, 3300:5700],
         detUnfl["centered_matrix"][:, 3300:5700],
@@ -5206,7 +5191,7 @@ def test_uncached_chrom_single_pass_parity_and_concise_info_logging(tmp_path, ca
         "chr1": {
             "intervals": np.arange(0, 600, 100, dtype=np.int64),
             "solution": np.array([1, 1, 1, 1, 1, 0], dtype=np.uint8),
-            "zScores": np.array([2.0, 2.0, -5.0, 2.0, 2.0, -5.0], dtype=np.float64),
+            "scores": np.array([2.0, 2.0, -5.0, 2.0, 2.0, -5.0], dtype=np.float64),
             "gamma": 0.1,
             "intervalBP": 100,
             "endBP": 600,
@@ -5217,7 +5202,7 @@ def test_uncached_chrom_single_pass_parity_and_concise_info_logging(tmp_path, ca
     bridgeRecs, bridgeBlocks = ROCCO_IMPL._build_broad_parent_records(
         chromCacheBridge,
         {"chr1": {"resolvedBudgetFraction": 0.5}},
-        {"broadScoreLowerBoundZ": 0.25, "broadMaxGapBP": 50, "broadMinPeakBP": 100},
+        {"broadMaxGapBP": 50, "broadMinPeakBP": 100},
     )
     assert bridgeRecs == [("chr1", 0, 200), ("chr1", 300, 500)]
     assert bridgeBlocks[("chr1", 0, 200)] == [(0, 200)]
@@ -5380,16 +5365,6 @@ def test_tier0_hygiene_config_dp_pooling_minlength_sensitivity_and_probes(tmp_pa
         "outputParams": {"outputPrefix": str(tmp_path / "hyg_out")},
     }
 
-    # explicit broadScoreLowerBoundZ null resolves to min(quarter, scoreLowerBoundZ) instead of raising
-    cfgNullLo = resolveConfig(
-        {**baseCfg, "peakParams": {**baseCfg["peakParams"], "scoreLowerBoundZ": 0.15, "broadScoreLowerBoundZ": None}}
-    )
-    assert cfgNullLo.peakParams.broadScoreLowerBoundZ == pytest.approx(0.15)
-    cfgNullHi = resolveConfig(
-        {**baseCfg, "peakParams": {**baseCfg["peakParams"], "scoreLowerBoundZ": 0.6, "broadScoreLowerBoundZ": None}}
-    )
-    assert cfgNullHi.peakParams.broadScoreLowerBoundZ == pytest.approx(0.25)
-
     # negative peakParams selectionPenalty is rejected
     with pytest.raises(ValueError, match="selectionPenalty"):
         resolveConfig({**baseCfg, "peakParams": {**baseCfg["peakParams"], "selectionPenalty": -0.1}})
@@ -5447,7 +5422,7 @@ def test_tier0_hygiene_config_dp_pooling_minlength_sensitivity_and_probes(tmp_pa
             "endBP": 1000,
             "intervalBP": 100,
             "solution": solVec,
-            "zScores": zVec,
+            "scores": zVec,
             "blacklistMask": np.zeros(10, dtype=bool),
             "gamma": 0.1,
             "solveMetadata": {"selectionPenalty": -0.4},
@@ -5457,7 +5432,7 @@ def test_tier0_hygiene_config_dp_pooling_minlength_sensitivity_and_probes(tmp_pa
     recs, bmap = ROCCO_IMPL._build_broad_parent_records(
         broadCache,
         {"chr1": {"resolvedBudgetFraction": 0.2}},
-        {"broadScoreLowerBoundZ": 0.25, "broadMaxGapBP": 100, "broadMinPeakBP": 100, "minLengthBP": 300},
+        {"broadMaxGapBP": 100, "broadMinPeakBP": 100, "minLengthBP": 300},
     )
     assert capturedWeakPens == [-0.4]
     assert recs == [("chr1", 500, 1000)]
@@ -5583,6 +5558,168 @@ def test_tier0_gls_prior_df_shrinkage_ceiling_guards_small_se():
     wMaxSmall = 3.0 / (3.0 + 1.0)
     assert float(np.max(detSmallDf["shrinkage_weights"])) <= wMaxSmall + 1e-12
     assert float(np.max(detSmallDf["shrinkage_weights"])) == pytest.approx(wMaxSmall, abs=1e-6)
+
+
+@pytest.mark.correctness
+def test_zero_centered_scores_ds_null_gate_and_broad_gap_cutoff(tmp_path):
+    # zero-centered GLS preserves weak-enrichment peaks (0 < Z < 1/2) and aliases z_scores without copying
+    rng = np.random.default_rng(20261209)
+    nBins, stepBP = 4000, 100
+    bgMat = rng.normal(3.0, 0.25, size=(4, nBins))
+    peakMaskVec = np.zeros(nBins, dtype=bool)
+    for start in range(250, 3750, 350):
+        peakMaskVec[start : start + 15] = True
+        bgMat[:, start : start + 15] += 1.2 + rng.normal(0.0, 0.15, size=(4, 15))
+    scoresVec, details = score_loci_wls(
+        np.maximum(bgMat, 0.0),
+        interval_bp=stepBP,
+        baseline_window_bp=30_000,
+        return_details=True,
+    )
+    assert np.shares_memory(scoresVec, details["z_scores"])
+    assert np.array_equal(scoresVec, details["z_scores"])
+    assert abs(float(np.median(scoresVec[~peakMaskVec]))) < 0.05
+    peakMedZ = float(np.median(scoresVec[peakMaskVec]))
+    assert 0.20 < peakMedZ < 0.50
+    solVec, _ = solve_chrom_exact(scoresVec, budget=0.05, gamma=0.5)
+    tp = int(np.count_nonzero((solVec > 0) & peakMaskVec))
+    fp = int(np.count_nonzero((solVec > 0) & ~peakMaskVec))
+    assert tp / int(np.count_nonzero(peakMaskVec)) > 0.80
+    assert tp / max(tp + fp, 1) > 0.90
+
+    # zero-signal Dawid-Skene gate zeroes auto-budget contigs with median(thresholdBudgets) <= 0
+    nullChromBud = {"resolvedBudgetFraction": 0.005, "thresholdBudgets": [0.0, 0.0, 0.01]}
+    activeChromBud = {"resolvedBudgetFraction": 0.03, "thresholdBudgets": [0.0, 0.02, 0.04]}
+    assert ROCCO_IMPL._effectiveSolveBudget(nullChromBud, explicitBudget=None) == 0.0
+    assert ROCCO_IMPL._effectiveSolveBudget(nullChromBud, explicitBudget=0.05) == pytest.approx(0.005)
+    assert ROCCO_IMPL._effectiveSolveBudget(activeChromBud, explicitBudget=None) == pytest.approx(0.03)
+
+    # broad gap-merge threshold scales with half of weakPenalty on zero-centered scores
+    intervalsVec = np.arange(0, 2000, 100, dtype=np.int64)
+    strongSolVec = np.zeros(20, dtype=np.uint8)
+    strongSolVec[2:5] = 1
+    strongSolVec[8:11] = 1
+    baseBroadScoresVec = np.zeros(20, dtype=np.float64)
+    baseBroadScoresVec[2:5] = 2.5
+    baseBroadScoresVec[8:11] = 2.5
+    peakCfg = {"broadMaxGapBP": 1000, "broadMinPeakBP": 200}
+
+    hiGapScoresVec = baseBroadScoresVec.copy()
+    hiGapScoresVec[5:8] = 0.32
+    loGapScoresVec = baseBroadScoresVec.copy()
+    loGapScoresVec[5:8] = 0.12
+
+    def _runBroad(scVec: np.ndarray):
+        cache = {
+            "chr1": {
+                "scores": scVec,
+                "intervals": intervalsVec,
+                "endBP": 2000,
+                "intervalBP": 100,
+                "gamma": 0.5,
+                "solution": strongSolVec.copy(),
+                "solveMetadata": {"selectionPenalty": 1.0},
+            }
+        }
+        return ROCCO_IMPL._build_broad_parent_records(
+            cache, {"chr1": {"resolvedBudgetFraction": 0.05}}, peakCfg
+        )
+
+    hiParents, hiBlocks = _runBroad(hiGapScoresVec)
+    loParents, loBlocks = _runBroad(loGapScoresVec)
+    assert len(hiParents) == 1 and len(hiBlocks[hiParents[0]]) == 2
+    assert len(loParents) == 2 and all(len(loBlocks[p]) == 1 for p in loParents)
+
+    # end-to-end two-contig BAM run gates chrNull to zero calls and preserves unit default Jaccard
+    chromSizes = {"chrActive": 200_000, "chrNull": 200_000}
+    sizesPath = tmp_path / "two_contig.sizes"
+    sizesPath.write_text(
+        "\n".join(f"{c}\t{n}" for c, n in chromSizes.items()) + "\n",
+        encoding="utf-8",
+    )
+    bamPaths: list[str] = []
+    for rep in range(3):
+        repRng = np.random.default_rng(202612090 + rep)
+        activeReads: list[tuple[int, bool, int, str | None]] = []
+        nullReads: list[tuple[int, bool, int, str | None]] = []
+        for pos in repRng.integers(0, 199_900, size=2400):
+            activeReads.append((int(pos), bool(repRng.integers(0, 2)), 60, None))
+        for pos in repRng.integers(0, 199_900, size=2400):
+            nullReads.append((int(pos), bool(repRng.integers(0, 2)), 60, None))
+        for pStart in range(10_000, 190_000, 15_000):
+            for _ in range(70):
+                pos = int(repRng.integers(pStart, pStart + 500))
+                activeReads.append((pos, bool(repRng.integers(0, 2)), 60, None))
+            for _ in range(70):
+                pos = int(repRng.integers(pStart + 800, pStart + 1300))
+                activeReads.append((pos, bool(repRng.integers(0, 2)), 60, None))
+            for _ in range(45):
+                pos = int(repRng.integers(pStart, pStart + 1300))
+                activeReads.append((pos, bool(repRng.integers(0, 2)), 60, None))
+        bamPath = tmp_path / f"rep{rep}.bam"
+        _write_single_end_bam(
+            bamPath,
+            chromSizes,
+            {"chrActive": activeReads, "chrNull": nullReads},
+        )
+        bamPaths.append(str(bamPath))
+
+    outPrefix = tmp_path / "zero_centered_e2e"
+    res = run_rocco(
+        {
+            "genomeParams": {
+                "chromSizesFile": str(sizesPath),
+                "useBlacklist": False,
+                "excludeForNorm": [],
+            },
+            "inputParams": {"bamFiles": bamPaths},
+            "countingParams": {
+                "intervalSizeBP": 100,
+                "normMethod": "RPGC",
+                "threads": 1,
+            },
+            "peakParams": {"lengthScaleBP": 1200, "peakMode": "both"},
+            "outputParams": {
+                "outputPrefix": str(outPrefix),
+                "writeSensitivity": True,
+            },
+        }
+    )
+    bedRows = [
+        ln.split("\t")
+        for ln in Path(res["outputFile"]).read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    activeBed = [r for r in bedRows if r[0] == "chrActive"]
+    nullBed = [r for r in bedRows if r[0] == "chrNull"]
+    assert len(activeBed) >= 8
+    assert len(nullBed) == 0
+
+    gpRows = [
+        ln.split("\t")
+        for ln in Path(res["gappedPeakFile"]).read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert len([r for r in gpRows if r[0] == "chrActive"]) >= 1
+    assert len([r for r in gpRows if r[0] == "chrNull"]) == 0
+    for r in gpRows:
+        pStart, pEnd = int(r[1]), int(r[2])
+        nBlk = int(r[9])
+        blkSizes = [int(x) for x in r[10].rstrip(",").split(",") if x]
+        blkStarts = [int(x) for x in r[11].rstrip(",").split(",") if x]
+        assert len(blkSizes) == nBlk and len(blkStarts) == nBlk
+        assert blkStarts[0] == 0
+        assert pStart + blkStarts[-1] + blkSizes[-1] == pEnd
+
+    sensLines = Path(res["sensitivityFile"]).read_text(encoding="utf-8").splitlines()
+    hdr = sensLines[0].split("\t")
+    defIdx, jacIdx, pkIdx = hdr.index("isDefault"), hdr.index("jaccardVsDefault"), hdr.index("peakCount")
+    defaultRows = [ln.split("\t") for ln in sensLines[1:] if ln.strip() and ln.split("\t")[defIdx] == "true"]
+    assert len(defaultRows) >= 4
+    assert all(float(r[jacIdx]) == pytest.approx(1.0, abs=1e-9) for r in defaultRows)
+    nullDefRows = [r for r in defaultRows if r[0] == "chrNull"]
+    assert len(nullDefRows) >= 1 and all(int(r[pkIdx]) == 0 for r in nullDefRows)
+
 
 
 

@@ -44,6 +44,7 @@ cdef inline void _interpBracketC(
     int *rightOut,
     double *fracOut,
 ) noexcept nogil:
+    r"""Helper to find the bracket around xVal in centersVec"""
     cdef int rightIdx
     cdef double x0, x1, span
     if k <= 1 or xVal <= centersVec[0]:
@@ -204,6 +205,7 @@ cdef void _quasiRemlScalesC(
     int maxIter,
     double tol,
 ) noexcept nogil:
+    r"""Perform quasi-REML sample-scale estimation"""
     cdef int mAct = <int>activeIdxVec.shape[0]
     cdef Py_ssize_t nSub = subIdxVec.shape[0]
     cdef int a, it
@@ -220,7 +222,9 @@ cdef void _quasiRemlScalesC(
     for a in range(mAct):
         gammaActVec[a] = 1.0
 
-    # variance-weighted leverage-corrected quasi-REML fixed point for single-group X = 1
+    # variance-weighted leverage-corrected quasi-REML
+    # fixed point for single-group
+
     for it in range(maxIter):
         invGSum = 0.0
         for a in range(mAct):
@@ -231,13 +235,17 @@ cdef void _quasiRemlScalesC(
 
         qSum = 0.0
         for a in range(mAct):
+            # track sum of squared errors
             e2SumVec[a] = 0.0
 
         for t in range(nSub):
             idx = subIdxVec[t]
             xVal = 0.0
+            # compute weighted mean for this sub
             for a in range(mAct):
                 xVal += wActVec[a] * zMat[activeIdxVec[a], idx]
+
+            # compute deviations from mean
             qVal = 0.0
             for a in range(mAct):
                 diff = zMat[activeIdxVec[a], idx] - xVal
@@ -253,12 +261,16 @@ cdef void _quasiRemlScalesC(
         logMean = 0.0
         for a in range(mAct):
             val = e2SumVec[a] / qBar
+
+            # adjust for leverage
             lev = 1.0 - wActVec[a]
             if lev < 1.0e-3:
                 lev = 1.0e-3
             val = val / lev
+
             if val < 1.0e-4:
                 val = 1.0e-4
+
             gammaNewVec[a] = val
             logMean += log(val)
 
@@ -273,7 +285,8 @@ cdef void _quasiRemlScalesC(
             gammaNewVec[a] = val
             logMean += log(val)
 
-        geoScale = exp(logMean / <double>mAct)
+        # rescale to unit geometric mean
+        geoScale = exp(logMean / <double>mAct) 
         maxDiff = 0.0
         for a in range(mAct):
             val = gammaNewVec[a] / geoScale
@@ -281,9 +294,12 @@ cdef void _quasiRemlScalesC(
             if relDiff > maxDiff:
                 maxDiff = relDiff
             gammaActVec[a] = val
+
+        # check convergence
         if maxDiff < tol:
             break
 
+    # final weights
     invGSum = 0.0
     for a in range(mAct):
         invGVec[a] = 1.0 / gammaActVec[a]
@@ -441,14 +457,18 @@ cdef void _disjointPairShrinkageC(
     for t in range(nSub):
         idx = subIdxVec[t]
         s = <int>stSubVec[t]
+
         xVal = 0.0
         for a in range(mAct):
             xVal += wActVec[a] * zMat[activeIdxVec[a], idx]
+
+        # interpolate variance at xVal
         _interpBracketC(centersVec, k, xVal, &leftIdx, &rightIdx, &frac)
 
         qVal = 0.0
         eqVal = 0.0
         for a in range(mAct):
+            # interpolate log variance
             logV = smLogVMat[a, leftIdx] + frac * (smLogVMat[a, rightIdx] - smLogVMat[a, leftIdx])
             vVal = exp(logV)
             if vVal < 1.0e-5:
@@ -509,13 +529,11 @@ cdef void _fusedGlsScorePassC(
     const double[::1] wActVec,
     const double[::1] wStrataVec,
     double[::1] vLocVec,
-    double lowerBoundZ,
     double minEff,
     double[::1] meanVec,
     double[::1] seVec,
     double[::1] priorVarVec,
     double[::1] modVarVec,
-    double[::1] zScoresVec,
     double[::1] scoresVec,
 ) noexcept nogil:
     cdef int mAct = <int>activeIdxVec.shape[0]
@@ -579,21 +597,18 @@ cdef void _fusedGlsScorePassC(
         seVec[i] = seVal
         priorVarVec[i] = <double>mAct / priorPrecSum
         modVarVec[i] = <double>mAct / precSum
-        zScoresVec[i] = zVal
-        scoresVec[i] = zVal - lowerBoundZ
+        scoresVec[i] = zVal
 
 
 cdef void _singleReplicateScoreC(
     const double[::1] rowVec,
     const long long[::1] validIdxVec,
     double q90,
-    double lowerBoundZ,
     double minEff,
     double[::1] meanVec,
     double[::1] seVec,
     double[::1] priorVarVec,
     double[::1] modVarVec,
-    double[::1] zScoresVec,
     double[::1] scoresVec,
 ) noexcept nogil:
     cdef Py_ssize_t n = rowVec.shape[0]
@@ -632,8 +647,7 @@ cdef void _singleReplicateScoreC(
         seVec[i] = sigma1
         priorVarVec[i] = s0Sq
         modVarVec[i] = s0Sq
-        zScoresVec[i] = zVal
-        scoresVec[i] = zVal - lowerBoundZ
+        scoresVec[i] = zVal
 
 
 cdef void _bgResidualAutocorrC(
@@ -747,21 +761,44 @@ def _assignIntensityStrata(xSubVec: np.ndarray, int nStrata = 16):
 def scoreCenteredGls(
     centeredMat,
     validMaskVec=None,
-    double lowerBoundZ=0.5,
     double priorDf=10.0,
     double minEffect=0.0,
     int nStrata=16,
     int maxFitLoci=200000,
     int maxLag=_DEFAULT_MAX_SMOOTH_BINS - 1,
 ):
-    """Score centered log2 signal tracks via single-group (X = 1) moderated GLS.
+    r"""Primary per-chromosome scoring routine for centered replicate tracks.
 
-    Estimates replicate variance scales gamma_j (prod = 1) by leverage-corrected
-    quasi-REML, fits intensity-stratified sample variance trends v_{j,i}, applies
-    distribution-free disjoint-pair shrinkage w_s capped by a minimum prior-df
-    ceiling (falling back to priorDf for m < 4), and evaluates unit-stabilized
-    GLS scores (mu - minEffect) / (se + 1) - lowerBoundZ.
-    Also returns background per-replicate variance at x = 0 and lag residual autocorrelations.
+    Performs moderated GLS over replicates :math:`z_{j,i}` to produce
+    zero-centered per-locus consensus scores passed to peak calling and significance calibration.
+
+    * **Replicate scales:** estimate relative
+      variance scales :math:`\gamma_j` by
+      leverage-corrected quasi-REML, constrain (:math:`\prod_j \gamma_j = 1`)
+    * **Variance trends:** stratify loci by weighted mean intensity and fit
+      smoothed per-replicate variance curves, :math:`v_{j, i}`
+    * **Variance moderation:** estimate per-stratum shrinkage weights
+      :math:`w_s`
+    * **Single-pass GLS scoring:** compute moderated variances, consensus means,
+      standard errors, and unit-stabilized scores in one pass over loci:
+
+      .. math::
+
+         \hat{\theta}_i = (1 - w_s) + w_s \, r_i, 
+         \qquad
+         \hat{\sigma}_{j, i}^2 = \hat{\theta}_i \, v_{j, i},
+
+      .. math::
+
+         \hat{\mu}_i = \frac{\sum_j z_{j, i} / \hat{\sigma}_{j, i}^2}{\sum_j 1 / \hat{\sigma}_{j, i}^2},
+         \qquad
+         \mathrm{se}_i = \left(\sum_j \hat{\sigma}_{j, i}^{-2}\right)^{-1/2},
+         \qquad
+         S_i = \frac{\hat{\mu}_i - \delta_{\min}}{\mathrm{se}_i + 1},
+
+      where :math:`r_i` is the locus dispersion ratio and
+      :math:`\delta_{\min} = \max(\text{minEffect}, 0)`.
+
     """
     zMat = checkContig2dF64C(
         centeredMat,
@@ -771,7 +808,6 @@ def scoreCenteredGls(
     )
     cdef int m = <int>zMat.shape[0]
     cdef Py_ssize_t n = zMat.shape[1]
-    checkFiniteF64C(lowerBoundZ, "lowerBoundZ")
     checkPosFiniteF64C(priorDf, "priorDf")
     checkFiniteF64C(minEffect, "minEffect")
     checkPosIntC(nStrata, "nStrata")
@@ -799,7 +835,6 @@ def scoreCenteredGls(
     seVec = np.empty(n, dtype=np.float64)
     priorVarVec = np.empty(n, dtype=np.float64)
     modVarVec = np.empty(n, dtype=np.float64)
-    zScoresVec = np.empty(n, dtype=np.float64)
     scoresVec = np.empty(n, dtype=np.float64)
 
     cdef double[:, ::1] zView = zMat
@@ -808,16 +843,17 @@ def scoreCenteredGls(
     cdef double[::1] seView = seVec
     cdef double[::1] priorVarView = priorVarVec
     cdef double[::1] modVarView = modVarVec
-    cdef double[::1] zScoresView = zScoresVec
     cdef double[::1] scoresView = scoresVec
 
     cdef double q90
+
+    # single-replicate fallback skips cross-replicate variance modeling
     if m == 1:
         q90 = float(np.quantile(zMat[0, validIdxVec], 0.90))
         with nogil:
             _singleReplicateScoreC(
-                zView[0], validIdxView, q90, lowerBoundZ, minEff,
-                meanView, seView, priorVarView, modVarView, zScoresView, scoresView,
+                zView[0], validIdxView, q90, minEff,
+                meanView, seView, priorVarView, modVarView, scoresView,
             )
         return {
             "scores": scoresVec,
@@ -825,7 +861,7 @@ def scoreCenteredGls(
             "standard_error": seVec,
             "prior_variance": priorVarVec,
             "moderated_variance": modVarVec,
-            "z_scores": zScoresVec,
+            "z_scores": scoresVec,
             "sample_scales": np.ones(1, dtype=np.float64),
             "sample_weights": np.ones(1, dtype=np.float64),
             "shrinkage_weights": np.zeros(1, dtype=np.float64),
@@ -839,6 +875,7 @@ def scoreCenteredGls(
     subIdxVec = np.ascontiguousarray(validIdxVec[::stride], dtype=np.int64)
     cdef long long[::1] subIdxView = subIdxVec
 
+    # step 1a: drop degenerate replicates
     deadU8Vec = np.zeros(m, dtype=np.uint8)
     cdef unsigned char[::1] deadU8View = deadU8Vec
     cdef double[::1] dMeanView = np.empty(m, dtype=np.float64)
@@ -875,13 +912,14 @@ def scoreCenteredGls(
     cdef double[::1] rawLogView = np.empty(kCap, dtype=np.float64)
     cdef double[:, ::1] e2SumView = np.empty((mAct, kCap), dtype=np.float64)
 
-    # step 1: pooled variance-weighted quasi-REML sample scales and weighted intensity stratification
+    # step 1b: estimate relative replicate scales gamma_j and weights w_j via quasi-REML
     with nogil:
         _quasiRemlScalesC(
             zView, activeIdxView, subIdxView,
             e2TotView, invGView, gammaNewView, gammaActView, wActView, 25, 1.0e-5,
         )
 
+    # step 2a: stratify subsampled loci by weighted mean intensity
     xSubVec = np.empty(subIdxVec.shape[0], dtype=np.float64)
     cdef double[::1] xSubView = xSubVec
     with nogil:
@@ -889,7 +927,7 @@ def scoreCenteredGls(
     innerVec, stSubVec, centersVec, k = _assignIntensityStrata(xSubVec, nStrata=nStrata)
     cdef long long[::1] stSubView = stSubVec
 
-    # step 2: intensity-stratified sample log-variance table
+    # step 2b: shrinkage target: fit smoothed per-replicate log-variance curves v_{j,i} across strata
     smLogVMat = np.empty((mAct, k), dtype=np.float64)
     cdef double[:, ::1] smLogVView = smLogVMat
     with nogil:
@@ -905,7 +943,7 @@ def scoreCenteredGls(
         lev = 1.0 - wActView[a]
         invGLevView[a] = invGView[a] * (lev if lev > 1.0e-3 else 1.0e-3)
 
-    # step 3: distribution-free disjoint-pair shrinkage w_s
+    # step 3: estimate per-stratum shrinkage weights w_s via `disjointPairShrinkage()`
     wStrataVec = np.zeros(k, dtype=np.float64)
     cdef double[::1] wStrataView = wStrataVec
     cdef double[::1] centersView = centersVec
@@ -923,16 +961,16 @@ def scoreCenteredGls(
             wStrataView,
         )
 
-    # step 4: fused single-group GLS pass across all loci
+    # step 4: single-pass GLS scoring for moderated variances, means, SEs, and scores
     with nogil:
         _fusedGlsScorePassC(
             zView, activeIdxView, innerView, centersView, smLogVView,
             invGView, invGLevView, wActView, wStrataView, vLocView,
-            lowerBoundZ, minEff,
-            meanView, seView, priorVarView, modVarView, zScoresView, scoresView,
+            minEff,
+            meanView, seView, priorVarView, modVarView, scoresView,
         )
 
-    # evaluate smoothed per-replicate variance curve directly at background x = 0
+    # step 5a: evaluate smoothed per-replicate variance curves at background x = 0
     bgVarActVec = np.empty(mAct, dtype=np.float64)
     cdef double[::1] bgVarActView = bgVarActVec
     cdef int bgLeftIdx = 0, bgRightIdx = 0
@@ -957,6 +995,8 @@ def scoreCenteredGls(
     cdef const unsigned char[::1] maskU8View
     cdef const unsigned char *maskPtr = NULL
     cdef double bgCut
+
+    # step 5b: estimate background residual autocorrelation on loci below Q70
     if maxLag > 0:
         bgCut = float(np.quantile(meanVec[subIdxVec], 0.70))
         if maskU8Vec is not None and nMaskValid >= 128:
@@ -990,7 +1030,7 @@ def scoreCenteredGls(
         "standard_error": seVec,
         "prior_variance": priorVarVec,
         "moderated_variance": modVarVec,
-        "z_scores": zScoresVec,
+        "z_scores": scoresVec,
         "sample_scales": gammaFullVec,
         "sample_weights": wFullVec,
         "shrinkage_weights": wStrataVec,

@@ -1836,6 +1836,8 @@ def fitDawidSkeneThresholdsC(
                 thresholdP0View[threshIdx] = p0Hat
                 thresholdP1View[threshIdx] = p1Hat
                 thresholdLogLikGainView[threshIdx] = logLikGain
+
+                # require existence of at least two classes (peak vs background)
                 if logLikGain < minLogLikGain or (p1Hat - p0Hat) < minClassSeparation:
                     thresholdBudgetView[threshIdx] = 0.0
                 else:

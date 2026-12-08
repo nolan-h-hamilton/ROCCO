@@ -195,7 +195,6 @@ def _rolling_median_baseline(
 
 def _score_centered_wls_matrix(
     centered_matrix: np.ndarray,
-    lower_bound_z: float = 0.5,
     prior_df: float = 10.0,
     min_effect: float | None = None,
     valid_mask: np.ndarray | None = None,
@@ -212,7 +211,6 @@ def _score_centered_wls_matrix(
     core = _gls.scoreCenteredGls(
         centered,
         validMaskVec=valid_mask,
-        lowerBoundZ=float(lower_bound_z),
         priorDf=float(prior_df),
         minEffect=min_effect_val,
     )
@@ -221,7 +219,6 @@ def _score_centered_wls_matrix(
     se = np.asarray(core["standard_error"], dtype=np.float64)
     prior_var = np.asarray(core["prior_variance"], dtype=np.float64)
     mod_var = np.asarray(core["moderated_variance"], dtype=np.float64)
-    z_scores = np.asarray(core["z_scores"], dtype=np.float64)
     bgRepVarVec = np.asarray(core["bgReplicateVarVec"], dtype=np.float64)
     bgAutocorrVec = np.asarray(core["bgResidualAutocorrVec"], dtype=np.float64)
     details: Dict[str, np.ndarray | float] = {
@@ -229,7 +226,7 @@ def _score_centered_wls_matrix(
         "prior_variance": prior_var,
         "moderated_variance": mod_var,
         "standard_error": se,
-        "z_scores": z_scores,
+        "z_scores": scores,
         "min_effect": min_effect_val,
         "sample_scales": np.asarray(core["sample_scales"], dtype=np.float64),
         "sample_weights": np.asarray(core["sample_weights"], dtype=np.float64),
@@ -245,7 +242,6 @@ def _score_centered_wls_matrix(
         ("prior_variance", prior_var),
         ("moderated_variance", mod_var),
         ("standard_error", se),
-        ("z_scores", z_scores),
         ("bgResidualAutocorrVec", bgAutocorrVec),
     ):
         checkArrayFinite(outArr, outName)
@@ -255,7 +251,6 @@ def _score_centered_wls_matrix(
 def score_loci_wls(
     chrom_matrix: np.ndarray,
     interval_bp: int,
-    lower_bound_z: float = 0.5,
     prior_df: float = 10.0,
     min_effect: float | None = None,
     valid_mask: np.ndarray | None = None,
@@ -339,13 +334,13 @@ def score_loci_wls(
     centered = matrix
     scores, core_details = _score_centered_wls_matrix(
         centered,
-        lower_bound_z=lower_bound_z,
         prior_df=prior_df,
         min_effect=min_effect,
         valid_mask=glsMaskArr,
     )
+    scoresVec = np.asarray(scores, dtype=np.float64)
     if not return_details:
-        return scores.astype(np.float64)
+        return scoresVec
 
     details = {
         "input_scale": inputScaleLabel,
@@ -359,7 +354,7 @@ def score_loci_wls(
             core_details["moderated_variance"], dtype=np.float64
         ),
         "standard_error": np.asarray(core_details["standard_error"], dtype=np.float64),
-        "z_scores": np.asarray(core_details["z_scores"], dtype=np.float64),
+        "z_scores": scoresVec,
         "min_effect": float(core_details["min_effect"]),
         "sample_scales": np.asarray(core_details["sample_scales"], dtype=np.float64),
         "sample_weights": np.asarray(core_details["sample_weights"], dtype=np.float64),
@@ -375,7 +370,7 @@ def score_loci_wls(
         ),
         "centered_matrix": centered,
     }
-    return scores.astype(np.float64), details
+    return scoresVec, details
 
 
 def _standardize_wls_z_scores(
@@ -1402,7 +1397,6 @@ def summarizeCalibrationBlock(
     validMask: np.ndarray | None = None,
     interiorStart: int = 0,
     interiorEnd: int | None = None,
-    lowerBoundZ: float = 0.5,
     priorDf: float = 10.0,
     minEffect: float | None = None,
     applyLog2p1: bool = True,
@@ -1452,7 +1446,6 @@ def summarizeCalibrationBlock(
     _, scoreDetails = score_loci_wls(
         arrMat,
         interval_bp=stepBP,
-        lower_bound_z=lowerBoundZ,
         prior_df=priorDf,
         min_effect=minEffect,
         valid_mask=validMaskArr,

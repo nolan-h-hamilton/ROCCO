@@ -458,6 +458,19 @@ def _logBudgetDiagnosticWarnings(
                 )
 
 
+def _effectiveSolveBudget(
+    chromBudget: Mapping[str, Any],
+    *,
+    explicitBudget: float | None = None,
+) -> float:
+    """Return chromosome DP budget, zeroing auto-budget contigs with no Dawid-Skene signal."""
+    if explicitBudget is None:
+        threshBuds = chromBudget.get("thresholdBudgets")
+        if threshBuds and float(np.median(np.asarray(threshBuds, dtype=np.float64))) <= 0.0:
+            return 0.0
+    return _budget_value(chromBudget)
+
+
 def _solve_cached_chromosome(chrom_: str) -> tuple[str, float, dict, np.ndarray, str]:
     state = _CHROM_SOLVE_PROCESS_STATE
     if state is None:
@@ -472,7 +485,10 @@ def _solve_cached_chromosome(chrom_: str) -> tuple[str, float, dict, np.ndarray,
     chrom_budget_val: float | None = None
     if state["selection_penalty"] is None:
         chrom_budget_val = checkUnitInterval(
-            _budget_value(state["chrom_budgets"][chrom_]),
+            _effectiveSolveBudget(
+                state["chrom_budgets"][chrom_],
+                explicitBudget=state.get("explicit_budget"),
+            ),
             f"{chrom_}.budget",
             includeZero=True,
             includeOne=True,
@@ -600,7 +616,6 @@ def _build_chrom_cache(
                         validMask=calBlock["validMask"],
                         interiorStart=blkStart,
                         interiorEnd=blkEnd,
-                        lowerBoundZ=peakCfg.scoreLowerBoundZ,
                         priorDf=peakCfg.scorePriorDF,
                         minEffect=peakCfg.scoreMinEffect,
                         applyLog2p1=not blockControlsApplied,
@@ -711,7 +726,6 @@ def _build_chrom_cache(
             chromScores, scoreDetails = score_loci_wls(
                 signalMat,
                 interval_bp=intervalBP,
-                lower_bound_z=peakCfg.scoreLowerBoundZ,
                 prior_df=peakCfg.scorePriorDF,
                 min_effect=peakCfg.scoreMinEffect,
                 valid_mask=mappableMask,
@@ -766,7 +780,6 @@ def _build_chrom_cache(
             cacheEntry: dict[str, Any] = {
                 "intervals": chromIntervals,
                 "scores": chromScores,
-                "zScores": scoreDetails.get("z_scores"),
                 "blacklistMask": blacklistMask,
                 "mappableMask": mappableMask,
                 "configuredGamma": float(peakCfg.gamma),
@@ -996,8 +1009,6 @@ def _extractPeakConfig(configOrPeak: RoccoConfig | PeakConfig | Mapping[str, Any
         "gamma": cfg.gamma,
         "gammaMode": cfg.gammaMode,
         "selectionPenalty": cfg.selectionPenalty,
-        "scoreLowerBoundZ": cfg.scoreLowerBoundZ,
-        "broadScoreLowerBoundZ": cfg.broadScoreLowerBoundZ,
         "minLengthBP": cfg.minLengthBP,
         "broadMaxGapBP": cfg.broadMaxGapBP,
         "broadMinPeakBP": cfg.broadMinPeakBP,
@@ -1158,7 +1169,10 @@ def _solve_cached_chromosomes(
         logger.debug(
             "%s: budget=%s gamma=%s",
             chrom_,
-            round(_budget_value(chrom_budget), 6),
+            round(
+                _effectiveSolveBudget(chrom_budget, explicitBudget=peakCfg.budget),
+                6,
+            ),
             round(chrom_gamma, 6),
         )
 
@@ -1166,6 +1180,7 @@ def _solve_cached_chromosomes(
     _CHROM_SOLVE_PROCESS_STATE = {
         "chrom_cache": chrom_cache,
         "chrom_budgets": chrom_budgets,
+        "explicit_budget": peakCfg.budget,
         "selection_penalty": peakCfg.selectionPenalty,
         "min_length_bp": peakCfg.minLengthBP,
         "run_id": run_id,
@@ -1183,8 +1198,6 @@ def _solve_cached_chromosomes(
         chrom_cache[chrom_]["solution"] = np.asarray(chrom_solution, dtype=np.uint8)
         chrom_cache[chrom_]["solveMetadata"] = {
             "peakMode": peakCfg.peakMode,
-            "scoreLowerBoundZ": float(peakCfg.scoreLowerBoundZ),
-            "broadScoreLowerBoundZ": float(peakCfg.broadScoreLowerBoundZ),
             "minimumPeakScore": float(peakCfg.minPeakScore),
             "configuredGamma": float(
                 chrom_cache[chrom_].get("configuredGamma", chrom_cache[chrom_]["gamma"])
@@ -1192,7 +1205,10 @@ def _solve_cached_chromosomes(
             "gamma": float(chrom_cache[chrom_]["gamma"]),
             "budgetMode": str(chrom_meta["budget_mode"]),
             "softBudgetPenalty": float(chrom_meta["soft_budget_penalty"]),
-            "budgetFraction": _budget_value(chrom_budgets[chrom_]),
+            "budgetFraction": _effectiveSolveBudget(
+                chrom_budgets[chrom_],
+                explicitBudget=peakCfg.budget,
+            ),
             "selectedCount": int(chrom_meta["selected_count"]),
             "selectedFraction": float(chrom_meta["selected_fraction"]),
             "selectionPenalty": float(chrom_meta["selection_penalty"]),
@@ -1322,12 +1338,12 @@ def _build_broad_parent_records(
             ]
         if len(strong_runs) == 0:
             continue
-        z_scores = chrom_data.get("zScores")
-        if z_scores is None:
-            raise ValueError("Broad peak mode requires stored z-scores")
+        raw_scores = chrom_data.get("scores")
+        if raw_scores is None:
+            raise ValueError("Broad peak mode requires stored scores")
         # apply -1e6 floor on unmappable bins before broad DP
         weak_scores = _applyUnmappableFloor(
-            np.asarray(z_scores, dtype=np.float64) - float(cfg["broadScoreLowerBoundZ"]),
+            np.asarray(raw_scores, dtype=np.float64),
             chrom_data,
         )
 
@@ -1336,6 +1352,7 @@ def _build_broad_parent_records(
         )
         # keep broad penalty no stricter than strong penalty even under programmatic negative inputs
         weakPenalty = 0.5 * strongPen if strongPen >= 0.0 else strongPen
+        gapCutoff = 0.5 * weakPenalty if weakPenalty > 0.0 else 0.0
         weak_solution, _, weak_meta = solve_chrom_exact(
             weak_scores,
             budget=None,
@@ -1396,10 +1413,10 @@ def _build_broad_parent_records(
                 if int(run_start_idx) <= prevStopIdx:
                     shouldMerge = True
                 else:
-                    # merge across gap only when intervening weak scores remain non-negative
+                    # merge across gap only when intervening scores stay at least half the broad penalty
                     gapSliceVec = weak_scores[prevStopIdx : int(run_start_idx)]
                     shouldMerge = (
-                        gapSliceVec.size == 0 or float(np.mean(gapSliceVec)) >= 0.0
+                        gapSliceVec.size == 0 or float(np.mean(gapSliceVec)) >= gapCutoff
                     )
             if shouldMerge:
                 merged[-1][1] = max(int(merged[-1][1]), int(run_end))
@@ -1758,7 +1775,15 @@ def _write_sensitivity_tsv(
     for chrom in chromKeys:
         defKey = (
             chrom,
-            None if manualPen else round(_budget_value(chrom_budgets[chrom]), 9),
+            None
+            if manualPen
+            else round(
+                _effectiveSolveBudget(
+                    chrom_budgets[chrom],
+                    explicitBudget=peakCfg.budget,
+                ),
+                9,
+            ),
             round(float(chrom_cache[chrom]["gamma"]), 9),
         )
         statsTuple = _summarizeSol(chrom, defaultSolByChrom[chrom])
@@ -1888,12 +1913,16 @@ def _write_sensitivity_tsv(
                     resMap,
                     resPooled,
                     _shBgToNullRatio(bm),
-                    _budget_value(bm),
+                    _effectiveSolveBudget(bm, explicitBudget=peakCfg.budget),
                     gammaVal,
                 )
             else:
                 bm = winBuds[chrom]
                 resMap, dpBud = _mapToDPBudget(float(bm["budgetFraction"]), chrom)
+                if peakCfg.budget is None:
+                    tBuds = bm.get("thresholdBudgets")
+                    if tBuds and float(np.median(np.asarray(tBuds, dtype=np.float64))) <= 0.0:
+                        dpBud = 0.0
                 resPooled, _ = _mapToDPBudget(
                     float(bm.get("pooledBudgetFraction", bm["budgetFraction"])), chrom
                 )
@@ -1974,6 +2003,7 @@ def _write_sensitivity_tsv(
                 pBuds = bm.get("pooledThresholdBudgets") or tBuds
                 rawZBud = float(tBuds[zIdx]) if zIdx < len(tBuds) else 0.0
                 rawZPooled = float(pBuds[zIdx]) if zIdx < len(pBuds) else rawZBud
+                zeroSignalZ = peakCfg.budget is None and rawZBud <= 0.0
                 # mirror pass-2 floor/cap behavior on non-degenerate chromosomes
                 if float(bm.get("budgetFraction", 0.0)) > 0.0:
                     rawZBud = min(max(rawZBud, _DEFAULT_MIN_BUDGET), _DEFAULT_MAX_BUDGET)
@@ -1982,6 +2012,8 @@ def _write_sensitivity_tsv(
                     rawZBud = 0.0
                     rawZPooled = 0.0
                 resMap, dpBud = _mapToDPBudget(rawZBud, chrom)
+                if zeroSignalZ:
+                    dpBud = 0.0
                 resPooled, _ = _mapToDPBudget(rawZPooled, chrom)
                 zMeta[chrom] = (resMap, resPooled, _shBgToNullRatio(bm), dpBud, gammaVal)
         _recordSetting("budgetThreshold", f"z={float(zVal):g}", float(zVal), isDef, zMeta)
