@@ -619,6 +619,7 @@ def _build_chrom_cache(
                         priorDf=peakCfg.scorePriorDF,
                         minEffect=peakCfg.scoreMinEffect,
                         applyLog2p1=not blockControlsApplied,
+                        scoreMode=peakCfg.scoreMode,
                     )
                 )
         blockPrior = aggregateBlockPrior(blockSummaries)
@@ -733,6 +734,7 @@ def _build_chrom_cache(
                 return_details=True,
                 applyLog2p1=applyLog2p1,
                 baselineFloor=chromBaselineFloor,
+                scoreMode=peakCfg.scoreMode,
             )
             checkArrayFinite(chromScores, f"{chrom}.scores")
             scoreDetails.pop("centered_matrix", None)
@@ -768,6 +770,8 @@ def _build_chrom_cache(
                     else "log2p1RollingMedian"
                 ),
                 "scoringMethod": "GLS",
+                "scoreMode": str(peakCfg.scoreMode),
+                "bgSharedVar": float(scoreDetails["bgSharedVar"]),
                 "centeringMethod": scoreDetails["centeringMethod"],
                 "centeringWindowBP": int(scoreDetails["centeringWindowBP"]),
                 "centeringWindowBins": int(scoreDetails["centeringWindowBins"]),
@@ -857,23 +861,27 @@ def _build_chrom_cache(
         raise ValueError("Length-scale working span must be positive")
 
     if peakCfg.gammaMode == "auto":
-        # scale DP transition penalty by empirical null SD so gamma is dimensionless across assays
-        pooledScoresVec = _poolMappableScores(
-            chrom_cache,
-            scoreKey="scores",
-            maxLoci=500_000,
-            excludeChroms=genomeCfg.excludeForNorm,
-        )
-        _, pooledNullScale, pooledNullMeta = estimateGaussianEmpiricalNull(
-            pooledScoresVec,
-            maxFitLoci=None,
-        )
-        logger.debug("Pooled Gaussian empirical null (auto_gamma): %s", pooledNullMeta)
-        gammaNullScale = (
-            float(pooledNullScale)
-            if np.isfinite(pooledNullScale) and pooledNullScale > 0.0
-            else 1.0
-        )
+        if peakCfg.scoreMode == "stabilized":
+            # scale DP transition penalty by empirical null SD so gamma is dimensionless across assays
+            pooledScoresVec = _poolMappableScores(
+                chrom_cache,
+                scoreKey="scores",
+                maxLoci=500_000,
+                excludeChroms=genomeCfg.excludeForNorm,
+            )
+            _, pooledNullScale, pooledNullMeta = estimateGaussianEmpiricalNull(
+                pooledScoresVec,
+                maxFitLoci=None,
+            )
+            logger.debug("Pooled Gaussian empirical null (auto_gamma): %s", pooledNullMeta)
+            gammaNullScale = (
+                float(pooledNullScale)
+                if np.isfinite(pooledNullScale) and pooledNullScale > 0.0
+                else 1.0
+            )
+        else:
+            # wald and studentTProbit are natively calibrated to unit null scale
+            gammaNullScale = 1.0
         for data in chrom_cache.values():
             intervalBP = int(data["intervalBP"])
             data["gamma"] = (
@@ -884,7 +892,8 @@ def _build_chrom_cache(
             data["gammaNullScale"] = gammaNullScale
         sampleData = next(iter(chrom_cache.values()))
         logger.info(
-            "Auto gamma scaling: gamma=%.4f, sig0=%.4f, intervalBP=%d -> effectiveGamma=%.4f",
+            "Auto gamma scaling (%s): gamma=%.4f, sig0=%.4f, intervalBP=%d -> effectiveGamma=%.4f",
+            peakCfg.scoreMode,
             float(peakCfg.gamma),
             gammaNullScale,
             int(sampleData["intervalBP"]),
@@ -1008,6 +1017,7 @@ def _extractPeakConfig(configOrPeak: RoccoConfig | PeakConfig | Mapping[str, Any
         "scaleChromBudgets": cfg.scaleChromBudgets,
         "gamma": cfg.gamma,
         "gammaMode": cfg.gammaMode,
+        "scoreMode": cfg.scoreMode,
         "selectionPenalty": cfg.selectionPenalty,
         "minLengthBP": cfg.minLengthBP,
         "broadMaxGapBP": cfg.broadMaxGapBP,
@@ -1198,6 +1208,7 @@ def _solve_cached_chromosomes(
         chrom_cache[chrom_]["solution"] = np.asarray(chrom_solution, dtype=np.uint8)
         chrom_cache[chrom_]["solveMetadata"] = {
             "peakMode": peakCfg.peakMode,
+            "scoreMode": str(peakCfg.scoreMode),
             "minimumPeakScore": float(peakCfg.minPeakScore),
             "configuredGamma": float(
                 chrom_cache[chrom_].get("configuredGamma", chrom_cache[chrom_]["gamma"])

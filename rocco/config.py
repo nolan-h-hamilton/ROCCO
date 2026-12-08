@@ -25,6 +25,8 @@ from ._checking import (
 )
 from .constants import (
     _DEFAULT_SCALE_MULTIPLIER,
+    _DEFAULT_SCORE_MODE,
+    _VALID_SCORE_MODES,
     resolveBlacklistRanges,
     resolveEffectiveGenomeSizeBP,
     resolveGenomeSizes,
@@ -128,6 +130,7 @@ _configOverrideKeys: frozenset[str] = (
             "peakParams.gamma",
             "peakParams.gammaMode",
             "peakParams.selectionPenalty",
+            "peakParams.scoreMode",
             "peakParams.scorePriorDF",
             "peakParams.scoreMinEffect",
             "peakParams.minLengthBP",
@@ -269,6 +272,7 @@ class PeakConfig:
     lengthScaleOptions: dict[str, Any]
     ecdfSamples: int
     ecdfSeed: int
+    scoreMode: str = _DEFAULT_SCORE_MODE
 
 
 @dataclass(frozen=True)
@@ -1571,6 +1575,18 @@ def _parsePeakConfig(
             minVal=0.0,
         )
     )
+    rawScoreMode = _cfgGet(configMap, "peakParams.scoreMode", None)
+    scoreMode = (
+        _DEFAULT_SCORE_MODE
+        if rawScoreMode is None
+        else str(
+            checkChoice(
+                rawScoreMode,
+                "peakParams.scoreMode",
+                _VALID_SCORE_MODES,
+            )
+        )
+    )
     scorePriorDF = checkFloat(
         _cfgGet(configMap, "peakParams.scorePriorDF", 10.0),
         "peakParams.scorePriorDF",
@@ -1691,6 +1707,7 @@ def _parsePeakConfig(
         lengthScaleOptions=lengthScaleOptions,
         ecdfSamples=ecdfSamples,
         ecdfSeed=ecdfSeed,
+        scoreMode=scoreMode,
     )
 
 

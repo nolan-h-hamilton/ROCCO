@@ -34,6 +34,10 @@ def rightTruncNormalSdScale(q: float) -> float:
 
 
 _DEFAULT_SCALE_MULTIPLIER: float = 10.0
+_DEFAULT_SCORE_MODE: str = "stabilized"
+_VALID_SCORE_MODES: frozenset[str] = frozenset(
+    {"stabilized", "wald", "studentTProbit"}
+)
 _DEFAULT_TILE_BP: int = 5000
 _DEFAULT_MIN_BUDGET: float = 0.0025
 _DEFAULT_MAX_BUDGET: float = 0.25

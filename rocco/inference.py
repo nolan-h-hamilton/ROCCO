@@ -22,6 +22,7 @@ from ._checking import (
     checkArrayFinite,
     checkBool,
     checkBoolMask,
+    checkChoice,
     checkFloat,
     checkInt,
     checkOrderedBounds,
@@ -37,6 +38,7 @@ from .constants import (
     _DEFAULT_MIN_LOG_LIK_GAIN,
     _DEFAULT_PROBE_MAX_SUBSAMPLE,
     _DEFAULT_SCALE_MULTIPLIER,
+    _DEFAULT_SCORE_MODE,
     _DEFAULT_SPATIAL_BLOCKS,
     _DEFAULT_TILE_BP,
     _FALLBACK_LENGTH_SCALE_BP,
@@ -45,6 +47,7 @@ from .constants import (
     _NORM_PPF_875,
     _SENSITIVITY_WINDOW_LADDER_BP,
     _TRUNC_NORM_SD_SCALE_75,
+    _VALID_SCORE_MODES,
 )
 
 logger = logging.getLogger(__name__)
@@ -198,7 +201,8 @@ def _score_centered_wls_matrix(
     prior_df: float = 10.0,
     min_effect: float | None = None,
     valid_mask: np.ndarray | None = None,
-) -> tuple[np.ndarray, Dict[str, np.ndarray | float]]:
+    scoreMode: str = _DEFAULT_SCORE_MODE,
+) -> tuple[np.ndarray, Dict[str, np.ndarray | float | str]]:
     centered = check2dMatrix(
         centered_matrix,
         "centered_matrix",
@@ -206,6 +210,7 @@ def _score_centered_wls_matrix(
         allowEmpty=False,
     )
     min_effect_val = float(0.0 if min_effect is None else max(min_effect, 0.0))
+    scoreModeVal = str(checkChoice(scoreMode, "scoreMode", _VALID_SCORE_MODES))
 
     # single-group (X = 1) quasi-REML + intensity-stratified + disjoint-pair GLS in Cython
     core = _gls.scoreCenteredGls(
@@ -213,6 +218,7 @@ def _score_centered_wls_matrix(
         validMaskVec=valid_mask,
         priorDf=float(prior_df),
         minEffect=min_effect_val,
+        scoreMode=scoreModeVal,
     )
     scores = np.asarray(core["scores"], dtype=np.float64)
     mean = np.asarray(core["mean"], dtype=np.float64)
@@ -221,13 +227,18 @@ def _score_centered_wls_matrix(
     mod_var = np.asarray(core["moderated_variance"], dtype=np.float64)
     bgRepVarVec = np.asarray(core["bgReplicateVarVec"], dtype=np.float64)
     bgAutocorrVec = np.asarray(core["bgResidualAutocorrVec"], dtype=np.float64)
-    details: Dict[str, np.ndarray | float] = {
+    stratumDfVec = np.asarray(core["stratumDf"], dtype=np.float64)
+    bgSharedVar = float(core["bgSharedVar"])
+    details: Dict[str, np.ndarray | float | str] = {
         "mean": mean,
         "prior_variance": prior_var,
         "moderated_variance": mod_var,
         "standard_error": se,
         "z_scores": scores,
         "min_effect": min_effect_val,
+        "scoreMode": scoreModeVal,
+        "bgSharedVar": bgSharedVar,
+        "stratumDf": stratumDfVec,
         "sample_scales": np.asarray(core["sample_scales"], dtype=np.float64),
         "sample_weights": np.asarray(core["sample_weights"], dtype=np.float64),
         "shrinkage_weights": np.asarray(core["shrinkage_weights"], dtype=np.float64),
@@ -259,6 +270,7 @@ def score_loci_wls(
     eval_mask: np.ndarray | None = None,
     applyLog2p1: bool = True,
     baselineFloor: float | None = None,
+    scoreMode: str = _DEFAULT_SCORE_MODE,
 ) -> np.ndarray | Tuple[np.ndarray, Dict[str, Any]]:
     r"""Score loci with single-group moderated GLS on baseline-corrected log2 signal."""
     matrix = check2dMatrix(
@@ -270,6 +282,7 @@ def score_loci_wls(
     )
     intervalBPVal = checkInt(interval_bp, "interval_bp", minVal=1)
     applyLog2p1Val = checkBool(applyLog2p1, "applyLog2p1")
+    scoreModeVal = str(checkChoice(scoreMode, "scoreMode", _VALID_SCORE_MODES))
     baselineFloorVal: float | None = None
     if baselineFloor is not None:
         baselineFloorVal = checkFloat(
@@ -337,6 +350,7 @@ def score_loci_wls(
         prior_df=prior_df,
         min_effect=min_effect,
         valid_mask=glsMaskArr,
+        scoreMode=scoreModeVal,
     )
     scoresVec = np.asarray(scores, dtype=np.float64)
     if not return_details:
@@ -348,6 +362,9 @@ def score_loci_wls(
         "centeringWindowBP": int(resolvedWindowBP),
         "centeringWindowBins": int(window_bins),
         "baselineFloor": baselineFloorVal,
+        "scoreMode": scoreModeVal,
+        "bgSharedVar": float(core_details["bgSharedVar"]),
+        "stratumDf": np.asarray(core_details["stratumDf"], dtype=np.float64),
         "mean": np.asarray(core_details["mean"], dtype=np.float64),
         "prior_variance": np.asarray(core_details["prior_variance"], dtype=np.float64),
         "moderated_variance": np.asarray(
@@ -1401,6 +1418,7 @@ def summarizeCalibrationBlock(
     minEffect: float | None = None,
     applyLog2p1: bool = True,
     zThresholds: Sequence[float] = _DEFAULT_DAWID_SKENE_Z_THRESHOLDS,
+    scoreMode: str = _DEFAULT_SCORE_MODE,
 ) -> dict[str, Any]:
     """Run the GLS and null-scale estimator on the edge-free interior of a 4w calibration block."""
     arrMat = check2dMatrix(
@@ -1453,6 +1471,7 @@ def summarizeCalibrationBlock(
         baseline_window_bp=baselineWindowBP,
         return_details=True,
         applyLog2p1=applyLog2p1,
+        scoreMode=scoreMode,
     )
     summary = _summarizeNullScaleCore(
         arrMat,

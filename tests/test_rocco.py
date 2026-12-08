@@ -5721,7 +5721,323 @@ def test_zero_centered_scores_ds_null_gate_and_broad_gap_cutoff(tmp_path):
     assert len(nullDefRows) >= 1 and all(int(r[pkIdx]) == 0 for r in nullDefRows)
 
 
+@pytest.mark.correctness
+def test_student_t_probit_math_precision_and_limits():
+    import math
+    from scipy import special as sp_special, stats
+    from rocco import _gls
+
+    # verify pure-Cython Student-t probit-z matches SciPy across df and z regimes
+    dfGrid = (1.0, 5.0, 12.0, 100.0, 1.0e4, 1.0e6, 1.0e8, float("inf"))
+    zGrid = (-20.0, -5.0, -1.7, -0.5, 0.0, 0.5, 1.7, 5.0, 20.0)
+    for nu in dfGrid:
+        prevVal = -np.inf
+        for zVal in zGrid:
+            got = _gls._evalStudentTProbit(zVal, nu)
+            assert math.isfinite(got)
+            assert got > prevVal
+            prevVal = got
+            # odd symmetry around zero
+            assert _gls._evalStudentTProbit(-zVal, nu) == pytest.approx(-got, abs=1e-13)
+            refLogSf = float(stats.t.logsf(abs(zVal), df=nu))
+            if math.isfinite(refLogSf) and refLogSf > -650.0:
+                ref = (
+                    math.copysign(-float(sp_special.ndtri_exp(refLogSf)), zVal)
+                    if zVal != 0.0
+                    else 0.0
+                )
+                assert got == pytest.approx(ref, rel=1e-10, abs=1e-12)
+
+    # extreme tail values where SciPy Student-t logsf underflows or t^2 overflows float64 stay finite
+    for nu in (12.0, 1.0e4, 1.0e8, 1.0e11, float("inf")):
+        p100 = _gls._evalStudentTProbit(100.0, nu)
+        p1000 = _gls._evalStudentTProbit(1000.0, nu)
+        p1e5 = _gls._evalStudentTProbit(1.0e5, nu)
+        assert math.isfinite(p100) and math.isfinite(p1000) and math.isfinite(p1e5)
+        assert 0.0 < p100 < p1000 < p1e5
+    for nu in (2.0, 12.0, 1.0e4):
+        p140 = _gls._evalStudentTProbit(1.0e140, nu)
+        p150 = _gls._evalStudentTProbit(1.0e150, nu)
+        p200 = _gls._evalStudentTProbit(1.0e200, nu)
+        assert all(math.isfinite(v) for v in (p140, p150, p200))
+        assert 0.0 < p140 < p150 < p200
+        assert _gls._evalStudentTProbit(1.0001e150, nu) == pytest.approx(p150, rel=1e-4)
+
+    # preserve signed infinity and NaN without 0 * inf or inf - inf corruption
+    for nu in (2.0, 12.0, 1.0e6, float("inf")):
+        assert _gls._evalStudentTProbit(float("inf"), nu) == float("inf")
+        assert _gls._evalStudentTProbit(float("-inf"), nu) == float("-inf")
+        assert math.isnan(_gls._evalStudentTProbit(float("nan"), nu))
 
 
+@pytest.mark.correctness
+def test_gls_score_modes_exact_formulas_and_shared_bg_var():
+    import math
+    from scipy import special as sp_special, stats
+    from rocco import _gls
+
+    rng = np.random.default_rng(20261210)
+    m, n = 5, 12_000
+    trueTauBg = 0.30
+    trueRepSd = 0.25
+
+    sharedBgVec = rng.normal(0.0, trueTauBg, size=n)
+    peakMaskVec = np.zeros(n, dtype=bool)
+    peakMaskVec[500:1100] = True
+    signalVec = np.where(peakMaskVec, 2.5, 0.0)
+    # inject locus-to-locus variance heterogeneity so disjoint-pair shrinkage w_s > 0
+    thetaVec = np.exp(rng.normal(0.0, 0.6, size=n))
+    zMat = (
+        sharedBgVec[None, :]
+        + signalVec[None, :]
+        + rng.normal(0.0, trueRepSd, size=(m, n)) * np.sqrt(thetaVec)[None, :]
+    )
+
+    outByMode = {}
+    for mode in ("stabilized", "wald", "studentTProbit"):
+        outByMode[mode] = _gls.scoreCenteredGls(zMat, priorDf=10.0, minEffect=0.2, scoreMode=mode)
+
+    detW = outByMode["wald"]
+    muVec = detW["mean"]
+    seVec = detW["standard_error"]
+    tauBgSq = float(detW["bgSharedVar"])
+    stratumDfVec = detW["stratumDf"]
+
+    # estimated shared background SD recovers injected tau_bg
+    assert 0.22 < math.sqrt(tauBgSq) < 0.38
+
+    # all modes share identical GLS mean, SE, tauBgSq, and alias z_scores without copying
+    for mode, out in outByMode.items():
+        assert out["scoreMode"] == mode
+        assert np.allclose(out["mean"], muVec)
+        assert np.allclose(out["standard_error"], seVec)
+        assert float(out["bgSharedVar"]) == pytest.approx(tauBgSq, abs=1e-15)
+        assert np.shares_memory(out["scores"], out["z_scores"])
+        assert np.all(np.isfinite(out["scores"]))
+
+    # verify exact Random-Effects GLS Wald z identity
+    expectedWaldVec = (muVec - 0.2) / np.sqrt(seVec * seVec + tauBgSq)
+    assert np.allclose(outByMode["wald"]["scores"], expectedWaldVec, rtol=1e-12, atol=1e-12)
+
+    # verify exact stabilized formula
+    expectedStabVec = (muVec - 0.2) / (seVec + 1.0)
+    assert np.allclose(outByMode["stabilized"]["scores"], expectedStabVec, rtol=1e-12, atol=1e-12)
+
+    # verify Student-t probit-z preserves sign of (mu - minEffect) and compresses finite-df tails
+    probitVec = outByMode["studentTProbit"]["scores"]
+    posMask = (muVec - 0.2) > 1e-6
+    negMask = (muVec - 0.2) < -1e-6
+    assert np.all(probitVec[posMask] > 0.0) and np.all(probitVec[negMask] < 0.0)
+    assert np.any(np.isfinite(stratumDfVec))
+    farPosMask = expectedWaldVec > 3.0
+    assert np.all(probitVec[farPosMask] <= expectedWaldVec[farPosMask] + 1e-12)
+
+    # verify exact per-locus Welch-Satterthwaite probit-z on m=3 constant stratum df = 12
+    z3Mat = zMat[:3, :2000].copy()
+    w3 = _gls.scoreCenteredGls(z3Mat, priorDf=10.0, minEffect=0.1, scoreMode="wald")
+    p3 = _gls.scoreCenteredGls(z3Mat, priorDf=10.0, minEffect=0.1, scoreMode="studentTProbit")
+    assert np.allclose(w3["stratumDf"], 12.0, rtol=1e-12)
+    tau3Sq = float(w3["bgSharedVar"])
+    se3SqVec = w3["standard_error"] ** 2
+    nuEff3Vec = 12.0 * (1.0 + tau3Sq / se3SqVec) ** 2
+    z3Vec = w3["scores"]
+    refLogSf3Vec = stats.t.logsf(np.abs(z3Vec), df=nuEff3Vec)
+    refProbit3Vec = np.where(z3Vec == 0.0, 0.0, np.sign(z3Vec) * (-sp_special.ndtri_exp(refLogSf3Vec)))
+    assert np.allclose(p3["scores"], refProbit3Vec, rtol=1e-9, atol=1e-10)
+
+    # pure independent noise without shared background drives tauBgSq near zero
+    zIndepMat = rng.normal(0.0, trueRepSd, size=(m, n))
+    indepOut = _gls.scoreCenteredGls(zIndepMat, scoreMode="wald")
+    assert math.sqrt(float(indepOut["bgSharedVar"])) < 0.06
 
 
+@pytest.mark.correctness
+def test_gls_score_modes_edge_cases_single_rep_constant_short_and_gaussian_limit():
+    from rocco import _gls
+
+    rng = np.random.default_rng(20261211)
+
+    # single-replicate fallback: infinite df Gaussian limit matches Wald z
+    rowMat = rng.normal(0.0, 0.4, size=(1, 2000))
+    rowMat[0, 300:340] += 3.0
+    w1 = _gls.scoreCenteredGls(rowMat, scoreMode="wald")
+    p1 = _gls.scoreCenteredGls(rowMat, scoreMode="studentTProbit")
+    assert np.isinf(w1["stratumDf"][0])
+    assert np.allclose(p1["scores"], w1["scores"], rtol=1e-12, atol=1e-12)
+
+    # constant zero matrix stays identically zero and finite across all modes
+    zeroMat = np.zeros((4, 256), dtype=np.float64)
+    for mode in ("stabilized", "wald", "studentTProbit"):
+        outZero = _gls.scoreCenteredGls(zeroMat, scoreMode=mode)
+        assert float(outZero["bgSharedVar"]) == 0.0
+        assert np.all(outZero["scores"] == 0.0)
+
+    # very short track (n = 8) stays finite across all modes
+    shortMat = rng.normal(0.0, 0.3, size=(3, 8))
+    for mode in ("stabilized", "wald", "studentTProbit"):
+        outShort = _gls.scoreCenteredGls(shortMat, scoreMode=mode)
+        assert outShort["scores"].shape == (8,)
+        assert np.all(np.isfinite(outShort["scores"]))
+
+    # homoscedastic m=5 matrix with nStrata=1 triggers w_s == 0 (infinite df) unconditionally
+    homoMat = rng.normal(0.0, 0.3, size=(5, 4000))
+    outHomoW = _gls.scoreCenteredGls(homoMat, nStrata=1, scoreMode="wald")
+    outHomoP = _gls.scoreCenteredGls(homoMat, nStrata=1, scoreMode="studentTProbit")
+    assert np.all(np.isinf(outHomoW["stratumDf"]))
+    assert np.allclose(outHomoP["scores"], outHomoW["scores"], rtol=1e-12, atol=1e-12)
+
+    # m=2 replicates with shared background recovers tau_bg and fallback stratumDf = 1 + priorDf
+    shared2Vec = rng.normal(0.0, 0.25, size=10_000)
+    z2Mat = shared2Vec[None, :] + rng.normal(0.0, 0.20, size=(2, 10_000))
+    z2Mat[:, 500:700] += 3.0
+    out2W = _gls.scoreCenteredGls(z2Mat, priorDf=10.0, scoreMode="wald")
+    assert np.allclose(out2W["stratumDf"], 11.0, rtol=1e-12)
+    assert 0.18 < np.sqrt(float(out2W["bgSharedVar"])) < 0.34
+
+    # sparse 75%-zero track recovers positive tau_bg without denominator collapse under baselineFloor
+    nSparse = 20_000
+    sparseMat = np.zeros((4, nSparse), dtype=np.float64)
+    activeBgMask = rng.random(nSparse) < 0.25
+    sharedRateVec = np.where(activeBgMask, rng.gamma(2.0, 0.8, size=nSparse), 0.0)
+    for j in range(4):
+        sparseMat[j] = rng.poisson(sharedRateVec)
+    for pStart in range(1000, nSparse - 1000, 1500):
+        sparseMat[:, pStart : pStart + 30] += rng.poisson(15.0, size=(4, 30))
+    for bf in (None, 1.0):
+        scW, detW = score_loci_wls(
+            sparseMat,
+            interval_bp=100,
+            baseline_window_bp=30_000,
+            baselineFloor=bf,
+            return_details=True,
+            scoreMode="wald",
+        )
+        scP = score_loci_wls(
+            sparseMat,
+            interval_bp=100,
+            baseline_window_bp=30_000,
+            baselineFloor=bf,
+            scoreMode="studentTProbit",
+        )
+        assert float(detW["bgSharedVar"]) > 0.02
+        assert float(np.min(scW)) > -10.0
+        assert float(np.min(scP)) > -10.0
+
+    # empty and detached sparse-peak tracks keep tau_bg at zero without broad-peak leakage
+    emptyVec = np.empty(0, dtype=np.float64)
+    assert _gls._estimateBgSharedVar(emptyVec, emptyVec) == (0.0, 0.0)
+    mu95Vec = np.concatenate([np.full(19_000, -1.0), rng.normal(3.0, 0.5, 1000)])
+    se95Vec = np.full(20_000, 0.05)
+    tau95Sq, _ = _gls._estimateBgSharedVar(mu95Vec, se95Vec)
+    assert tau95Sq == 0.0
+    mu75Vec = np.concatenate([np.full(15_000, -1.0), rng.normal(2.5, 0.5, 5_000)])
+    tau75Sq, _ = _gls._estimateBgSharedVar(mu75Vec, np.full(20_000, 0.15))
+    assert tau75Sq == 0.0
+    bgMixVec = np.concatenate(
+        [np.full(12_000, -1.0), np.maximum(-0.99, rng.normal(-0.6, 0.25, 2_000))]
+    )
+    muMixVec = np.concatenate([bgMixVec, rng.normal(3.0, 0.5, 6_000)])
+    tauMixSq, _ = _gls._estimateBgSharedVar(muMixVec, np.full(20_000, 0.10))
+    trueMixTau = float(np.sqrt(max(0.0, float(np.var(bgMixVec)) - 0.01)))
+    assert abs(float(np.sqrt(tauMixSq)) - trueMixTau) < 0.04
+
+    # invalid scoreMode raises ValueError at every API boundary
+    with pytest.raises(ValueError, match="scoreMode"):
+        _gls.scoreCenteredGls(shortMat, scoreMode="invalidMode")
+    with pytest.raises(ValueError, match="scoreMode"):
+        score_loci_wls(np.abs(shortMat), interval_bp=100, scoreMode="invalidMode")
+
+
+@pytest.mark.correctness
+def test_config_and_end_to_end_run_rocco_gls_score_modes(tmp_path):
+    chromSizes = {"chr1": 150_000}
+    sizesPath = tmp_path / "chrom.sizes"
+    sizesPath.write_text("chr1\t150000\n", encoding="utf-8")
+
+    bamPaths: list[str] = []
+    for rep in range(3):
+        repRng = np.random.default_rng(202612120 + rep)
+        reads: list[tuple[int, bool, int, str | None]] = []
+        for pos in repRng.integers(0, 149_900, size=2200):
+            reads.append((int(pos), bool(repRng.integers(0, 2)), 60, None))
+        for pStart in range(10_000, 140_000, 15_000):
+            for _ in range(70):
+                pos = int(repRng.integers(pStart, pStart + 500))
+                reads.append((pos, bool(repRng.integers(0, 2)), 60, None))
+            for _ in range(70):
+                pos = int(repRng.integers(pStart + 800, pStart + 1300))
+                reads.append((pos, bool(repRng.integers(0, 2)), 60, None))
+            for _ in range(45):
+                pos = int(repRng.integers(pStart, pStart + 1300))
+                reads.append((pos, bool(repRng.integers(0, 2)), 60, None))
+        bamPath = tmp_path / f"gls_rep{rep}.bam"
+        _write_single_end_bam(bamPath, chromSizes, {"chr1": reads})
+        bamPaths.append(str(bamPath))
+
+    baseCfg = {
+        "genomeParams": {
+            "chromSizesFile": str(sizesPath),
+            "useBlacklist": False,
+            "excludeForNorm": [],
+        },
+        "inputParams": {"bamFiles": bamPaths},
+        "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC", "threads": 1},
+        "peakParams": {
+            "lengthScaleBP": 1200,
+            "peakMode": "both",
+            "gammaMode": "auto",
+        },
+        "outputParams": {
+            "outputPrefix": str(tmp_path / "e2e_base"),
+            "writeSensitivity": True,
+        },
+    }
+
+    # verify invalid config override fails cleanly and explicit null falls back like gammaMode
+    with pytest.raises(ValueError, match="scoreMode"):
+        resolveConfig(applyConfigOverrides(baseCfg, ["peakParams.scoreMode=bogus"]))
+    nullModeCfg = resolveConfig(applyConfigOverrides(baseCfg, ["peakParams.scoreMode=null"]))
+    assert nullModeCfg.peakParams.scoreMode in {"stabilized", "wald", "studentTProbit"}
+
+    for mode in ("wald", "studentTProbit"):
+        overridden = applyConfigOverrides(
+            baseCfg,
+            [
+                f"peakParams.scoreMode={mode}",
+                f"outputParams.outputPrefix={tmp_path / f'e2e_{mode}'}",
+            ],
+        )
+        resolved = resolveConfig(overridden)
+        assert resolved.peakParams.scoreMode == mode
+        res = run_rocco(resolved)
+        bedLines = [
+            ln
+            for ln in Path(res["outputFile"]).read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        npLines = [
+            ln
+            for ln in Path(res["narrowPeakFile"]).read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        gpLines = [
+            ln
+            for ln in Path(res["gappedPeakFile"]).read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        # auto-gamma on baselineFloor RPGC tracks must preserve all planted peaks and broad parents
+        assert len(bedLines) >= 8
+        assert len(npLines) >= 8
+        assert len(gpLines) >= 1
+        for row in gpLines:
+            _assertValidBed12GappedPeakRow(row.split("\t"))
+        sensLines = Path(res["sensitivityFile"]).read_text(encoding="utf-8").splitlines()
+        hdr = sensLines[0].split("\t")
+        defIdx, jacIdx = hdr.index("isDefault"), hdr.index("jaccardVsDefault")
+        defRows = [
+            ln.split("\t")
+            for ln in sensLines[1:]
+            if ln.strip() and ln.split("\t")[defIdx] == "true"
+        ]
+        assert len(defRows) >= 4
+        assert all(float(r[jacIdx]) == pytest.approx(1.0, abs=1e-9) for r in defRows)
