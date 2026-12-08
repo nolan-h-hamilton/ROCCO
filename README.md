@@ -97,7 +97,7 @@ values typically increase peak resolution, and larger values can reduce noisy ca
 
 * `peakParams.scaleChromBudgets` (default: `1.0`, domain: `(0, inf.)`): scales the data-derived per-chromosome budgets up (`> 1.0`, less stringent) or down (`< 1.0`, more stringent)
 
-* `peakParams.gamma` (default: `0.5`, domain: `[0, inf.)`): controls peak resolution on the 100 bp reference grid (scaled automatically as `gamma * 100 / intervalSizeBP` for the DP) - smaller gammas yield finer, more numerous peaks.
+* `peakParams.gamma` (default: `1.0`, domain: `[0, inf.)`): controls peak resolution on the 100 bp reference grid (scaled automatically as `gamma * 100 / intervalSizeBP` for the DP) - smaller gammas yield finer, more numerous peaks.
 
 * `peakParams.lengthScaleBP` (default: `null`, domain: positive integer in bp): overrides automatic feature length-scale estimation, controlling the local background window, smoothing, and correlation span for budget estimation and peak significance scoring
 

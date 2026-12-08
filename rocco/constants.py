@@ -33,7 +33,7 @@ def rightTruncNormalSdScale(q: float) -> float:
     return float(1.0 / math.sqrt(max(varTrunc, 1.0e-12)))
 
 
-_DEFAULT_GAMMA: float = 0.5
+_DEFAULT_GAMMA: float = 1.0
 _GAMMA_REFERENCE_BIN_BP: int = 100
 _DEFAULT_SCALE_MULTIPLIER: float = 10.0
 _DEFAULT_SCORE_MODE: str = "studentTProbit"
