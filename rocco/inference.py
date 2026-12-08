@@ -1419,6 +1419,7 @@ def summarizeCalibrationBlock(
     applyLog2p1: bool = True,
     zThresholds: Sequence[float] = _DEFAULT_DAWID_SKENE_Z_THRESHOLDS,
     scoreMode: str = _DEFAULT_SCORE_MODE,
+    baselineFloor: float | None = None,
 ) -> dict[str, Any]:
     """Run the GLS and null-scale estimator on the edge-free interior of a 4w calibration block."""
     arrMat = check2dMatrix(
@@ -1442,6 +1443,14 @@ def summarizeCalibrationBlock(
         name="validMask",
         allowNone=True,
     )
+    applyLog2p1Val = checkBool(applyLog2p1, "applyLog2p1")
+    baselineFloorVal: float | None = None
+    if baselineFloor is not None:
+        baselineFloorVal = checkFloat(
+            baselineFloor,
+            "baselineFloor",
+            minVal=0.0 if applyLog2p1Val else None,
+        )
     interiorMask = np.zeros(nBlock, dtype=bool)
     interiorMask[iStart:iEnd] = True
     evalMask = interiorMask if validMaskArr is None else (validMaskArr & interiorMask)
@@ -1454,6 +1463,7 @@ def summarizeCalibrationBlock(
             "activeIdxVec": np.arange(m, dtype=np.int64),
             "numValidLoci": nEvalValid,
             "baselineWindowBP": int(baselineWindowBP),
+            "baselineFloor": baselineFloorVal,
             "sigOutVec": np.zeros(m, dtype=np.float64),
             "sharedBackgroundSd": 0.0,
             "sharedBackgroundIcc": 0.0,
@@ -1470,7 +1480,8 @@ def summarizeCalibrationBlock(
         eval_mask=evalMask,
         baseline_window_bp=baselineWindowBP,
         return_details=True,
-        applyLog2p1=applyLog2p1,
+        applyLog2p1=applyLog2p1Val,
+        baselineFloor=baselineFloorVal,
         scoreMode=scoreMode,
     )
     summary = _summarizeNullScaleCore(
@@ -1480,7 +1491,7 @@ def summarizeCalibrationBlock(
         scaleMultiplier=_DEFAULT_SCALE_MULTIPLIER,
         baselineWindowBP=baselineWindowBP,
         validMask=validMaskArr,
-        applyLog2p1=applyLog2p1,
+        applyLog2p1=applyLog2p1Val,
         zThresholds=zThresholds,
         priorVariance=scoreDetails["prior_variance"],
         sampleScales=scoreDetails["sample_scales"],
@@ -1498,6 +1509,7 @@ def summarizeCalibrationBlock(
         returnSubsampled=False,
         interiorStart=iStart,
         interiorEnd=iEnd,
+        baselineFloor=baselineFloorVal,
     )
     sigOutVec = np.asarray(summary["sigOutVec"], dtype=np.float64)
     activeIdxVec = np.asarray(summary["activeIdxVec"], dtype=np.int64)
@@ -1505,7 +1517,7 @@ def summarizeCalibrationBlock(
         int(summary["numValidLoci"]) >= 16
         and int(summary["hasVariation"]) != 0
         and activeIdxVec.size >= 3
-        and bool(np.all(sigOutVec > 0.0))
+        and bool(np.all(np.isfinite(sigOutVec) & (sigOutVec > 0.0)))
     )
     return {
         "valid": bool(isValid),
@@ -1514,6 +1526,7 @@ def summarizeCalibrationBlock(
         "activeIdxVec": activeIdxVec,
         "numValidLoci": int(summary["numValidLoci"]),
         "baselineWindowBP": int(summary["baselineWindowBP"]),
+        "baselineFloor": summary["baselineFloor"],
         "smoothBins": int(summary["smoothBins"]),
         "sigOutVec": sigOutVec,
         "sharedBackgroundSd": float(summary["sharedBackgroundSd"]),

@@ -4832,6 +4832,371 @@ def test_baseline_floor_desert_suppression_and_pipeline_wiring(tmp_path, monkeyp
 
 
 @pytest.mark.correctness
+def test_calibration_block_baseline_floor_alignment_and_eb_unbiasedness(tmp_path, monkeypatch):
+    rng = np.random.default_rng(20261214)
+    nBins, stepBP, scaleBP, wBP = 6000, 100, 3000.0, 30_000
+
+    # alternating desert and euchromatin chunks separate Path-1 GLS anchors from Path-3 null scales
+    mat = np.zeros((4, nBins), dtype=np.float64)
+    for chunkStart in range(0, nBins, 400):
+        dEnd = chunkStart + 160
+        for r in range(4):
+            nz = rng.random(160) < 0.25
+            mat[r, chunkStart:dEnd] = np.where(nz, rng.exponential(0.25, size=160), 0.0)
+        eStart = dEnd
+        eEnd = min(nBins, chunkStart + 400)
+        sharedVec = np.exp(rng.normal(0.0, 0.15, size=eEnd - eStart))
+        for r in range(4):
+            mat[r, eStart:eEnd] = rng.gamma(2.5, 0.7 * sharedVec)
+        mat[:, eStart + 80 : eStart + 92] += rng.gamma(6.0, 2.0, size=(4, 12))
+
+    # full-track summarizeCalibrationBlock matches summarizeChromosomeNullScale and disables GLS anchors under baselineFloor
+    blkFloor = ROCCO_INFERENCE.summarizeCalibrationBlock(
+        mat,
+        stepBP=stepBP,
+        scaleBP=scaleBP,
+        baselineWindowBP=wBP,
+        baselineFloor=1.0,
+    )
+    _, detFloor = score_loci_wls(
+        mat,
+        interval_bp=stepBP,
+        baseline_window_bp=wBP,
+        return_details=True,
+        baselineFloor=1.0,
+    )
+    chrFloor = summarizeChromosomeNullScale(
+        mat,
+        stepBP=stepBP,
+        scaleBP=scaleBP,
+        baselineWindowBP=wBP,
+        priorVariance=detFloor["prior_variance"],
+        sampleScales=detFloor["sample_scales"],
+        deadReplicates=detFloor["dead_replicates"],
+        bgReplicateVar=detFloor["bgReplicateVarVec"],
+        bgResidualAutocorr=detFloor["bgResidualAutocorrVec"],
+        glsMean=detFloor["mean"],
+        glsStandardError=detFloor["standard_error"],
+        baselineFloor=1.0,
+    )
+    chrStandalone = summarizeChromosomeNullScale(
+        mat,
+        stepBP=stepBP,
+        scaleBP=scaleBP,
+        baselineWindowBP=wBP,
+        sampleScales=detFloor["sample_scales"],
+        deadReplicates=detFloor["dead_replicates"],
+        baselineFloor=1.0,
+    )
+    assert blkFloor["valid"] is True
+    assert blkFloor["baselineFloor"] == pytest.approx(1.0)
+    assert np.allclose(blkFloor["sigOutVec"], chrFloor["sigOutVec"], rtol=1.0e-12, atol=1.0e-12)
+    assert np.allclose(blkFloor["sigOutVec"], chrStandalone["sigOutVec"], rtol=1.0e-12, atol=1.0e-12)
+    assert blkFloor["sharedBackgroundSd"] == pytest.approx(chrFloor["sharedBackgroundSd"], rel=1.0e-12, abs=1.0e-12)
+    assert blkFloor["sharedBackgroundIcc"] == pytest.approx(chrFloor["sharedBackgroundIcc"], rel=1.0e-12, abs=1.0e-12)
+
+    # interior-trimmed slice with partial validMask matches direct score_loci_wls plus _summarizeNullScaleCore
+    iStart, iEnd = 400, 5600
+    validMaskVec = np.ones(nBins, dtype=bool)
+    validMaskVec[1000:1150] = False
+    validMaskVec[4200:4320] = False
+    interiorMaskVec = np.zeros(nBins, dtype=bool)
+    interiorMaskVec[iStart:iEnd] = True
+    evalMaskVec = validMaskVec & interiorMaskVec
+    blkTrim = ROCCO_INFERENCE.summarizeCalibrationBlock(
+        mat,
+        stepBP=stepBP,
+        scaleBP=scaleBP,
+        baselineWindowBP=wBP,
+        validMask=validMaskVec,
+        interiorStart=iStart,
+        interiorEnd=iEnd,
+        baselineFloor=1.0,
+    )
+    _, detTrim = score_loci_wls(
+        mat,
+        interval_bp=stepBP,
+        valid_mask=validMaskVec,
+        eval_mask=evalMaskVec,
+        baseline_window_bp=wBP,
+        return_details=True,
+        baselineFloor=1.0,
+    )
+    coreTrim = ROCCO_INFERENCE._summarizeNullScaleCore(
+        mat,
+        stepBP=stepBP,
+        scaleBP=scaleBP,
+        scaleMultiplier=ROCCO_INFERENCE._DEFAULT_SCALE_MULTIPLIER,
+        baselineWindowBP=wBP,
+        validMask=validMaskVec,
+        applyLog2p1=True,
+        zThresholds=ROCCO_INFERENCE._DEFAULT_DAWID_SKENE_Z_THRESHOLDS,
+        priorVariance=detTrim["prior_variance"],
+        sampleScales=detTrim["sample_scales"],
+        deadReplicates=detTrim["dead_replicates"],
+        bgReplicateVar=detTrim["bgReplicateVarVec"],
+        bgResidualAutocorr=detTrim["bgResidualAutocorrVec"],
+        glsMean=detTrim["mean"],
+        glsStandardError=detTrim["standard_error"],
+        minBudget=ROCCO_INFERENCE._DEFAULT_MIN_BUDGET,
+        maxBudget=ROCCO_INFERENCE._DEFAULT_MAX_BUDGET,
+        minLogLikGain=ROCCO_INFERENCE._DEFAULT_MIN_LOG_LIK_GAIN,
+        minClassSeparation=ROCCO_INFERENCE._DEFAULT_MIN_CLASS_SEPARATION,
+        nSpatialBlocks=0,
+        maxSubsample=ROCCO_INFERENCE._DEFAULT_BUDGET_SUBSAMPLE,
+        returnSubsampled=False,
+        interiorStart=iStart,
+        interiorEnd=iEnd,
+        baselineFloor=1.0,
+    )
+    assert np.allclose(blkTrim["sigOutVec"], coreTrim["sigOutVec"], rtol=1.0e-12, atol=1.0e-12)
+    assert blkTrim["sharedBackgroundIcc"] == pytest.approx(coreTrim["sharedBackgroundIcc"], rel=1.0e-12, abs=1.0e-12)
+
+    # unfloored summarizeCalibrationBlock keeps GLS null anchors active and matches unfloored chromosome summary
+    blkUnfl = ROCCO_INFERENCE.summarizeCalibrationBlock(
+        mat,
+        stepBP=stepBP,
+        scaleBP=scaleBP,
+        baselineWindowBP=wBP,
+        baselineFloor=None,
+    )
+    _, detUnfl = score_loci_wls(
+        mat,
+        interval_bp=stepBP,
+        baseline_window_bp=wBP,
+        return_details=True,
+        baselineFloor=None,
+    )
+    chrUnfl = summarizeChromosomeNullScale(
+        mat,
+        stepBP=stepBP,
+        scaleBP=scaleBP,
+        baselineWindowBP=wBP,
+        priorVariance=detUnfl["prior_variance"],
+        sampleScales=detUnfl["sample_scales"],
+        deadReplicates=detUnfl["dead_replicates"],
+        bgReplicateVar=detUnfl["bgReplicateVarVec"],
+        bgResidualAutocorr=detUnfl["bgResidualAutocorrVec"],
+        glsMean=detUnfl["mean"],
+        glsStandardError=detUnfl["standard_error"],
+        baselineFloor=None,
+    )
+    assert np.allclose(blkUnfl["sigOutVec"], chrUnfl["sigOutVec"], rtol=1.0e-12, atol=1.0e-12)
+    assert float(np.median(blkFloor["sigOutVec"])) > float(np.median(blkUnfl["sigOutVec"])) * 1.15
+
+    # reject invalid baselineFloor values both on full tracks and before the short-interior early return
+    for badFloor in (-0.5, float("nan"), float("inf"), True):
+        with pytest.raises((ValueError, TypeError)):
+            ROCCO_INFERENCE.summarizeCalibrationBlock(
+                mat, stepBP=stepBP, scaleBP=scaleBP, baselineWindowBP=wBP, baselineFloor=badFloor
+            )
+        with pytest.raises((ValueError, TypeError)):
+            ROCCO_INFERENCE.summarizeCalibrationBlock(
+                mat,
+                stepBP=stepBP,
+                scaleBP=scaleBP,
+                baselineWindowBP=wBP,
+                interiorStart=0,
+                interiorEnd=10,
+                baselineFloor=badFloor,
+            )
+    blkSigned = ROCCO_INFERENCE.summarizeCalibrationBlock(
+        np.log2(mat + 1.0) - 1.0,
+        stepBP=stepBP,
+        scaleBP=scaleBP,
+        baselineWindowBP=wBP,
+        applyLog2p1=False,
+        baselineFloor=-0.5,
+    )
+    assert blkSigned["valid"] is True and blkSigned["baselineFloor"] == pytest.approx(-0.5)
+
+    # end-to-end run_rocco wires resolved baselineFloor into summarizeCalibrationBlock across all norm modes
+    sizesPath, tBams, cBams = _make_control_bams(tmp_path, 20261214)
+    seenCalFloors: list[float | None] = []
+    seenWlsFloors: list[float | None] = []
+    seenBudFloors: list[float | None] = []
+    sampleCalls = 0
+    realCal = ROCCO_IMPL.summarizeCalibrationBlock
+    realWls = ROCCO_IMPL.score_loci_wls
+    realSumm = ROCCO_IMPL.summarizeChromosomeNullScale
+    realSample = ROCCO_IMPL.sampleCalibrationBlocks
+
+    def _spyCal(*args, **kwargs):
+        seenCalFloors.append(kwargs.get("baselineFloor"))
+        return realCal(*args, **kwargs)
+
+    def _spyWls(*args, **kwargs):
+        seenWlsFloors.append(kwargs.get("baselineFloor"))
+        return realWls(*args, **kwargs)
+
+    def _spySumm(*args, **kwargs):
+        seenBudFloors.append(kwargs.get("baselineFloor"))
+        return realSumm(*args, **kwargs)
+
+    def _spySample(*args, **kwargs):
+        nonlocal sampleCalls
+        sampleCalls += 1
+        return realSample(*args, **kwargs)
+
+    monkeypatch.setattr(ROCCO_IMPL, "summarizeCalibrationBlock", _spyCal)
+    monkeypatch.setattr(ROCCO_IMPL, "score_loci_wls", _spyWls)
+    monkeypatch.setattr(ROCCO_IMPL, "summarizeChromosomeNullScale", _spySumm)
+    monkeypatch.setattr(ROCCO_IMPL, "sampleCalibrationBlocks", _spySample)
+
+    baseCfg = {
+        "genomeParams": {"chromSizesFile": str(sizesPath), "useBlacklist": False, "excludeForNorm": []},
+        "inputParams": {"bamFiles": tBams},
+        "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC", "scaleFactor": 2.5, "threads": 1},
+        "peakParams": {"lengthScaleBP": 1200, "peakMode": None},
+        "outputParams": {"outputFile": str(tmp_path / "cal_rpgc.bed"), "writeSensitivity": False},
+    }
+    run_rocco(baseCfg)
+    assert sampleCalls == 1
+    assert len(seenCalFloors) >= 1 and all(f == pytest.approx(2.5) for f in seenCalFloors)
+    assert seenWlsFloors == [pytest.approx(2.5)] and seenBudFloors == [pytest.approx(2.5)]
+
+    cpmPriorsByMem = {}
+    cpmFloorByMem = {}
+    for lowMem in (False, True):
+        seenCalFloors.clear()
+        seenWlsFloors.clear()
+        seenBudFloors.clear()
+        sampleCalls = 0
+        cpmCfg = resolveConfig({
+            **baseCfg,
+            "countingParams": {"intervalSizeBP": 100, "normMethod": "CPM", "threads": 1, "lowMemory": lowMem},
+            "outputParams": {"outputFile": str(tmp_path / f"cal_cpm_{lowMem}.bed"), "writeSensitivity": False},
+        })
+        cache, _ = ROCCO_IMPL._build_chrom_cache(cpmCfg)
+        assert sampleCalls == (2 if lowMem else 1)
+        assert len(seenWlsFloors) == 1 and seenWlsFloors[0] is not None and seenWlsFloors[0] > 0.0
+        assert len(seenCalFloors) >= 1 and all(f == pytest.approx(seenWlsFloors[0]) for f in seenCalFloors)
+        assert seenBudFloors == seenWlsFloors
+        cpmFloorByMem[lowMem] = float(seenWlsFloors[0])
+        cpmPriorsByMem[lowMem] = np.asarray(cache["chr1"]["blockPrior"]["gwNullSds"], dtype=np.float64)
+    assert cpmFloorByMem[True] == pytest.approx(cpmFloorByMem[False], rel=1.0e-5)
+    assert np.allclose(cpmPriorsByMem[True], cpmPriorsByMem[False], rtol=1.0e-4, atol=1.0e-5)
+
+    seenCalFloors.clear()
+    seenWlsFloors.clear()
+    seenBudFloors.clear()
+    sampleCalls = 0
+    run_rocco({
+        **baseCfg,
+        "inputParams": {"bamFiles": tBams, "bamFilesControl": cBams},
+        "outputParams": {"outputFile": str(tmp_path / "cal_ctrl.bed"), "writeSensitivity": False},
+    })
+    assert sampleCalls == 1
+    assert len(seenCalFloors) >= 1 and all(f is None for f in seenCalFloors)
+    assert seenWlsFloors == [None] and seenBudFloors == [None]
+
+    # empty calibration blocks under control-free CPM fall back cleanly to baselineFloor=None without a second scan
+    def _emptySample(*args, **kwargs):
+        nonlocal sampleCalls
+        sampleCalls += 1
+        return iter(())
+
+    monkeypatch.setattr(ROCCO_IMPL, "sampleCalibrationBlocks", _emptySample)
+    for lowMem in (False, True):
+        seenCalFloors.clear()
+        seenWlsFloors.clear()
+        seenBudFloors.clear()
+        sampleCalls = 0
+        emptyCache, _ = ROCCO_IMPL._build_chrom_cache(
+            resolveConfig({
+                **baseCfg,
+                "countingParams": {"intervalSizeBP": 100, "normMethod": "CPM", "threads": 1, "lowMemory": lowMem},
+                "outputParams": {"outputFile": str(tmp_path / f"cal_empty_{lowMem}.bed"), "writeSensitivity": False},
+            })
+        )
+        assert sampleCalls == 1
+        assert seenCalFloors == [] and seenWlsFloors == [None] and seenBudFloors == [None]
+        assert emptyCache["chr1"]["blockPrior"]["valid"] is False
+
+    # multi-chromosome control-free desert plus euchromatin cohort aligns gwNullSds with sigOutVec without inflating sigmaAuto
+    monkeypatch.undo()
+    nChroms, nChromBins = 6, 8000
+    chromSummaries: dict[str, dict] = {}
+    alignedBlocks: list[dict] = []
+    unalignedBlocks: list[dict] = []
+    for cIdx in range(nChroms):
+        cMat = np.zeros((4, nChromBins), dtype=np.float64)
+        for chunkStart in range(0, nChromBins, 400):
+            dEnd = chunkStart + 160
+            for r in range(4):
+                nz = rng.random(160) < 0.25
+                cMat[r, chunkStart:dEnd] = np.where(nz, rng.exponential(0.25, size=160), 0.0)
+            eStart = dEnd
+            eEnd = min(nChromBins, chunkStart + 400)
+            sharedVec = np.exp(rng.normal(0.0, 0.15, size=eEnd - eStart))
+            for r in range(4):
+                cMat[r, eStart:eEnd] = rng.gamma(2.5, 0.7 * sharedVec)
+            cMat[:, eStart + 80 : eStart + 92] += rng.gamma(6.0, 2.0, size=(4, 12))
+
+        _, cDet = score_loci_wls(
+            cMat, interval_bp=stepBP, baseline_window_bp=wBP, return_details=True, baselineFloor=1.0
+        )
+        chromSummaries[f"chr{cIdx + 1}"] = summarizeChromosomeNullScale(
+            cMat,
+            stepBP=stepBP,
+            scaleBP=scaleBP,
+            baselineWindowBP=wBP,
+            priorVariance=cDet["prior_variance"],
+            sampleScales=cDet["sample_scales"],
+            deadReplicates=cDet["dead_replicates"],
+            bgReplicateVar=cDet["bgReplicateVarVec"],
+            bgResidualAutocorr=cDet["bgResidualAutocorrVec"],
+            glsMean=cDet["mean"],
+            glsStandardError=cDet["standard_error"],
+            baselineFloor=1.0,
+        )
+        for bStart in range(0, nChromBins - 1200 + 1, 1000):
+            blkMat = cMat[:, bStart : bStart + 1200]
+            alignedBlocks.append(
+                ROCCO_INFERENCE.summarizeCalibrationBlock(
+                    blkMat,
+                    stepBP=stepBP,
+                    scaleBP=scaleBP,
+                    baselineWindowBP=wBP,
+                    interiorStart=150,
+                    interiorEnd=1050,
+                    baselineFloor=1.0,
+                )
+            )
+            unalignedBlocks.append(
+                ROCCO_INFERENCE.summarizeCalibrationBlock(
+                    blkMat,
+                    stepBP=stepBP,
+                    scaleBP=scaleBP,
+                    baselineWindowBP=wBP,
+                    interiorStart=150,
+                    interiorEnd=1050,
+                    baselineFloor=None,
+                )
+            )
+
+    alignedPrior = ROCCO_INFERENCE.aggregateBlockPrior(alignedBlocks)
+    unalignedPrior = ROCCO_INFERENCE.aggregateBlockPrior(unalignedBlocks)
+    ebAligned = moderateChromosomeNullScales(chromSummaries, blockPrior=alignedPrior)
+    ebUnaligned = moderateChromosomeNullScales(chromSummaries, blockPrior=unalignedPrior)
+
+    chromMedSigVec = np.median(
+        np.vstack([chromSummaries[c]["sigOutVec"] for c in chromSummaries]), axis=0
+    )
+    chromMedIcc = float(
+        np.median([chromSummaries[c]["sharedBackgroundIcc"] for c in chromSummaries])
+    )
+    assert alignedPrior["valid"] is True
+    assert np.allclose(alignedPrior["gwNullSds"], chromMedSigVec, rtol=0.05)
+    assert alignedPrior["sharedBackgroundIcc"] == pytest.approx(chromMedIcc, abs=0.05)
+    assert all(abs(ebAligned["perChrom"][c]["dBar"]) < 0.05 for c in chromSummaries)
+    assert ebAligned["autosomalDispersion"] < 0.05
+    # confirm the old unaligned Path-1 prior systematically biased dBar and inflated sigmaAuto
+    assert ebUnaligned["autosomalDispersion"] > 0.25
+    assert ebAligned["autosomalDispersion"] < 0.2 * ebUnaligned["autosomalDispersion"]
+
+
+@pytest.mark.correctness
 def test_budget_mode_proportional_and_flat(tmp_path, monkeypatch):
     # flat mode applies explicit budget * scaleChromBudgets uniformly across all chromosomes
     chromCache = {

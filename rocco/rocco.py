@@ -526,46 +526,108 @@ def _build_chrom_cache(
             else None
         )
 
+        # floor control-free local baselines at genome-wide average coverage to prevent closed-chromatin zero collapse
+        needBlockMeanFloor = False
+        if inputCfg.hasControls:
+            baselineFloor: float | None = None
+            baselineFloorSource = "disabled_controls"
+        elif str(normMeta.get("method", "")).upper() == "RPGC":
+            baselineFloor = float(countingCfg.scaleFactor)
+            baselineFloorSource = "rpgc_scale_factor"
+        else:
+            baselineFloor = None
+            baselineFloorSource = "unavailable"
+            needBlockMeanFloor = True
+
         # build genome-wide 4w block prior across normalization chromosomes before per-chrom reads
         blockSummaries: list[dict[str, Any]] = []
-        blockRawSum = 0.0
-        blockRawCount = 0
         if len(inputCfg.samples) >= 3:
-            for calBlock in sampleCalibrationBlocks(
-                reader,
-                normalization,
-                config,
-                baselineWindowBP,
-                chromSizes=genomeCfg.chromSizes,
-                blacklistRanges=genomeCfg.blacklistRanges,
-                scaleFactor=readScaleFactor,
-                nBlocks=_DEFAULT_PRIOR_BLOCK_COUNT,
-                lowMemory=lowMemory,
-            ):
-                blockControlsApplied = bool(calBlock.get("controlsApplied", False))
-                blkStart = int(calBlock["interiorStart"])
-                blkEnd = int(calBlock["interiorEnd"])
-                if not blockControlsApplied:
-                    blkValidMask = np.asarray(calBlock["validMask"], dtype=bool)[blkStart:blkEnd]
-                    if np.any(blkValidMask):
-                        blkSliceMat = calBlock["normMatrix"][:, blkStart:blkEnd][:, blkValidMask]
-                        blockRawSum += float(np.sum(blkSliceMat, dtype=np.float64))
-                        blockRawCount += int(blkSliceMat.size)
-                blockSummaries.append(
-                    summarizeCalibrationBlock(
-                        calBlock["normMatrix"],
-                        stepBP=int(calBlock["binSizeBP"]),
-                        scaleBP=float(lengthScaleMeta["scaleBP"]),
-                        baselineWindowBP=baselineWindowBP,
-                        validMask=calBlock["validMask"],
-                        interiorStart=blkStart,
-                        interiorEnd=blkEnd,
-                        priorDf=peakCfg.scorePriorDF,
-                        minEffect=peakCfg.scoreMinEffect,
-                        applyLog2p1=not blockControlsApplied,
-                        scoreMode=peakCfg.scoreMode,
-                    )
+            def _iterCalibrationBlocks():
+                return sampleCalibrationBlocks(
+                    reader,
+                    normalization,
+                    config,
+                    baselineWindowBP,
+                    chromSizes=genomeCfg.chromSizes,
+                    blacklistRanges=genomeCfg.blacklistRanges,
+                    scaleFactor=readScaleFactor,
+                    nBlocks=_DEFAULT_PRIOR_BLOCK_COUNT,
+                    lowMemory=lowMemory,
                 )
+
+            def _summarizeCalBlock(
+                calBlock: Mapping[str, Any],
+                floorVal: float | None,
+            ) -> dict[str, Any]:
+                blockControlsApplied = bool(calBlock.get("controlsApplied", False))
+                return summarizeCalibrationBlock(
+                    calBlock["normMatrix"],
+                    stepBP=int(calBlock["binSizeBP"]),
+                    scaleBP=float(lengthScaleMeta["scaleBP"]),
+                    baselineWindowBP=baselineWindowBP,
+                    validMask=calBlock["validMask"],
+                    interiorStart=int(calBlock["interiorStart"]),
+                    interiorEnd=int(calBlock["interiorEnd"]),
+                    priorDf=peakCfg.scorePriorDF,
+                    minEffect=peakCfg.scoreMinEffect,
+                    applyLog2p1=not blockControlsApplied,
+                    baselineFloor=None if blockControlsApplied else floorVal,
+                    scoreMode=peakCfg.scoreMode,
+                )
+
+            if needBlockMeanFloor:
+                blockRawSum = 0.0
+                blockRawCount = 0
+                nSampledBlocks = 0
+                cachedBlocks: list[dict[str, Any] | None] = []
+                for calBlock in _iterCalibrationBlocks():
+                    nSampledBlocks += 1
+                    if not bool(calBlock.get("controlsApplied", False)):
+                        blkStart = int(calBlock["interiorStart"])
+                        blkEnd = int(calBlock["interiorEnd"])
+                        blkValidMask = np.asarray(
+                            calBlock["validMask"], dtype=bool
+                        )[blkStart:blkEnd]
+                        if np.any(blkValidMask):
+                            blkSliceMat = calBlock["normMatrix"][:, blkStart:blkEnd][
+                                :, blkValidMask
+                            ]
+                            blockRawSum += float(np.sum(blkSliceMat, dtype=np.float64))
+                            blockRawCount += int(blkSliceMat.size)
+                    if not lowMemory:
+                        cachedBlocks.append(calBlock)
+                if blockRawCount > 0:
+                    meanRawVal = blockRawSum / float(blockRawCount)
+                    if math.isfinite(meanRawVal) and meanRawVal > 0.0:
+                        baselineFloor = float(meanRawVal)
+                        baselineFloorSource = "calibration_blocks_mean"
+                if lowMemory:
+                    if nSampledBlocks > 0:
+                        # re-stream deterministic blocks under lowMemory so peak RAM stays O(1 block)
+                        for calBlock in _iterCalibrationBlocks():
+                            blockSummaries.append(
+                                _summarizeCalBlock(calBlock, baselineFloor)
+                            )
+                else:
+                    for blkIdx in range(len(cachedBlocks)):
+                        calBlock = cachedBlocks[blkIdx]
+                        cachedBlocks[blkIdx] = None
+                        if calBlock is not None:
+                            blockSummaries.append(
+                                _summarizeCalBlock(calBlock, baselineFloor)
+                            )
+                    cachedBlocks.clear()
+            else:
+                for calBlock in _iterCalibrationBlocks():
+                    blockSummaries.append(_summarizeCalBlock(calBlock, baselineFloor))
+
+        if baselineFloor is not None:
+            logger.info(
+                "Genome-wide baseline floor: %.4g (%s, log2p1=%.4f)",
+                baselineFloor,
+                baselineFloorSource,
+                math.log2(max(baselineFloor, 0.0) + 1.0),
+            )
         blockPrior = aggregateBlockPrior(blockSummaries)
         if blockPrior["valid"]:
             logger.info(
@@ -576,32 +638,6 @@ def _build_chrom_cache(
                 float(blockPrior["blockDispersion"]),
                 float(blockPrior["sharedBackgroundIcc"]),
                 [round(x, 4) for x in blockPrior["gwNullSds"]],
-            )
-
-        # floor control-free local baselines at genome-wide average coverage to prevent closed-chromatin zero collapse
-        if inputCfg.hasControls:
-            baselineFloor: float | None = None
-            baselineFloorSource = "disabled_controls"
-        elif str(normMeta.get("method", "")).upper() == "RPGC":
-            baselineFloor = float(countingCfg.scaleFactor)
-            baselineFloorSource = "rpgc_scale_factor"
-        elif blockRawCount > 0:
-            meanRawVal = blockRawSum / float(blockRawCount)
-            if math.isfinite(meanRawVal) and meanRawVal > 0.0:
-                baselineFloor = float(meanRawVal)
-                baselineFloorSource = "calibration_blocks_mean"
-            else:
-                baselineFloor = None
-                baselineFloorSource = "unavailable"
-        else:
-            baselineFloor = None
-            baselineFloorSource = "unavailable"
-        if baselineFloor is not None:
-            logger.info(
-                "Genome-wide baseline floor: %.4g (%s, log2p1=%.4f)",
-                baselineFloor,
-                baselineFloorSource,
-                math.log2(max(baselineFloor, 0.0) + 1.0),
             )
 
         budgetSummaries: dict[str, dict[str, Any]] = {}
