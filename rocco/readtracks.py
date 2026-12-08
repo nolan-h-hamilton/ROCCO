@@ -437,20 +437,25 @@ def _estimateSizeFactorNormalization(
     return norm, meta
 
 
-def buildNormalization(
+def _buildNormalizationFromParams(
     reader: ccounts.Reader,
-    config: RoccoConfig,
+    *,
+    normMethod: str,
+    scaleFactor: float,
+    treatmentIDs: tuple[str, ...],
+    controlIDs: tuple[str, ...],
+    normChroms: Sequence[str],
     chromSizes: Mapping[str, int],
     blacklistRanges: Mapping[str, Sequence[tuple[int, int]]] | None = None,
+    effectiveGenomeSizeBP: int | None = None,
+    fixControl: bool = False,
+    pseudocount: float = 1.0,
 ) -> tuple[ccounts.Normalization | PairedNormalization | None, dict[str, Any]]:
-    """Build a ccounts.Normalization (or PairedNormalization when controls exist) over the shared normalization territory."""
-    counting = config.countingParams
-    inputCfg = config.inputParams
-    hasControls = inputCfg.hasControls
-    normMethod = counting.normMethod
-    scaleFactor = float(counting.scaleFactor)
-    treatmentIDs = tuple(sample.name for sample in inputCfg.samples)
-    controlIDs = tuple(sample.name for sample in inputCfg.controlSamples)
+    """Build a ccounts.Normalization (or PairedNormalization when controls exist) from explicit parameters."""
+    hasControls = len(controlIDs) > 0
+    scaleVal = float(scaleFactor)
+    fixCtrlVal = bool(fixControl)
+    pcVal = float(pseudocount)
 
     if normMethod == "NONE":
         if hasControls:
@@ -458,41 +463,41 @@ def buildNormalization(
                 treatmentIDs=treatmentIDs,
                 controlIDs=controlIDs,
                 pairNormalizations=None,
-                pseudocount=float(counting.pseudocount),
-                scaleFactor=scaleFactor,
-                fixControl=bool(counting.fixControl),
+                pseudocount=pcVal,
+                scaleFactor=scaleVal,
+                fixControl=fixCtrlVal,
                 method="NONE",
             )
             return pairedNorm, {
                 "method": "NONE",
-                "scaleFactor": scaleFactor,
+                "scaleFactor": scaleVal,
                 "usedChromosomes": (),
                 "controlsPresent": True,
-                "fixControl": bool(counting.fixControl),
-                "pseudocount": float(counting.pseudocount),
+                "fixControl": fixCtrlVal,
+                "pseudocount": pcVal,
             }
         return None, {
             "method": "NONE",
-            "scaleFactor": scaleFactor,
+            "scaleFactor": scaleVal,
             "usedChromosomes": (),
         }
 
-    normChroms = list(config.genomeParams.normalizationChromosomes)
-    if not normChroms:
+    normChromList = list(normChroms)
+    if not normChromList:
         raise ValueError(
             "No normalization chromosomes remain after applying `genomeParams.excludeForNorm`"
         )
-    territory = reader.commonFeatureTerritory(chromosomes=normChroms)
+    territory = reader.commonFeatureTerritory(chromosomes=normChromList)
     usedChroms = tuple(territory["usedChromosomes"])
     if not usedChroms:
         raise ValueError(
             "No normalization chromosomes are shared by the input sources and requested territory"
         )
-    if set(usedChroms) != set(normChroms):
+    if set(usedChroms) != set(normChromList):
         logger.info(
             "Normalization territory restricted to shared contigs: used=%d of %d requested",
             len(usedChroms),
-            len(normChroms),
+            len(normChromList),
         )
 
     if normMethod == "SF":
@@ -512,7 +517,7 @@ def buildNormalization(
             for treatID, ctrlID in zip(treatmentIDs, controlIDs):
                 aVal = factorByID[treatID]
                 bVal = factorByID[ctrlID]
-                if counting.fixControl:
+                if fixCtrlVal:
                     fTreat = 1.0 if aVal >= bVal else aVal / bVal
                     fCtrl = 1.0
                 else:
@@ -522,24 +527,24 @@ def buildNormalization(
                 pairNorms.append(
                     ccounts.Normalization.fromFactors(
                         (treatID, ctrlID),
-                        (fTreat * scaleFactor, fCtrl * scaleFactor),
+                        (fTreat * scaleVal, fCtrl * scaleVal),
                     )
                 )
             pairedNorm = PairedNormalization(
                 treatmentIDs=treatmentIDs,
                 controlIDs=controlIDs,
                 pairNormalizations=tuple(pairNorms),
-                pseudocount=float(counting.pseudocount),
-                scaleFactor=scaleFactor,
-                fixControl=bool(counting.fixControl),
+                pseudocount=pcVal,
+                scaleFactor=scaleVal,
+                fixControl=fixCtrlVal,
                 method="SF",
             )
             meta = {
                 **sfMeta,
-                "scaleFactor": scaleFactor,
+                "scaleFactor": scaleVal,
                 "controlsPresent": True,
-                "fixControl": bool(counting.fixControl),
-                "pseudocount": float(counting.pseudocount),
+                "fixControl": fixCtrlVal,
+                "pseudocount": pcVal,
                 "pairFactors": [p.sourceFactors.tolist() for p in pairNorms],
             }
             return pairedNorm, meta
@@ -548,13 +553,15 @@ def buildNormalization(
             usedChroms,
             chromSizes,
             blacklistRanges,
-            scaleFactor,
+            scaleVal,
         )
 
     totals = reader.libraryTotals(chromosomes=usedChroms)
     checkLibraryTotals(totals, normMethod=normMethod)
     if normMethod == "RPGC":
-        egsBP = int(config.genomeParams.effectiveGenomeSizeBP)
+        if effectiveGenomeSizeBP is None:
+            raise ValueError("RPGC normalization requires `effectiveGenomeSizeBP`")
+        egsBP = int(effectiveGenomeSizeBP)
         jointNorm = ccounts.Normalization.fromTotals(
             totals,
             method="RPGC",
@@ -570,9 +577,9 @@ def buildNormalization(
                 jointNorm.forPair(
                     treatID,
                     ctrlID,
-                    fixReference=bool(counting.fixControl),
+                    fixReference=fixCtrlVal,
                 ),
-                scaleFactor,
+                scaleVal,
             )
             for treatID, ctrlID in zip(treatmentIDs, controlIDs)
         )
@@ -580,41 +587,65 @@ def buildNormalization(
             treatmentIDs=treatmentIDs,
             controlIDs=controlIDs,
             pairNormalizations=pairNormsTuple,
-            pseudocount=float(counting.pseudocount),
-            scaleFactor=scaleFactor,
-            fixControl=bool(counting.fixControl),
+            pseudocount=pcVal,
+            scaleFactor=scaleVal,
+            fixControl=fixCtrlVal,
             method=normMethod,
         )
         meta = {
             "method": normMethod,
             "usedChromosomes": usedChroms,
-            "scaleFactor": scaleFactor,
+            "scaleFactor": scaleVal,
             "effectiveGenomeSizeBP": (
-                int(config.genomeParams.effectiveGenomeSizeBP)
-                if normMethod == "RPGC"
+                int(effectiveGenomeSizeBP)
+                if normMethod == "RPGC" and effectiveGenomeSizeBP is not None
                 else None
             ),
             "controlsPresent": True,
-            "fixControl": bool(counting.fixControl),
-            "pseudocount": float(counting.pseudocount),
+            "fixControl": fixCtrlVal,
+            "pseudocount": pcVal,
             "sourceFactors": jointNorm.sourceFactors.tolist(),
             "pairFactors": [p.sourceFactors.tolist() for p in pairNormsTuple],
         }
         return pairedNorm, meta
 
-    norm = _scaleNormalization(jointNorm, scaleFactor)
+    norm = _scaleNormalization(jointNorm, scaleVal)
     meta = {
         "method": normMethod,
         "usedChromosomes": usedChroms,
-        "scaleFactor": scaleFactor,
+        "scaleFactor": scaleVal,
         "effectiveGenomeSizeBP": (
-            int(config.genomeParams.effectiveGenomeSizeBP)
-            if normMethod == "RPGC"
+            int(effectiveGenomeSizeBP)
+            if normMethod == "RPGC" and effectiveGenomeSizeBP is not None
             else None
         ),
         "sourceFactors": norm.sourceFactors.tolist(),
     }
     return norm, meta
+
+
+def buildNormalization(
+    reader: ccounts.Reader,
+    config: RoccoConfig,
+    chromSizes: Mapping[str, int],
+    blacklistRanges: Mapping[str, Sequence[tuple[int, int]]] | None = None,
+) -> tuple[ccounts.Normalization | PairedNormalization | None, dict[str, Any]]:
+    """Build a ccounts.Normalization (or PairedNormalization when controls exist) over the shared normalization territory."""
+    counting = config.countingParams
+    inputCfg = config.inputParams
+    return _buildNormalizationFromParams(
+        reader,
+        normMethod=counting.normMethod,
+        scaleFactor=float(counting.scaleFactor),
+        treatmentIDs=tuple(sample.name for sample in inputCfg.samples),
+        controlIDs=tuple(sample.name for sample in inputCfg.controlSamples),
+        normChroms=config.genomeParams.normalizationChromosomes,
+        chromSizes=chromSizes,
+        blacklistRanges=blacklistRanges,
+        effectiveGenomeSizeBP=config.genomeParams.effectiveGenomeSizeBP,
+        fixControl=bool(counting.fixControl),
+        pseudocount=float(counting.pseudocount),
+    )
 
 
 def _longTrueRunMask(flagVec: np.ndarray, minBins: int) -> np.ndarray:
@@ -1339,34 +1370,40 @@ def _coveredRangeFullyBlacklisted(
     return len(merged) == 1 and merged[0][0] == 0 and merged[0][1] >= nBins
 
 
-def estimateLengthScale(
+def _estimateLengthScaleFromParams(
     reader: ccounts.Reader,
-    config: RoccoConfig,
-    chromSizes: Mapping[str, int] | None = None,
-    blacklistRanges: Mapping[str, Sequence[tuple[int, int]]] | None = None,
     *,
+    treatmentIDs: Sequence[str],
+    hasH5AD: bool,
+    configChromosomes: Sequence[str],
+    excludeForNorm: Sequence[str],
+    lengthScaleBP: int | None = None,
+    lengthScaleOptions: Mapping[str, Any] | None = None,
+    blacklistRanges: Mapping[str, Sequence[tuple[int, int]]] | None = None,
     chromosomes: Sequence[str] | None = None,
     coveredRanges: Mapping[str, tuple[int, int]] | None = None,
 ) -> dict[str, Any]:
     """Estimate feature length scale and dependence span from treatment count inputs via ccounts."""
-    peakCfg = config.peakParams
     intervalBP = int(reader.grid.binSizeBP)
     # estimate length scale strictly on treatment sources so flat input controls cannot dilute it
-    treatmentIDs = tuple(
-        sample.name
-        for sample in config.inputParams.samples
-        if sample.name in reader.sampleIDs
+    resolvedTreatIDs = tuple(
+        sid for sid in treatmentIDs if sid in reader.sampleIDs
     ) or tuple(reader.sampleIDs)
-    nSamples = len(treatmentIDs)
+    nSamples = len(resolvedTreatIDs)
 
-    if peakCfg.lengthScaleBP is not None:
+    if lengthScaleBP is not None:
         return _providedLengthScaleSummary(
-            peakCfg.lengthScaleBP,
+            lengthScaleBP,
             intervalBP=intervalBP,
             sampleCount=nSamples,
         )
 
-    baseOptions = dict(peakCfg.lengthScaleOptions)
+    if lengthScaleOptions is None:
+        from dataclasses import asdict
+
+        baseOptions = asdict(ccounts.LengthScaleOptions())
+    else:
+        baseOptions = dict(lengthScaleOptions)
     method = str(baseOptions["method"])
     requestedBlockCount = int(baseOptions["blockCount"])
     requestedBlockWidthBP = int(baseOptions["blockWidthBP"])
@@ -1374,8 +1411,8 @@ def estimateLengthScale(
 
     if chromosomes is None:
         territory = reader.commonFeatureTerritory(
-            chromosomes=list(config.genomeParams.chromosomes),
-            sampleIDs=treatmentIDs,
+            chromosomes=list(configChromosomes),
+            sampleIDs=resolvedTreatIDs,
         )
         candidateChroms = [
             chrom
@@ -1398,7 +1435,6 @@ def estimateLengthScale(
             fallbackReason="no_shared_chromosomes",
         )
 
-    hasH5AD = any(sample.sourceKind == "H5AD" for sample in config.inputParams.samples)
     configuredBinSizeBP = baseOptions.get("binSizeBP")
     if hasH5AD and configuredBinSizeBP not in (None, intervalBP):
         logger.warning(
@@ -1431,7 +1467,7 @@ def estimateLengthScale(
             else:
                 ranges: list[tuple[int, int]] = []
                 missingSample = False
-                for sampleID in treatmentIDs:
+                for sampleID in resolvedTreatIDs:
                     try:
                         startRaw, endRaw = reader.chromRange(sampleID, chrom)
                     except ccounts.exceptions.SourceError:
@@ -1458,9 +1494,9 @@ def estimateLengthScale(
         return out
 
     # check non-excluded contigs for usable unmasked coverage before falling back to excludeForNorm
-    excludeForNorm = set(config.genomeParams.excludeForNorm)
-    primaryChroms = [c for c in candidateChroms if c not in excludeForNorm]
-    fallbackChroms = [c for c in candidateChroms if c in excludeForNorm]
+    excludeSet = set(excludeForNorm)
+    primaryChroms = [c for c in candidateChroms if c not in excludeSet]
+    fallbackChroms = [c for c in candidateChroms if c in excludeSet]
     resolvedCovered = _resolveCoveredForChroms(primaryChroms)
     if not resolvedCovered and fallbackChroms:
         resolvedCovered = _resolveCoveredForChroms(fallbackChroms)
@@ -1578,7 +1614,7 @@ def estimateLengthScale(
         )
         try:
             rawResult = reader.estimateLengthScale(
-                sampleIDs=treatmentIDs,
+                sampleIDs=resolvedTreatIDs,
                 options=options,
                 excludeRanges=excludeRanges,
             )
@@ -1635,13 +1671,39 @@ def estimateLengthScale(
             )
 
 
-def sampleCalibrationBlocks(
+def estimateLengthScale(
+    reader: ccounts.Reader,
+    config: RoccoConfig,
+    chromSizes: Mapping[str, int] | None = None,
+    blacklistRanges: Mapping[str, Sequence[tuple[int, int]]] | None = None,
+    *,
+    chromosomes: Sequence[str] | None = None,
+    coveredRanges: Mapping[str, tuple[int, int]] | None = None,
+) -> dict[str, Any]:
+    """Estimate feature length scale and dependence span from treatment count inputs via ccounts."""
+    peakCfg = config.peakParams
+    return _estimateLengthScaleFromParams(
+        reader,
+        treatmentIDs=tuple(sample.name for sample in config.inputParams.samples),
+        hasH5AD=any(sample.sourceKind == "H5AD" for sample in config.inputParams.samples),
+        configChromosomes=config.genomeParams.chromosomes,
+        excludeForNorm=config.genomeParams.excludeForNorm,
+        lengthScaleBP=peakCfg.lengthScaleBP,
+        lengthScaleOptions=peakCfg.lengthScaleOptions,
+        blacklistRanges=blacklistRanges,
+        chromosomes=chromosomes,
+        coveredRanges=coveredRanges,
+    )
+
+
+def _sampleCalibrationBlocksFromParams(
     reader: ccounts.Reader,
     normalization: ccounts.Normalization | PairedNormalization | None,
-    config: RoccoConfig,
     baselineWindowBP: int,
     *,
-    chromSizes: Mapping[str, int] | None = None,
+    normChroms: Sequence[str],
+    fallbackChroms: Sequence[str],
+    chromSizes: Mapping[str, int],
     blacklistRanges: Mapping[str, Sequence[tuple[int, int]]] | None = None,
     scaleFactor: float = 1.0,
     nBlocks: int = _DEFAULT_PRIOR_BLOCK_COUNT,
@@ -1650,16 +1712,8 @@ def sampleCalibrationBlocks(
     """Yield deterministic stratified 4w calibration blocks across normalization chromosomes."""
     baselineBP = checkInt(baselineWindowBP, "baselineWindowBP", minVal=1)
     nBlocksVal = checkInt(nBlocks, "nBlocks", minVal=1)
-    sizes = (
-        dict(chromSizes)
-        if chromSizes is not None
-        else dict(config.genomeParams.chromSizes)
-    )
-    blRanges = (
-        blacklistRanges
-        if blacklistRanges is not None
-        else config.genomeParams.blacklistRanges
-    )
+    sizes = dict(chromSizes)
+    blRanges = blacklistRanges
     binSizeBP = int(reader.grid.binSizeBP)
     blockWidthBP = max(
         binSizeBP,
@@ -1723,11 +1777,9 @@ def sampleCalibrationBlocks(
                 spansMap[chrom] = snappedSpans
         return covered, spansMap
 
-    coveredByChrom, spansByChrom = _resolveSpans(
-        config.genomeParams.normalizationChromosomes
-    )
+    coveredByChrom, spansByChrom = _resolveSpans(normChroms)
     if not spansByChrom:
-        coveredByChrom, spansByChrom = _resolveSpans(config.genomeParams.chromosomes)
+        coveredByChrom, spansByChrom = _resolveSpans(fallbackChroms)
     if not spansByChrom:
         return
 
@@ -1891,6 +1943,41 @@ def sampleCalibrationBlocks(
                 usedKeys.add(key)
                 yield blk
                 break
+
+
+def sampleCalibrationBlocks(
+    reader: ccounts.Reader,
+    normalization: ccounts.Normalization | PairedNormalization | None,
+    config: RoccoConfig,
+    baselineWindowBP: int,
+    *,
+    chromSizes: Mapping[str, int] | None = None,
+    blacklistRanges: Mapping[str, Sequence[tuple[int, int]]] | None = None,
+    scaleFactor: float = 1.0,
+    nBlocks: int = _DEFAULT_PRIOR_BLOCK_COUNT,
+    lowMemory: bool = False,
+) -> Iterator[dict[str, Any]]:
+    """Yield deterministic stratified 4w calibration blocks across normalization chromosomes."""
+    return _sampleCalibrationBlocksFromParams(
+        reader,
+        normalization,
+        baselineWindowBP,
+        normChroms=config.genomeParams.normalizationChromosomes,
+        fallbackChroms=config.genomeParams.chromosomes,
+        chromSizes=(
+            dict(chromSizes)
+            if chromSizes is not None
+            else dict(config.genomeParams.chromSizes)
+        ),
+        blacklistRanges=(
+            blacklistRanges
+            if blacklistRanges is not None
+            else config.genomeParams.blacklistRanges
+        ),
+        scaleFactor=scaleFactor,
+        nBlocks=nBlocks,
+        lowMemory=lowMemory,
+    )
 
 
 __all__ = [

@@ -508,9 +508,9 @@ def estimateGaussianEmpiricalNull(
 ) -> tuple[float, float, dict[str, Any]]:
     """Estimate central-bulk Gaussian empirical null location, scale, and null fraction.
 
-    Used by auto-gamma scaling and Dawid-Skene background calibration to fit a common
-    empirical null around the lower mode of a score track, guarding against
-    zero-wall tie collapse with a 75th-percentile lower-residual scale bound.
+    Used by Dawid-Skene background calibration to fit a common empirical null
+    around the lower mode of a score track, guarding against zero-wall tie
+    collapse with a 75th-percentile lower-residual scale bound.
     """
     scoreVec = check1dArray(scoreTrack, "scoreTrack", dtype=np.float64, allowEmpty=False)
     finiteVec = scoreVec[np.isfinite(scoreVec)]

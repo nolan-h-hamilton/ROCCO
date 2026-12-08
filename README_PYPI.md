@@ -29,25 +29,22 @@ But this *post hoc* collapsing / merging, can be problematic for downstream anal
 
 Likewise, without a model, users are forced into discretionary thresholding on the number of supporting samples, interval overlap, and merge distance.
 
-ROCCO aims to side-step *post hoc* peak merging by (i) scalarizing enrichment vs. cross-sample dispersion and then (ii) selecting an optimal, model-implied set of peaks
-that rewards cumulative enrichment and controls total genomic coverage + spatial fragmentation.
+ROCCO aims to side-step *post hoc* peak merging and promote robust consensus peak calling by first quantifying enrichment signal and variance across replicates and then selecting an optimal set of peaks that balances enrichment, biological plausibility, and reproducibility.
 
-ROCCO peak outputs can be used for downstream analyses like motif discovery or differential analysis.
+ROCCO peak outputs can be used directly as robust genomic annotations or for downstream analyses like motif discovery and differential analysis.
+
+---
 
 ## Input/Output
 
 * *Input*: [Sequence alignment files (BAM)](https://samtools.github.io/hts-specs/SAMv1.pdf), [single-cell fragments](https://www.10xgenomics.com/support/software/cell-ranger/latest/analysis/outputs/cr-output-atac-fragments), [AnnData H5AD](https://anndata.readthedocs.io/en/stable/fileformat-prose.html)
-  * *m* ≥ 3 replicates (plus optional 0, 1 broadcast, or *m* matched controls)
+  * *m* ≥ 3 samples
   * Bulk and single-cell ChIP-seq, ATAC-seq, Cut&Run, Cut&Tag, etc. are accepted
 * *Output*: 'consensus peaks': a genomic annotation of consensus-enriched loci ([BED](https://genome.ucsc.edu/FAQ/FAQformat.html#format1), [narrowPeak](https://genome.ucsc.edu/FAQ/FAQformat.html#format12), [gappedPeak](https://genome.ucsc.edu/FAQ/FAQformat.html#format14)) and a 4-axis `.sensitivity.tsv` summary
 
 ## Running and configuring ROCCO
 
-ROCCO is configured via a YAML file (`--config`) and accepts at least three replicates/samples in BAM (`.bam`), fragment (`.fragments.tsv.gz`, `.bed.gz`), or `.h5ad` format (auto-detected from file extensions).
-
-```shell
-rocco --config run.yaml
-```
+ROCCO can be configured using a YAML file (`rocco --config`)
 
 A minimal example in a file named `run.yaml`:
 
@@ -62,7 +59,13 @@ inputParams:
 
 ```
 
-For experiments with paired control data (for instance, ChIP-seq with input), use `bamFilesControl` or `role: control`:
+Then run ROCCO in the shell:
+
+```shell
+rocco --config run.yaml
+```
+
+For experiments with paired control data (for instance, ChIP-seq with input), use `bamFilesControl`:
 
 ```yaml
 inputParams:
@@ -76,13 +79,6 @@ If using ROCCO with an assembly not listed above, please provide the chromosome 
 
 * `chromSizesFile`: chromosome names and sizes.
 * `effectiveGenomeSizeBP`: [effective genome size](https://deeptools.readthedocs.io/en/latest/content/feature/effectiveGenomeSize.html), used for RPGC normalization (optional; derived from `chromSizesFile` if omitted).
-
-When troubleshooting or tuning, consider processing a subset of chromosomes for efficiency:
-
-```yaml
-genomeParams:
-  chromosomes: [chr11, chr20, chr21, chr22]
-```
 
 ### Key parameters
 
@@ -100,23 +96,30 @@ values typically increase peak resolution, and larger values can reduce noisy ca
 
 * `peakParams.scaleChromBudgets` (default: `1.0`, domain: `(0, inf.)`): scales the data-derived per-chromosome budgets up (`> 1.0`, less stringent) or down (`< 1.0`, more stringent)
 
-* `peakParams.gamma` (default: `0.5`, domain: `[0, inf.)` or `'auto'`): controls peak resolution - smaller gammas yield finer, more numerous peaks. Setting `gamma: auto` scales the transition penalty automatically with an *experimental* weight on the data-derived null SD of scores (and bin size).
+* `peakParams.gamma` (default: `0.5`, domain: `[0, inf.)`): controls peak resolution on the 100 bp reference grid (scaled automatically as `gamma * 100 / intervalSizeBP` for the DP) - smaller gammas yield finer, more numerous peaks.
 
 * `peakParams.lengthScaleBP` (default: `null`, domain: positive integer in bp): overrides automatic feature length-scale estimation, controlling the local background window, smoothing, and correlation span for budget estimation and peak significance scoring
 
+Note, when troubleshooting or tuning, you can limit analysis to a few chromosomes for speed.
+
+```yaml
+genomeParams:
+  chromosomes: [chr11, chr20, chr21, chr22]
+```
+
 ### Diagnostics
 
-See `<outputPrefix>.sensitivity.tsv` (written alongside the output BED by default; disable with `outputParams.writeSensitivity: false`) to check how results may depend on selected or estimated parameters. `jaccardVsDefault` measures similarity in peak calls
-to those obtained using the chosen/estimated parameters.
+See `<outputPrefix>.sensitivity.tsv` (written alongside the output BED by default; disable with `outputParams.writeSensitivity: false`) to check how results may depend on selected or estimated parameters. The quantity `jaccardVsDefault` measures similarity in peak calls to those obtained using the active parameters: large values indicate high similarity and stable performance across settings whereas small values indicate heightened sensitivity to parameter changes.
 
 * `chrom`: `GENOME_WIDE` aggregate or chromosome name
-* `axis`, `setting`, `value`, `isDefault`: perturbed parameter axis, display label, numeric value, and whether it matches the active run
 * `budgetPct`, `pooledBudgetPct`: resolved active vs. pooled mappable coverage budget (%)
 * `shBgToNull`: ratio of shared chromatin background SD to median replicate null SD
 * `selectedPct`, `peakCount`, `medianWidthBP`: resulting mappable coverage (%), peak count, and median peak width (bp)
 * `jaccardVsDefault`: bin-level Jaccard overlap of selected loci against the active run
 
 ### Examples
+
+A few simple demonstrations are included below for quick reference.
 
 #### Bulk ATAC-seq (`hg38`)
 

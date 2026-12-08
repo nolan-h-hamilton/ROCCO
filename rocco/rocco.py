@@ -11,7 +11,7 @@ ROCCO consensus peak caller and YAML-driven CLI.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 import logging
 import math
 import os
@@ -55,11 +55,10 @@ from rocco.constants import (
     _SHARED_BG_DOMINANCE_ICC,
     _UNMAPPABLE_SCORE_FLOOR,
 )
-from rocco.dp import solve_chrom_exact
+from rocco.dp import resolveDpGamma, solve_chrom_exact
 from rocco.inference import (
     _resolveBaselineWindowBP,
     aggregateBlockPrior,
-    estimateGaussianEmpiricalNull,
     finalizeChromosomeBudgets,
     finalizeProbeWindowBudgets,
     resolveSensitivityWindowsBP,
@@ -252,65 +251,6 @@ def _budget_value(chrom_budget: Mapping[str, Any]) -> float:
     return float(chrom_budget["resolvedBudgetFraction"])
 
 
-def _compute_narrowpeak_summit_offsets(
-    peaks: str | Path | Sequence[tuple[str, int, int]],
-    chrom_cache: Mapping[str, Mapping[str, Any]],
-) -> dict[str, int]:
-    """Compute narrowPeak summit offsets from WLS effectMean bin centers in memory."""
-    if isinstance(peaks, (str, Path)):
-        records, _ = _read_bed_records(str(peaks))
-    else:
-        records = [(str(c), int(s), int(e)) for c, s, e in peaks]
-
-    loadedMeans: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-    offsets: dict[str, int] = {}
-    for chrom, start, end in records:
-        peakName = f"{chrom}_{start}_{end}"
-        summitOffset = -1
-        chromData = chrom_cache.get(chrom, {})
-        peakLength = int(end) - int(start)
-        if peakLength > 0:
-            if chrom not in loadedMeans:
-                effectMean = chromData.get("effectMean")
-                effectMeanPath = chromData.get("effectMeanSpoolPath")
-                intervals = chromData.get("intervals")
-                if effectMean is None and effectMeanPath is not None:
-                    effectMean = np.load(effectMeanPath, mmap_mode="r", allow_pickle=False)
-                if effectMean is not None and intervals is not None:
-                    startsVec = np.asarray(intervals, dtype=np.int64)
-                    meanVec = np.asarray(effectMean, dtype=np.float64)
-                    step = int(
-                        chromData.get(
-                            "intervalBP",
-                            int(startsVec[1] - startsVec[0]) if startsVec.size > 1 else 1,
-                        )
-                    )
-                    endBP = int(
-                        chromData.get(
-                            "endBP",
-                            int(startsVec[-1] + step) if startsVec.size > 0 else 0,
-                        )
-                    )
-                    binEndsVec = np.minimum(startsVec + step, endBP)
-                    centersVec = (startsVec + binEndsVec) // 2
-                    loadedMeans[chrom] = (startsVec, centersVec, meanVec)
-
-            if chrom in loadedMeans:
-                startsVec, centersVec, meanVec = loadedMeans[chrom]
-                left = int(np.searchsorted(startsVec, int(start), side="left"))
-                right = int(np.searchsorted(startsVec, int(end), side="left"))
-                if right > left:
-                    localMeanVec = meanVec[left:right]
-                    if np.any(np.isfinite(localMeanVec)):
-                        localIdx = int(np.nanargmax(localMeanVec))
-                        summitBP = int(centersVec[left + localIdx])
-                        summitOffset = int(
-                            np.clip(summitBP - int(start), 0, max(peakLength - 1, 0))
-                        )
-        offsets[peakName] = summitOffset
-    return offsets
-
-
 def _applyUnmappableFloor(
     scores: np.ndarray,
     chromData: Mapping[str, Any],
@@ -478,7 +418,11 @@ def _solve_cached_chromosome(chrom_: str) -> tuple[str, float, dict, np.ndarray,
     chrom_data = state["chrom_cache"][chrom_]
     raw_scores = np.asarray(chrom_data["scores"], dtype=np.float64)
     checkArrayFinite(raw_scores, f"{chrom_}.scores")
-    chrom_gamma = checkFloat(chrom_data["gamma"], f"{chrom_}.gamma", minVal=0.0)
+    chrom_gamma = checkFloat(
+        chrom_data.get("dpGamma", chrom_data["gamma"]),
+        f"{chrom_}.dpGamma",
+        minVal=0.0,
+    )
     # apply unmappable exclusion floor before chain DP solve
     solve_scores = _applyUnmappableFloor(raw_scores, chrom_data)
 
@@ -778,17 +722,14 @@ def _build_chrom_cache(
                 "baselineFloor": chromBaselineFloor,
             }
 
-            effectiveGamma = float(peakCfg.gamma) * (
-                100.0 / float(max(int(intervalBP), 1))
-            )
+            dpGamma = resolveDpGamma(peakCfg.gamma, intervalBP)
             cacheEntry: dict[str, Any] = {
                 "intervals": chromIntervals,
                 "scores": chromScores,
                 "blacklistMask": blacklistMask,
                 "mappableMask": mappableMask,
-                "configuredGamma": float(peakCfg.gamma),
-                "gammaMode": str(peakCfg.gammaMode),
-                "gamma": effectiveGamma,
+                "gamma": float(peakCfg.gamma),
+                "dpGamma": float(dpGamma),
                 "intervalBP": int(intervalBP),
                 "endBP": int(endBP),
                 "numLoci": int(chromScores.shape[0]),
@@ -803,24 +744,14 @@ def _build_chrom_cache(
                     scoreDetails.get("mean", chromScores),
                     dtype=np.float32,
                 )
-                stdErrVec = np.asarray(
-                    scoreDetails["standard_error"],
-                    dtype=np.float32,
-                )
                 if lowMemory and prefixSpoolDir is not None:
                     meanPath = os.path.join(
                         prefixSpoolDir, f"effect_mean_{chromIndex}.npy"
                     )
-                    sePath = os.path.join(
-                        prefixSpoolDir, f"std_error_{chromIndex}.npy"
-                    )
                     np.save(meanPath, effectMeanVec, allow_pickle=False)
-                    np.save(sePath, stdErrVec, allow_pickle=False)
                     cacheEntry["effectMeanSpoolPath"] = meanPath
-                    cacheEntry["standardErrorSpoolPath"] = sePath
                 else:
                     cacheEntry["effectMean"] = effectMeanVec
-                    cacheEntry["standardError"] = stdErrVec
 
             chrom_cache[chrom] = cacheEntry
             if logger.isEnabledFor(logging.DEBUG):
@@ -860,46 +791,6 @@ def _build_chrom_cache(
     if workingSpan <= 0:
         raise ValueError("Length-scale working span must be positive")
 
-    if peakCfg.gammaMode == "auto":
-        if peakCfg.scoreMode == "stabilized":
-            # scale DP transition penalty by empirical null SD so gamma is dimensionless across assays
-            pooledScoresVec = _poolMappableScores(
-                chrom_cache,
-                scoreKey="scores",
-                maxLoci=500_000,
-                excludeChroms=genomeCfg.excludeForNorm,
-            )
-            _, pooledNullScale, pooledNullMeta = estimateGaussianEmpiricalNull(
-                pooledScoresVec,
-                maxFitLoci=None,
-            )
-            logger.debug("Pooled Gaussian empirical null (auto_gamma): %s", pooledNullMeta)
-            gammaNullScale = (
-                float(pooledNullScale)
-                if np.isfinite(pooledNullScale) and pooledNullScale > 0.0
-                else 1.0
-            )
-        else:
-            # wald and studentTProbit are natively calibrated to unit null scale
-            gammaNullScale = 1.0
-        for data in chrom_cache.values():
-            intervalBP = int(data["intervalBP"])
-            data["gamma"] = (
-                float(peakCfg.gamma)
-                * (100.0 / float(max(intervalBP, 1)))
-                * gammaNullScale
-            )
-            data["gammaNullScale"] = gammaNullScale
-        sampleData = next(iter(chrom_cache.values()))
-        logger.info(
-            "Auto gamma scaling (%s): gamma=%.4f, sig0=%.4f, intervalBP=%d -> effectiveGamma=%.4f",
-            peakCfg.scoreMode,
-            float(peakCfg.gamma),
-            gammaNullScale,
-            int(sampleData["intervalBP"]),
-            float(sampleData["gamma"]),
-        )
-
     for chrom, data in chrom_cache.items():
         data["lengthScale"] = lengthScaleMeta
         data["blockPrior"] = blockPrior
@@ -930,72 +821,6 @@ def _build_chrom_cache(
     return chrom_cache, normMeta
 
 
-def _isDegenerateChrom(chromData: Mapping[str, Any]) -> bool:
-    budgetMeta = chromData.get("budgetMetadata")
-    if not isinstance(budgetMeta, Mapping) or "budgetFraction" not in budgetMeta:
-        return False
-    return float(budgetMeta["budgetFraction"]) <= 0.0
-
-
-def _poolMappableScores(
-    chromCache: Mapping[str, Mapping[str, Any]],
-    scoreKey: str = "scores",
-    *,
-    maxLoci: int = 500_000,
-    excludeChroms: Collection[str] | None = None,
-) -> np.ndarray:
-    """Pool mappable chromosome scores with uniform striding up to `maxLoci`."""
-    excludeSet = set(excludeChroms) if excludeChroms else set()
-    activeNonExcluded = [
-        chromData
-        for chromName, chromData in chromCache.items()
-        if chromName not in excludeSet and not _isDegenerateChrom(chromData)
-    ]
-    if activeNonExcluded:
-        poolChroms = activeNonExcluded
-    else:
-        activeChroms = [
-            chromData
-            for chromData in chromCache.values()
-            if not _isDegenerateChrom(chromData)
-        ]
-        if activeChroms:
-            poolChroms = activeChroms
-        else:
-            nonExcluded = [
-                chromData
-                for chromName, chromData in chromCache.items()
-                if chromName not in excludeSet
-            ]
-            poolChroms = nonExcluded if nonExcluded else list(chromCache.values())
-    totalMappable = 0
-    totalAll = 0
-    for chromData in poolChroms:
-        arrVec = chromData[scoreKey]
-        totalAll += int(arrVec.size)
-        mMask = chromData.get("mappableMask")
-        totalMappable += (
-            int(np.count_nonzero(mMask)) if mMask is not None else int(arrVec.size)
-        )
-    useMappable = totalMappable >= 64
-    targetCount = totalMappable if useMappable else totalAll
-    stride = max(1, targetCount // max(int(maxLoci), 1024))
-    pooledPieces: list[np.ndarray] = []
-    for chromData in poolChroms:
-        arrVec = np.asarray(chromData[scoreKey], dtype=np.float64)
-        mMask = chromData.get("mappableMask")
-        selectedVec = (
-            arrVec[np.asarray(mMask, dtype=bool)]
-            if useMappable and mMask is not None
-            else arrVec
-        )
-        if selectedVec.size > 0:
-            pooledPieces.append(selectedVec[::stride])
-    if not pooledPieces:
-        return np.empty(0, dtype=np.float64)
-    return np.ascontiguousarray(np.concatenate(pooledPieces), dtype=np.float64)
-
-
 def _extractPeakConfig(configOrPeak: RoccoConfig | PeakConfig | Mapping[str, Any]) -> Mapping[str, Any]:
     if isinstance(configOrPeak, RoccoConfig):
         cfg = configOrPeak.peakParams
@@ -1016,7 +841,6 @@ def _extractPeakConfig(configOrPeak: RoccoConfig | PeakConfig | Mapping[str, Any
         "budgetMode": cfg.budgetMode,
         "scaleChromBudgets": cfg.scaleChromBudgets,
         "gamma": cfg.gamma,
-        "gammaMode": cfg.gammaMode,
         "scoreMode": cfg.scoreMode,
         "selectionPenalty": cfg.selectionPenalty,
         "minLengthBP": cfg.minLengthBP,
@@ -1140,18 +964,29 @@ def _resolve_budgets(
         "genomeWideMappableBudgetFraction": float(resolvedWeightedMean),
     }
     firstEntry = next(iter(chrom_cache.values()), None)
-    rawGammaVal = (
+    refGammaVal = (
         firstEntry.get("gamma")
+        if isinstance(firstEntry, Mapping) and "gamma" in firstEntry
+        else cfg.get("gamma")
+    )
+    dpGammaVal = (
+        firstEntry.get("dpGamma")
         if isinstance(firstEntry, Mapping)
         else None
     )
-    if rawGammaVal is None:
-        rawGammaVal = cfg.get("gamma")
-    gammaSuffix = (
-        f", gamma={round(float(rawGammaVal), 6):g}"
-        if rawGammaVal is not None
-        else ""
-    )
+    if (
+        refGammaVal is not None
+        and dpGammaVal is not None
+        and abs(float(dpGammaVal) - float(refGammaVal)) > 1.0e-9
+    ):
+        gammaSuffix = (
+            f", gamma={round(float(refGammaVal), 6):g}"
+            f" (dpGamma={round(float(dpGammaVal), 6):g})"
+        )
+    elif refGammaVal is not None:
+        gammaSuffix = f", gamma={round(float(refGammaVal), 6):g}"
+    else:
+        gammaSuffix = ""
     logger.info(
         "Resolved budgets (%s, mode=%s): genome-wide mappable=%.2f%%%s",
         resolution_metadata["budgetMethod"],
@@ -1175,9 +1010,9 @@ def _solve_cached_chromosomes(
     tmp_chrom_bed_files: list[str] = []
     for chrom_, chrom_data in chrom_cache.items():
         chrom_budget = chrom_budgets[chrom_]
-        chrom_gamma = chrom_data["gamma"]
+        chrom_gamma = chrom_data.get("dpGamma", chrom_data["gamma"])
         logger.debug(
-            "%s: budget=%s gamma=%s",
+            "%s: budget=%s dpGamma=%s",
             chrom_,
             round(
                 _effectiveSolveBudget(chrom_budget, explicitBudget=peakCfg.budget),
@@ -1210,10 +1045,10 @@ def _solve_cached_chromosomes(
             "peakMode": peakCfg.peakMode,
             "scoreMode": str(peakCfg.scoreMode),
             "minimumPeakScore": float(peakCfg.minPeakScore),
-            "configuredGamma": float(
-                chrom_cache[chrom_].get("configuredGamma", chrom_cache[chrom_]["gamma"])
-            ),
             "gamma": float(chrom_cache[chrom_]["gamma"]),
+            "dpGamma": float(
+                chrom_cache[chrom_].get("dpGamma", chrom_cache[chrom_]["gamma"])
+            ),
             "budgetMode": str(chrom_meta["budget_mode"]),
             "softBudgetPenalty": float(chrom_meta["soft_budget_penalty"]),
             "budgetFraction": _effectiveSolveBudget(
@@ -1367,7 +1202,7 @@ def _build_broad_parent_records(
         weak_solution, _, weak_meta = solve_chrom_exact(
             weak_scores,
             budget=None,
-            gamma=float(chrom_data["gamma"]),
+            gamma=float(chrom_data.get("dpGamma", chrom_data["gamma"])),
             selection_penalty=weakPenalty,
             return_details=True,
         )
@@ -1601,7 +1436,6 @@ def _generate_peak_mode_outputs(
             outputFile=narrowpeak_filepath,
             workingSpanBP=workingSpanBP,
             computeSummits=True,
-            excludeForNorm=config.genomeParams.excludeForNorm,
         )
         kept_count = _filter_scored_peak_file_by_signal(
             narrowpeak_filepath,
@@ -1640,7 +1474,6 @@ def _generate_peak_mode_outputs(
                 outputFile=scored_parent_file,
                 workingSpanBP=workingSpanBP,
                 computeSummits=False,
-                excludeForNorm=config.genomeParams.excludeForNorm,
             )
             kept_count = _write_gapped_peak_file(
                 scored_parent_file,
@@ -1781,6 +1614,10 @@ def _write_sensitivity_tsv(
         ]
         return selCount, widths, inter, union
 
+    dpGammaByChrom: dict[str, float] = {
+        chrom: float(chrom_cache[chrom].get("dpGamma", chrom_cache[chrom]["gamma"]))
+        for chrom in chromKeys
+    }
     solveCache: dict[tuple[str, float | None, float], tuple[int, list[int], int, int]] = {}
     defaultStatsByChrom: dict[str, tuple[int, list[int], int, int]] = {}
     for chrom in chromKeys:
@@ -1795,7 +1632,7 @@ def _write_sensitivity_tsv(
                 ),
                 9,
             ),
-            round(float(chrom_cache[chrom]["gamma"]), 9),
+            round(dpGammaByChrom[chrom], 9),
         )
         statsTuple = _summarizeSol(chrom, defaultSolByChrom[chrom])
         defaultStatsByChrom[chrom] = statsTuple
@@ -1914,7 +1751,7 @@ def _write_sensitivity_tsv(
         winBuds = probeBudgetsByWindow.get(int(windowBP))
         metaMap: dict[str, tuple[float, float, float, float | None, float]] = {}
         for chrom in chromKeys:
-            gammaVal = float(chrom_cache[chrom]["gamma"])
+            gammaVal = dpGammaByChrom[chrom]
             if isDef or winBuds is None or chrom not in winBuds:
                 bm = chrom_budgets[chrom]
                 resMap = float(bm["resolvedMappableBudgetFraction"])
@@ -1977,7 +1814,7 @@ def _write_sensitivity_tsv(
 
     # axis 2: gamma transition penalty across configured multipliers
     defaultWindowMeta = _windowSettingMeta(chosenWindowBP, True)
-    baseEffectiveGamma = float(chrom_cache[chromKeys[0]]["gamma"])
+    baseDpGamma = dpGammaByChrom[chromKeys[0]]
     for factor in _SENSITIVITY_GAMMA_FACTORS:
         isDef = abs(float(factor) - 1.0) <= 1.0e-12
         gammaMeta = {
@@ -1986,14 +1823,14 @@ def _write_sensitivity_tsv(
                 defaultWindowMeta[chrom][1],
                 defaultWindowMeta[chrom][2],
                 defaultWindowMeta[chrom][3],
-                float(chrom_cache[chrom]["gamma"]) * float(factor),
+                dpGammaByChrom[chrom] * float(factor),
             )
             for chrom in chromKeys
         }
         _recordSetting(
             "gamma",
             f"{float(factor):g}x",
-            round(baseEffectiveGamma * float(factor), 6),
+            round(baseDpGamma * float(factor), 6),
             isDef,
             gammaMeta,
         )
@@ -2006,7 +1843,7 @@ def _write_sensitivity_tsv(
         zMeta: dict[str, tuple[float, float, float, float | None, float]] = {}
         for chrom in chromKeys:
             bm = chrom_budgets[chrom]
-            gammaVal = float(chrom_cache[chrom]["gamma"])
+            gammaVal = dpGammaByChrom[chrom]
             if isDef:
                 zMeta[chrom] = defaultWindowMeta[chrom]
             else:

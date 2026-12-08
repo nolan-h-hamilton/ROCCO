@@ -24,6 +24,7 @@ from ._checking import (
     checkUnitInterval,
 )
 from .constants import (
+    _DEFAULT_GAMMA,
     _DEFAULT_SCALE_MULTIPLIER,
     _DEFAULT_SCORE_MODE,
     _VALID_SCORE_MODES,
@@ -128,7 +129,6 @@ _configOverrideKeys: frozenset[str] = (
             "peakParams.budgetMode",
             "peakParams.scaleChromBudgets",
             "peakParams.gamma",
-            "peakParams.gammaMode",
             "peakParams.selectionPenalty",
             "peakParams.scoreMode",
             "peakParams.scorePriorDF",
@@ -140,8 +140,6 @@ _configOverrideKeys: frozenset[str] = (
             "peakParams.broadMinPeakBP",
             "peakParams.lengthScaleBP",
             "peakParams.scaleMultiplier",
-            "peakParams.ecdfSamples",
-            "peakParams.ecdfSeed",
             "outputParams.outputFile",
             "outputParams.outputPrefix",
             "outputParams.writeSensitivity",
@@ -252,13 +250,12 @@ class CountingConfig:
 
 @dataclass(frozen=True)
 class PeakConfig:
-    """Validated inference, DP segmentation, and empirical-null peak settings."""
+    """Validated inference, DP segmentation, and GLS peak settings."""
 
     budget: float | None
     budgetMode: str
     scaleChromBudgets: float
     gamma: float
-    gammaMode: str
     selectionPenalty: float | None
     scorePriorDF: float
     scoreMinEffect: float | None
@@ -270,8 +267,6 @@ class PeakConfig:
     lengthScaleBP: int | None
     scaleMultiplier: float
     lengthScaleOptions: dict[str, Any]
-    ecdfSamples: int
-    ecdfSeed: int
     scoreMode: str = _DEFAULT_SCORE_MODE
 
 
@@ -1539,32 +1534,12 @@ def _parsePeakConfig(
         minVal=0.0,
         minStrict=True,
     )
-    rawGammaMode = _cfgGet(configMap, "peakParams.gammaMode", None)
     rawGamma = _cfgGet(configMap, "peakParams.gamma", None)
-    if isinstance(rawGamma, str) and rawGamma.strip().lower() == "auto":
-        if rawGammaMode is not None and (
-            not isinstance(rawGammaMode, str)
-            or rawGammaMode.strip().lower() != "auto"
-        ):
-            raise ValueError(
-                "`peakParams.gamma='auto'` conflicts with `peakParams.gammaMode`"
-            )
-        gammaMode = "auto"
-        gamma = 1.0
-    else:
-        if rawGammaMode is None:
-            gammaMode = "fixed"
-        elif isinstance(rawGammaMode, str) and rawGammaMode.strip().lower() in {
-            "fixed",
-            "auto",
-        }:
-            gammaMode = rawGammaMode.strip().lower()
-        else:
-            raise ValueError("`peakParams.gammaMode` must be 'fixed' or 'auto'")
-        if rawGamma is None:
-            gamma = 1.0 if gammaMode == "auto" else 0.5
-        else:
-            gamma = checkFloat(rawGamma, "peakParams.gamma", minVal=0.0)
+    gamma = (
+        _DEFAULT_GAMMA
+        if rawGamma is None
+        else checkFloat(rawGamma, "peakParams.gamma", minVal=0.0)
+    )
     rawSelectionPenalty = _cfgGet(configMap, "peakParams.selectionPenalty", None)
     selectionPenalty = (
         None
@@ -1677,23 +1652,12 @@ def _parsePeakConfig(
             minVal=1,
         )
     lengthScaleOptions = asdict(ccounts.LengthScaleOptions(**lengthScaleOptionValues))
-    ecdfSamples = checkInt(
-        _cfgGet(configMap, "peakParams.ecdfSamples", 2000),
-        "peakParams.ecdfSamples",
-        minVal=1,
-    )
-    ecdfSeed = checkInt(
-        _cfgGet(configMap, "peakParams.ecdfSeed", 42),
-        "peakParams.ecdfSeed",
-        minVal=0,
-    )
 
     return PeakConfig(
         budget=budget,
         budgetMode=budgetMode,
         scaleChromBudgets=scaleChromBudgets,
         gamma=gamma,
-        gammaMode=gammaMode,
         selectionPenalty=selectionPenalty,
         scorePriorDF=scorePriorDF,
         scoreMinEffect=scoreMinEffect,
@@ -1705,8 +1669,6 @@ def _parsePeakConfig(
         lengthScaleBP=lengthScaleBP,
         scaleMultiplier=scaleMultiplier,
         lengthScaleOptions=lengthScaleOptions,
-        ecdfSamples=ecdfSamples,
-        ecdfSeed=ecdfSeed,
         scoreMode=scoreMode,
     )
 

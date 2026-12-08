@@ -27,9 +27,8 @@ from .constants import (
     _VALID_SCORE_MODES,
 )
 
-cdef int _SCORE_MODE_STABILIZED = 0
-cdef int _SCORE_MODE_WALD = 1
-cdef int _SCORE_MODE_STUDENT_T_PROBIT = 2
+cdef int _SCORE_MODE_WALD = 0
+cdef int _SCORE_MODE_STUDENT_T_PROBIT = 1
 
 cdef double _LOG_2 = 0.6931471805599453
 cdef double _LOG_SQRT_PI = 0.5723649429247001
@@ -717,14 +716,11 @@ cdef void _fusedGlsScorePassC(
     const double[::1] wActVec,
     const double[::1] wStrataVec,
     double[::1] vLocVec,
-    double minEff,
-    int writeStabilized,
     int *stratumIdxPtr,
     double[::1] meanVec,
     double[::1] seVec,
     double[::1] priorVarVec,
     double[::1] modVarVec,
-    double[::1] scoresVec,
 ) noexcept nogil:
     cdef int mAct = <int>activeIdxVec.shape[0]
     cdef Py_ssize_t n = zMat.shape[1]
@@ -788,8 +784,6 @@ cdef void _fusedGlsScorePassC(
         modVarVec[i] = <double>mAct / precSum
         if stratumIdxPtr != NULL:
             stratumIdxPtr[i] = s
-        if writeStabilized != 0:
-            scoresVec[i] = (muVal - minEff) / (seVal + 1.0)
 
 
 cdef void _applyGlsScoreTransformC(
@@ -839,17 +833,15 @@ cdef void _singleReplicateScoreC(
     const double[::1] rowVec,
     const long long[::1] validIdxVec,
     double q90,
-    double minEff,
     double[::1] meanVec,
     double[::1] seVec,
     double[::1] priorVarVec,
     double[::1] modVarVec,
-    double[::1] scoresVec,
 ) noexcept nogil:
     cdef Py_ssize_t n = rowVec.shape[0]
     cdef Py_ssize_t nValid = validIdxVec.shape[0]
     cdef Py_ssize_t t, i, i0, i1, bgCount = 0
-    cdef double bgDiffSq = 0.0, meanVal = 0.0, varSum = 0.0, diff, s0Sq, sigma1, invDenom, zVal
+    cdef double bgDiffSq = 0.0, meanVal = 0.0, varSum = 0.0, diff, s0Sq, sigma1
 
     # first-difference variance over contiguous mappable background pairs below sample Q90
     for t in range(nValid - 1):
@@ -874,15 +866,12 @@ cdef void _singleReplicateScoreC(
     if s0Sq < 1.0e-4 or not isfinite(s0Sq):
         s0Sq = 1.0e-4
     sigma1 = sqrt(s0Sq)
-    invDenom = 1.0 / (sigma1 + 1.0)
 
     for i in range(n):
-        zVal = (rowVec[i] - minEff) * invDenom
         meanVec[i] = rowVec[i]
         seVec[i] = sigma1
         priorVarVec[i] = s0Sq
         modVarVec[i] = s0Sq
-        scoresVec[i] = zVal
 
 
 cdef void _bgResidualAutocorrC(
@@ -1109,8 +1098,6 @@ def _resolveScoreModeCode(scoreMode) -> tuple[str, int]:
         raise ValueError(
             f"Unsupported `scoreMode` {scoreMode!r}; expected one of {sorted(_VALID_SCORE_MODES)}"
         )
-    if scoreMode == "stabilized":
-        return scoreMode, _SCORE_MODE_STABILIZED
     if scoreMode == "wald":
         return scoreMode, _SCORE_MODE_WALD
     return scoreMode, _SCORE_MODE_STUDENT_T_PROBIT
@@ -1143,7 +1130,6 @@ def scoreCenteredGls(
       variance :math:`\hat{\tau}_{\text{bg}}^2 = \max(0, \widehat{\mathrm{Var}}_{\text{bg}}(\hat{\mu}) - \operatorname{med}_{\text{bg}}(\mathrm{se}_i^2))`,
       and per-locus scores according to ``scoreMode``:
 
-      - ``"stabilized"``: :math:`S_i = (\hat{\mu}_i - \delta_{\min}) / (\mathrm{se}_i + 1)`
       - ``"wald"``: :math:`z_i^{\text{GLS}} = (\hat{\mu}_i - \delta_{\min}) / \sqrt{\mathrm{se}_i^2 + \hat{\tau}_{\text{bg}}^2}`
       - ``"studentTProbit"``: :math:`z_i^{\text{probit}} = \Phi^{-1}(F_{t_{\nu_{\text{eff},i}}}(z_i^{\text{GLS}}))`
 
@@ -1213,24 +1199,23 @@ def scoreCenteredGls(
         q90 = float(np.quantile(zMat[0, validIdxVec], 0.90))
         with nogil:
             _singleReplicateScoreC(
-                zView[0], validIdxView, q90, minEff,
-                meanView, seView, priorVarView, modVarView, scoresView,
+                zView[0], validIdxView, q90,
+                meanView, seView, priorVarView, modVarView,
             )
         stratumDfVec = np.array([np.inf], dtype=np.float64)
         tauBgSq, _ = _estimateBgSharedVar(meanVec[subIdxVec], seVec[subIdxVec])
-        if scoreModeCode != _SCORE_MODE_STABILIZED:
-            stratumDfView = stratumDfVec
-            with nogil:
-                _applyGlsScoreTransformC(
-                    meanView,
-                    seView,
-                    NULL,
-                    stratumDfView,
-                    tauBgSq,
-                    minEff,
-                    scoreModeCode,
-                    scoresView,
-                )
+        stratumDfView = stratumDfVec
+        with nogil:
+            _applyGlsScoreTransformC(
+                meanView,
+                seView,
+                NULL,
+                stratumDfView,
+                tauBgSq,
+                minEff,
+                scoreModeCode,
+                scoresView,
+            )
         return {
             "scores": scoresVec,
             "mean": meanVec,
@@ -1351,31 +1336,28 @@ def scoreCenteredGls(
     else:
         stratumIdxPtr = NULL
 
-    # step 4: single-pass GLS scoring for moderated variances, means, SEs, and scores
-    cdef int writeStabilized = 1 if scoreModeCode == _SCORE_MODE_STABILIZED else 0
+    # step 4: single-pass GLS scoring for moderated variances, means, and SEs
     with nogil:
         _fusedGlsScorePassC(
             zView, activeIdxView, innerView, centersView, smLogVView,
             invGView, invGLevView, wActView, wStrataView, vLocView,
-            minEff, writeStabilized, stratumIdxPtr,
-            meanView, seView, priorVarView, modVarView, scoresView,
+            stratumIdxPtr, meanView, seView, priorVarView, modVarView,
         )
 
     # step 4b: estimate shared background variance and apply random-effects / Student-t scoring
     tauBgSq, bgCut = _estimateBgSharedVar(meanVec[subIdxVec], seVec[subIdxVec])
-    if scoreModeCode != _SCORE_MODE_STABILIZED:
-        stratumDfView = stratumDfVec
-        with nogil:
-            _applyGlsScoreTransformC(
-                meanView,
-                seView,
-                stratumIdxPtr,
-                stratumDfView,
-                tauBgSq,
-                minEff,
-                scoreModeCode,
-                scoresView,
-            )
+    stratumDfView = stratumDfVec
+    with nogil:
+        _applyGlsScoreTransformC(
+            meanView,
+            seView,
+            stratumIdxPtr,
+            stratumDfView,
+            tauBgSq,
+            minEff,
+            scoreModeCode,
+            scoresView,
+        )
 
     # step 5a: evaluate smoothed per-replicate variance curves at background x = 0
     bgVarActVec = np.empty(mAct, dtype=np.float64)

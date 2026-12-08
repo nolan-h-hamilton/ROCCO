@@ -7,10 +7,12 @@ import numpy as np
 from ._checking import (
     check1dArray,
     checkFloat,
+    checkInt,
     checkNativeExtension,
     checkSameLength,
     checkUnitInterval,
 )
+from .constants import _DEFAULT_GAMMA, _GAMMA_REFERENCE_BIN_BP
 
 try:
     from . import _chain_dp
@@ -46,9 +48,19 @@ def objective_value(
     return float(-(scores_ @ solution_) + penalty)
 
 
+def resolveDpGamma(
+    gamma: float,
+    intervalBP: int,
+) -> float:
+    """Scale reference 100 bp transition penalty inversely with bin width."""
+    gammaVal = checkFloat(gamma, "gamma", minVal=0.0)
+    stepBP = checkInt(intervalBP, "intervalBP", minVal=1)
+    return float(gammaVal * (float(_GAMMA_REFERENCE_BIN_BP) / float(stepBP)))
+
+
 def build_switch_costs(
     scores: np.ndarray,
-    gamma: float = 1.0,
+    gamma: float = _DEFAULT_GAMMA,
 ) -> np.ndarray:
     scores_ = check1dArray(scores, "scores", dtype=np.float64, allowEmpty=True)
     gammaVal = checkFloat(gamma, "gamma")
@@ -115,7 +127,7 @@ def solve_penalized_chain(
 def solve_chrom_exact(
     scores: np.ndarray,
     budget: Optional[float] = None,
-    gamma: float = 0.25,
+    gamma: float = _DEFAULT_GAMMA,
     selection_penalty: Optional[float] = None,
     return_details: bool = False,
 ) -> Tuple[np.ndarray, float] | Tuple[np.ndarray, float, Dict[str, float]]:

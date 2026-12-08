@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 import pysam
 import pytest
-from scipy import signal, sparse
+from scipy import signal, sparse, stats
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -1194,27 +1194,6 @@ def test_sparse_zero_inflated_budget_continuity_and_reml_stability():
 
 
 @pytest.mark.correctness
-def test_length_bins_do_not_get_finer_than_100bp():
-    lengths = np.arange(50, 275, 25, dtype=np.int64)
-    binned, representatives = ROCCO_SCORES._assign_length_bins(lengths, max_bins=24)
-
-    assert binned.shape == lengths.shape
-    assert representatives.size <= 2
-
-
-@pytest.mark.correctness
-def test_length_binning_reduces_ecdf_count():
-    binned_lengths, representatives = ROCCO_SCORES._assign_length_bins(
-        np.array([50, 52, 55, 90, 95, 400, 420]),
-        max_bins=3,
-    )
-    assert np.unique(binned_lengths).size <= 3
-    assert representatives.size <= 3
-    assert binned_lengths[0] == binned_lengths[1]
-    assert binned_lengths[-1] == binned_lengths[-2]
-
-
-@pytest.mark.correctness
 def test_small_end_to_end_subset(test_setup, tmp_path):
     chrom = "chr21"
     subMat = test_setup["matrices"][chrom][:, :5000]
@@ -1256,35 +1235,8 @@ def test_small_end_to_end_subset(test_setup, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# updated ROCCO_IMPL-internal tests (YAML schema and in-memory summit offsets)
+# updated ROCCO_IMPL-internal tests (budget resolution and YAML schema)
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.correctness
-def test_compute_narrowpeak_summit_offsets_uses_wls_mean_centers(tmp_path):
-    peak_file = tmp_path / "peaks.bed"
-    peak_file.write_text(
-        "chr1\t100\t250\nchr1\t150\t250\nchr2\t0\t50\n",
-        encoding="utf-8",
-    )
-    chrom_cache = {
-        "chr1": {
-            "intervals": np.array([100, 150, 200], dtype=np.int64),
-            "intervalBP": 50,
-            "endBP": 250,
-            "effectMean": np.array([1.0, 5.0, 2.0], dtype=np.float32),
-        },
-        "chr2": {"effectMean": None},
-    }
-    offsets = ROCCO_IMPL._compute_narrowpeak_summit_offsets(
-        str(peak_file),
-        chrom_cache,
-    )
-    assert offsets == {
-        "chr1_100_250": 75,
-        "chr1_150_250": 25,
-        "chr2_0_50": -1,
-    }
 
 
 @pytest.mark.correctness
@@ -1373,23 +1325,6 @@ def test_resolve_budgets_scaling_explicit_override_and_zero_preservation():
         )[0]["chr4"]["resolvedMappableBudgetFraction"]
         > 0.25
     )
-
-    # score pooling skips degenerate contigs unless all contigs are degenerate
-    activeEntry = {
-        "scores": np.arange(16, dtype=np.float64),
-        "mappableMask": np.ones(16, dtype=bool),
-        "budgetMetadata": {"budgetFraction": 0.05},
-    }
-    degEntry = {
-        "scores": np.zeros(32, dtype=np.float64),
-        "mappableMask": np.ones(32, dtype=bool),
-        "budgetMetadata": {"budgetFraction": 0.0},
-    }
-    assert np.array_equal(
-        ROCCO_IMPL._poolMappableScores({"chr1": activeEntry, "chrZero": degEntry}),
-        activeEntry["scores"],
-    )
-    assert ROCCO_IMPL._poolMappableScores({"chrZero": degEntry}).size == 32
 
     # explicit budget on all-zero Dawid-Skene cohort applies target uniformly
     zeroCache = {
@@ -2009,7 +1944,6 @@ def test_h2_blacklist_masking_post_budget_guard_override_and_opt_out(tmp_path):
         "peakParams": {
             "peakMode": "narrow",
             "lengthScaleOptions": {"blockCount": 64},
-            "ecdfSamples": 200,
         },
     }
 
@@ -2102,14 +2036,12 @@ def test_c3_scoring_parity_missing_contig_calibration_bh_qvalue_and_guards(tmp_p
         chromSizesFile=sizes_file,
         excludeForNorm=("chrX", "chrY", "chrM"),
         stepBP=100,
-        ecdfSamples=2000,
-        seed=42,
     )
     assert sig_vals.shape == (200,)
     assert bed6_scores.shape == (200,)
-    # calibrated null FPR stays near 5% (previously ~77% in v1)
+    # calibrated null FPR stays controlled (previously ~77% in v1)
     fpr = float(np.mean(pvals <= 0.05))
-    assert 0.01 <= fpr <= 0.12
+    assert fpr <= 0.08
     assert np.all(np.isfinite(qvals)) and np.all((qvals >= 0.0) & (qvals <= 1.0))
 
     rows = scored_out.read_text(encoding="utf-8").splitlines()
@@ -2134,24 +2066,22 @@ def test_c3_scoring_parity_missing_contig_calibration_bh_qvalue_and_guards(tmp_p
     raw_df = pd.read_csv(raw_out, sep="\t", index_col=0)
     assert raw_df.shape == (2, 2)
 
-    # q99 <= 0 guard in score_peaks_from_tracks when all counts are zero
+    # q99 <= 0 guard in score_peaks_from_gls when all signals and scores are zero
     zero_out = tmp_path / "zero.narrowPeak"
     zero_track = {
         "chr1": {
             "intervals": np.arange(0, 1000, 100, dtype=np.int64),
             "binSizeBP": 100,
             "endBP": 1000,
-            "rawMatrix": np.zeros((2, 10), dtype=np.float32),
+            "scores": np.zeros(10, dtype=np.float64),
+            "effectMean": np.zeros(10, dtype=np.float64),
             "blacklistMask": np.zeros(10, dtype=bool),
         }
     }
-    z_sig, z_bed6, z_p, z_q = score_peaks_from_tracks(
+    z_sig, z_bed6, z_p, z_q = score_peaks_from_gls(
         [("chr1", 100, 300), ("chr1", 500, 700)],
         zero_track,
-        ["s1", "s2"],
-        np.array([1.0, 1.0]),
         outputFile=zero_out,
-        ecdfSamples=50,
     )
     assert np.all(z_sig == 0.0)
     assert np.all(z_bed6 == 250)
@@ -2211,7 +2141,6 @@ def test_c4_zero_summit_phase_shift_at_50bp_and_100bp(tmp_path):
                 "peakParams": {
                     "peakMode": "narrow",
                     "lengthScaleOptions": {"blockCount": 64},
-                    "ecdfSamples": 200,
                 },
                 "outputParams": {"outputFile": str(out_bed)},
             }
@@ -2283,7 +2212,6 @@ def test_pipeline_bam_linear_input_defaults_both_peak_modes_and_low_memory(
                 "peakParams": {
                     "peakMode": "both",
                     "lengthScaleOptions": {"blockCount": 64},
-                    "ecdfSamples": 200,
                     "broadMinPeakBP": 500,
                 },
                 "outputParams": {"outputFile": str(out_bed)},
@@ -2451,7 +2379,6 @@ def test_h5ad_cells_selectgroups_pseudobulks_and_missing_contig_guard(tmp_path):
                 "peakMode": "narrow",
                 "minLengthBP": 300,
                 "lengthScaleOptions": {"blockCount": 64},
-                "ecdfSamples": 200,
             },
             "outputParams": {"outputFile": str(out_cells)},
         }
@@ -2484,7 +2411,6 @@ def test_h5ad_cells_selectgroups_pseudobulks_and_missing_contig_guard(tmp_path):
                 "peakMode": "narrow",
                 "minLengthBP": 300,
                 "lengthScaleOptions": {"blockCount": 64},
-                "ecdfSamples": 200,
             },
             "outputParams": {"outputFile": str(out_pb)},
         }
@@ -2914,7 +2840,6 @@ def test_single_end_infer_fragment_length_and_per_sample_extensions(tmp_path):
             "peakParams": {
                 "peakMode": "narrow",
                 "lengthScaleOptions": {"blockCount": 64},
-                "ecdfSamples": 200,
             },
             "outputParams": {"outputFile": str(tmp_path / "se_infer.bed")},
         }
@@ -3023,7 +2948,6 @@ def test_single_cell_external_metadata_allowlist_groupmap_and_zero_cell_error(tm
             "peakParams": {
                 "peakMode": "narrow",
                 "lengthScaleOptions": {"blockCount": 64},
-                "ecdfSamples": 200,
             },
             "outputParams": {"outputFile": str(tmp_path / "sc_meta.bed")},
         }
@@ -3167,7 +3091,6 @@ def test_mixed_bam_and_fragments_pipeline(tmp_path):
             "peakParams": {
                 "peakMode": "narrow",
                 "lengthScaleOptions": {"blockCount": 64},
-                "ecdfSamples": 200,
             },
             "outputParams": {"outputFile": str(tmp_path / "mixed.bed")},
         }
@@ -3228,7 +3151,6 @@ def test_all_blacklisted_chrom_skip_single_bin_width_and_blank_slurm_env(
             "peakParams": {
                 "peakMode": "narrow",
                 "lengthScaleOptions": {"blockCount": 64},
-                "ecdfSamples": 200,
             },
             "outputParams": {"outputFile": str(tmp_path / "blskip.bed")},
         }
@@ -3291,7 +3213,6 @@ def test_standalone_score_peaks_guards_and_unmasked_span_sampling(tmp_path):
         useBlacklist=False,
         excludeForNorm=[],
         stepBP=100,
-        ecdfSamples=100,
     )
     assert sig.shape == (2,) and np.all(np.isfinite(pvals)) and np.all(np.isfinite(qvals))
     with pytest.raises(ValueError, match="RPGC"):
@@ -3307,70 +3228,38 @@ def test_standalone_score_peaks_guards_and_unmasked_span_sampling(tmp_path):
             stepBP=100,
         )
 
-    # unmasked span sampler never draws a window overlapping a blacklisted bin
+    # score_peaks_from_gls masks blacklisted and unmappable bins from peak signal, significance, and summit
     n_bins = 200
-    raw_mat = np.zeros((1, n_bins), dtype=np.float32)
+    scoresVec = np.full(n_bins, 2.0, dtype=np.float64)
+    meanVec = np.full(n_bins, 1.5, dtype=np.float64)
+    scoresVec[43] = 4.0
+    meanVec[43] = 2.0
     bl_mask = np.zeros(n_bins, dtype=bool)
-    bl_mask[40:60] = True
-    bl_mask[120:140] = True
-    # place huge sentinel mass strictly inside blacklisted bins
-    raw_mat[:, bl_mask] = 1.0e5
-    track_meta = ROCCO_SCORES._extractTrackMetadata(
+    bl_mask[45:48] = True
+    # place extreme sentinel values strictly inside blacklisted bins overlapping the peak
+    scoresVec[bl_mask] = 1.0e4
+    meanVec[bl_mask] = 1.0e4
+    maskedOut = tmp_path / "masked_gls.narrowPeak"
+    mSig, _, mP, _ = score_peaks_from_gls(
+        [("chr1", 4000, 5000)],
         {
             "chr1": {
                 "intervals": np.arange(n_bins, dtype=np.int64) * 100,
                 "binSizeBP": 100,
                 "endBP": n_bins * 100,
-                "rawMatrix": raw_mat,
+                "scores": scoresVec,
+                "effectMean": meanVec,
                 "blacklistMask": bl_mask,
             }
-        }
+        },
+        outputFile=maskedOut,
+        workingSpanBP=1000.0,
     )
-    ecdf_map = ROCCO_SCORES._fitEmpiricalNullsFromTracks(
-        np.array([300, 1000], dtype=np.int64),
-        track_meta,
-        np.array([1.0], dtype=np.float64),
-        excludeForNorm=(),
-        ecdfSamples=500,
-        rowScale=1000.0,
-        pc=1.0,
-        seed=42,
-    )
-    for null_dist in ecdf_map.values():
-        assert float(np.max(null_dist.values)) == 0.0
-
-    # mappableMask gaps and degenerate contigs are excluded from ECDF null sampling
-    activeMat = np.full((1, n_bins), 4.0, dtype=np.float32)
-    mapMaskVec = np.ones(n_bins, dtype=bool)
-    mapMaskVec[50:120] = False
-    activeMat[:, ~mapMaskVec] = 0.0
-    decoyMeta = ROCCO_SCORES._extractTrackMetadata(
-        {
-            "chr1": {
-                "intervals": np.arange(n_bins, dtype=np.int64) * 100,
-                "rawMatrix": activeMat,
-                "mappableMask": mapMaskVec,
-                "budgetMetadata": {"budgetFraction": 0.05},
-            },
-            "chrEmpty": {
-                "intervals": np.arange(2000, dtype=np.int64) * 100,
-                "rawMatrix": np.zeros((1, 2000), dtype=np.float32),
-                "budgetMetadata": {"budgetFraction": 0.0},
-            },
-        }
-    )
-    ecdfValsVec = ROCCO_SCORES._fitEmpiricalNullsFromTracks(
-        np.array([300], dtype=np.int64),
-        decoyMeta,
-        np.array([1.0], dtype=np.float64),
-        excludeForNorm=(),
-        ecdfSamples=200,
-        rowScale=1000.0,
-        pc=1.0,
-        seed=99,
-    )[300].values
-    assert float(np.min(ecdfValsVec)) > 0.0
-    assert float(np.max(ecdfValsVec)) == pytest.approx(float(np.min(ecdfValsVec)))
+    mRow = maskedOut.read_text(encoding="utf-8").strip().split("\t")
+    expectedMeanZ = (6.0 * 2.0 + 4.0) / 7.0
+    assert mSig[0] == pytest.approx((6.0 * 1.5 + 2.0) / 7.0, rel=1e-12)
+    assert mP[0] == pytest.approx(float(stats.norm.sf(expectedMeanZ)), rel=1e-12)
+    assert int(mRow[9]) == 350
 
 
 @pytest.mark.correctness
@@ -3399,9 +3288,9 @@ def test_low_memory_spool_cleanup_on_exception(tmp_path, monkeypatch):
         cache, norm_meta = real_build(*args, **kwargs)
         for data in cache.values():
             assert "rawPrefixSpoolPath" not in data and "prefixMat" not in data
-            for key in ("effectMeanSpoolPath", "standardErrorSpoolPath"):
-                if key in data:
-                    seen_spool_paths.append(Path(data[key]))
+            assert "standardErrorSpoolPath" not in data and "standardError" not in data
+            if "effectMeanSpoolPath" in data:
+                seen_spool_paths.append(Path(data["effectMeanSpoolPath"]))
         return cache, norm_meta
 
     def boom(*args, **kwargs):
@@ -3431,7 +3320,7 @@ def test_low_memory_spool_cleanup_on_exception(tmp_path, monkeypatch):
                 "outputParams": {"outputFile": str(tmp_path / "lm_err.bed")},
             }
         )
-    assert len(seen_spool_paths) == 2
+    assert len(seen_spool_paths) == 1
     assert all(not p.exists() for p in seen_spool_paths)
     assert not seen_spool_paths[0].parent.exists()
 
@@ -3547,8 +3436,8 @@ def test_c2_gamma_scales_inversely_with_interval_size_bp(tmp_path):
             }
         )
         cache, _ = ROCCO_IMPL._build_chrom_cache(cfg)
-        assert cache["chr1"]["configuredGamma"] == pytest.approx(1.0)
-        assert cache["chr1"]["gamma"] == pytest.approx(expected_gamma)
+        assert cache["chr1"]["gamma"] == pytest.approx(1.0)
+        assert cache["chr1"]["dpGamma"] == pytest.approx(expected_gamma)
 
         out = run_rocco(cfg)
         records = _load_bed_records(Path(out["outputFile"]))
@@ -3704,115 +3593,6 @@ def test_dawid_skene_multi_chrom_density_calibration_and_pure_null_zero_calls(tm
 
 
 @pytest.mark.correctness
-def test_auto_gamma_scales_with_empirical_null_scale(tmp_path):
-    chromLen = 80_000
-    stepBP = 50
-    sizesFile = tmp_path / "auto_gamma.sizes"
-    sizesFile.write_text(f"chr1\t{chromLen}\n", encoding="utf-8")
-
-    rng = np.random.default_rng(7711)
-    bamPaths = []
-    for rep in range(3):
-        frags = []
-        for pos in range(0, chromLen - 200, 200):
-            for _ in range(int(rng.poisson(1.4))):
-                frags.append((pos + int(rng.integers(0, 140)), 150, 60, 0))
-        for center in (12_500, 37_500, 62_500):
-            for _ in range(300):
-                frags.append((int(center + rng.normal(0.0, 220.0)) - 75, 150, 60, 0))
-        bamPath = tmp_path / f"auto_gamma_{rep}.bam"
-        _write_paired_bam(bamPath, {"chr1": chromLen}, {"chr1": frags})
-        bamPaths.append(str(bamPath))
-
-    # gamma="auto" shorthand scales as (100 / intervalBP) * sig0 under stabilized scoring
-    cfg = resolveConfig(
-        {
-            "genomeParams": {
-                "chromSizesFile": str(sizesFile),
-                "useBlacklist": False,
-                "excludeForNorm": [],
-            },
-            "inputParams": {"bamFiles": bamPaths},
-            "countingParams": {"intervalSizeBP": stepBP, "normMethod": "RPGC"},
-            "peakParams": {
-                "gamma": "auto",
-                "scoreMode": "stabilized",
-                "lengthScaleBP": 1000,
-            },
-            "outputParams": {"outputFile": str(tmp_path / "auto_budget.bed")},
-        }
-    )
-    cache, _ = ROCCO_IMPL._build_chrom_cache(cfg)
-    mappableScoresVec = cache["chr1"]["scores"][cache["chr1"]["mappableMask"]]
-    _, expectedSig0, _ = ROCCO_INFERENCE.estimateGaussianEmpiricalNull(mappableScoresVec)
-    assert cache["chr1"]["gammaMode"] == "auto"
-    assert cache["chr1"]["gammaNullScale"] == pytest.approx(expectedSig0, rel=1e-4)
-    assert cache["chr1"]["gamma"] == pytest.approx(
-        1.0 * (100.0 / stepBP) * expectedSig0, rel=1e-4
-    )
-    out = run_rocco(cfg)
-    assert len(_load_bed_records(Path(out["outputFile"]))) == 3
-
-    # explicit gamma multiplier paired with gammaMode="auto" scales proportionally
-    scaledCfg = resolveConfig(
-        {
-            "genomeParams": {
-                "chromSizesFile": str(sizesFile),
-                "useBlacklist": False,
-                "excludeForNorm": [],
-            },
-            "inputParams": {"bamFiles": bamPaths},
-            "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC"},
-            "peakParams": {
-                "gamma": 0.75,
-                "gammaMode": "auto",
-                "scoreMode": "stabilized",
-                "lengthScaleBP": 1000,
-            },
-            "outputParams": {"outputFile": str(tmp_path / "auto_scaled.bed")},
-        }
-    )
-    scaledCache, _ = ROCCO_IMPL._build_chrom_cache(scaledCfg)
-    _, sig100, _ = ROCCO_INFERENCE.estimateGaussianEmpiricalNull(
-        scaledCache["chr1"]["scores"][scaledCache["chr1"]["mappableMask"]]
-    )
-    assert scaledCache["chr1"]["gamma"] == pytest.approx(0.75 * 1.0 * sig100, rel=1e-4)
-
-    # unit-null studentTProbit mode uses gammaNullScale = 1 under gamma="auto"
-    probitAutoCfg = resolveConfig(
-        {
-            "genomeParams": {
-                "chromSizesFile": str(sizesFile),
-                "useBlacklist": False,
-                "excludeForNorm": [],
-            },
-            "inputParams": {"bamFiles": bamPaths},
-            "countingParams": {"intervalSizeBP": stepBP, "normMethod": "RPGC"},
-            "peakParams": {
-                "gamma": "auto",
-                "scoreMode": "studentTProbit",
-                "lengthScaleBP": 1000,
-            },
-            "outputParams": {"outputFile": str(tmp_path / "auto_probit.bed")},
-        }
-    )
-    probitAutoCache, _ = ROCCO_IMPL._build_chrom_cache(probitAutoCfg)
-    assert probitAutoCache["chr1"]["gammaNullScale"] == pytest.approx(1.0, abs=1e-12)
-    assert probitAutoCache["chr1"]["gamma"] == pytest.approx(100.0 / stepBP, rel=1e-12)
-
-    # conflicting gamma="auto" and gammaMode="fixed" is rejected
-    with pytest.raises(ValueError, match="conflicts"):
-        resolveConfig(
-            {
-                "genomeParams": {"chromSizesFile": str(sizesFile), "useBlacklist": False},
-                "inputParams": {"bamFiles": bamPaths},
-                "peakParams": {"gamma": "auto", "gammaMode": "fixed"},
-                "outputParams": {"outputFile": str(tmp_path / "bad.bed")},
-            }
-        )
-
-
-@pytest.mark.correctness
 def test_ccounts_length_scale_tracks_narrow_vs_broad_features_and_override(
     tmp_path, monkeypatch
 ):
@@ -3855,7 +3635,7 @@ def test_ccounts_length_scale_tracks_narrow_vs_broad_features_and_override(
             },
             "inputParams": {"bamFiles": bamPaths},
             "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC"},
-            "peakParams": {"peakMode": "both", "ecdfSamples": 150, **peakExtra},
+            "peakParams": {"peakMode": "both", **peakExtra},
             "outputParams": {"outputFile": str(tmp_path / outName)},
         }
 
@@ -4844,7 +4624,8 @@ def test_w6_direct_gls_peak_scoring_and_control_adjusted_peaks(tmp_path):
     meanVec = rng.normal(0.0, 0.25, size=nBins)
     # plant weak, medium, strong, and extreme peaks with an off-center summit in the strong peak
     meanVec[500:510], meanVec[1500:1510], meanVec[2500:2510], meanVec[2507], meanVec[3500:3510] = 0.8, 2.0, 3.5, 5.0, 15.0
-    tracks = {"chr1": {"intervals": np.arange(nBins, dtype=np.int64) * stepBP, "binSizeBP": stepBP, "endBP": nBins * stepBP, "effectMean": meanVec, "standardError": seVec, "mappableMask": np.ones(nBins, dtype=bool)}}
+    scoresVec = meanVec / seVec
+    tracks = {"chr1": {"intervals": np.arange(nBins, dtype=np.int64) * stepBP, "binSizeBP": stepBP, "endBP": nBins * stepBP, "scores": scoresVec, "effectMean": meanVec, "mappableMask": np.ones(nBins, dtype=bool)}}
     emptyOut = tmp_path / "empty.narrowPeak"
     eSig, _, eP, _ = ROCCO_SCORES.score_peaks_from_gls([], tracks, outputFile=emptyOut)
     assert emptyOut.read_text(encoding="utf-8") == "" and eSig.size == 0 and eP.size == 0
@@ -5411,28 +5192,6 @@ def test_tier0_hygiene_config_dp_pooling_minlength_sensitivity_and_probes(tmp_pa
     with pytest.raises(ValueError, match="at least one score"):
         solve_chrom_exact(np.empty(0, dtype=np.float64), budget=0.05)
 
-    # _poolMappableScores excludes excludeForNorm contigs when non-excluded active contigs exist
-    activeAuto = {
-        "scores": np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64),
-        "mappableMask": np.ones(4, dtype=bool),
-        "budgetMetadata": {"budgetFraction": 0.05},
-    }
-    activeChrX = {
-        "scores": np.array([99.0, 99.0, 99.0, 99.0], dtype=np.float64),
-        "mappableMask": np.ones(4, dtype=bool),
-        "budgetMetadata": {"budgetFraction": 0.05},
-    }
-    pooled = ROCCO_IMPL._poolMappableScores(
-        {"chr1": activeAuto, "chrX": activeChrX},
-        excludeChroms=["chrX"],
-    )
-    np.testing.assert_array_equal(pooled, activeAuto["scores"])
-    pooledFallback = ROCCO_IMPL._poolMappableScores(
-        {"chrX": activeChrX},
-        excludeChroms=["chrX"],
-    )
-    np.testing.assert_array_equal(pooledFallback, activeChrX["scores"])
-
     # minLengthBP filters strong runs before broad seeding and programmatic negative strongPen stays <= strongPen
     capturedWeakPens: list[float] = []
     realSolve = ROCCO_IMPL.solve_chrom_exact
@@ -5468,43 +5227,11 @@ def test_tier0_hygiene_config_dp_pooling_minlength_sensitivity_and_probes(tmp_pa
     assert bmap[("chr1", 500, 1000)] == [(600, 900)]
     monkeypatch.undo()
 
-    # auto gamma null scale ignores excludeForNorm contigs (chrX)
-    cfgAutoExcl = resolveConfig(
-        {
-            **baseCfg,
-            "peakParams": {
-                "lengthScaleBP": 1200,
-                "gammaMode": "auto",
-                "gamma": 0.5,
-                "scoreMode": "stabilized",
-                "budget": 0.05,
-                "peakMode": None,
-            },
-        }
-    )
-    cfgAutoOnlyChr1 = resolveConfig(
-        {
-            **baseCfg,
-            "genomeParams": {"chromSizesFile": str(sizesFile), "useBlacklist": False, "chromosomes": ["chr1"], "excludeForNorm": ["chrX"]},
-            "peakParams": {
-                "lengthScaleBP": 1200,
-                "gammaMode": "auto",
-                "gamma": 0.5,
-                "scoreMode": "stabilized",
-                "budget": 0.05,
-                "peakMode": None,
-            },
-        }
-    )
-    cacheBoth, _ = ROCCO_IMPL._build_chrom_cache(cfgAutoExcl)
-    cacheChr1Only, _ = ROCCO_IMPL._build_chrom_cache(cfgAutoOnlyChr1)
-    assert cacheBoth["chr1"]["gammaNullScale"] == pytest.approx(cacheChr1Only["chr1"]["gammaNullScale"], rel=0.0, abs=1e-12)
-
-    # sensitivity TSV gamma axis logs effective gamma (incorporating 100/intervalBP and auto null scaling)
+    # sensitivity TSV gamma axis logs bin-scaled dpGamma (incorporating 100 / intervalBP)
     resFixed = run_rocco(
         {
             **baseCfg,
-            "peakParams": {"lengthScaleBP": 1200, "gammaMode": "fixed", "gamma": 0.5, "budget": 0.05, "peakMode": None},
+            "peakParams": {"lengthScaleBP": 1200, "gamma": 0.5, "budget": 0.05, "peakMode": None},
             "outputParams": {"outputPrefix": str(tmp_path / "sens_gamma_fixed"), "writeSensitivity": True},
         }
     )
@@ -5517,31 +5244,6 @@ def test_tier0_hygiene_config_dp_pooling_minlength_sensitivity_and_probes(tmp_pa
     assert gwFixedGamma["1x"] == pytest.approx(1.0, abs=1e-6)
     assert gwFixedGamma["0.5x"] == pytest.approx(0.5, abs=1e-6)
     assert gwFixedGamma["2x"] == pytest.approx(2.0, abs=1e-6)
-
-    resAuto = run_rocco(
-        {
-            **baseCfg,
-            "peakParams": {
-                "lengthScaleBP": 1200,
-                "gammaMode": "auto",
-                "gamma": 0.5,
-                "scoreMode": "stabilized",
-                "budget": 0.05,
-                "peakMode": None,
-            },
-            "outputParams": {"outputPrefix": str(tmp_path / "sens_gamma_auto"), "writeSensitivity": True},
-        }
-    )
-    sensRows = [
-        ln.split("\t")
-        for ln in Path(resAuto["sensitivityFile"]).read_text(encoding="utf-8").splitlines()[1:]
-        if ln.strip()
-    ]
-    gwGammaRows = {r[2]: float(r[3]) for r in sensRows if r[0] == "GENOME_WIDE" and r[1] == "gamma"}
-    assert gwGammaRows["0.5x"] == pytest.approx(0.5 * gwGammaRows["1x"], abs=1e-5)
-    assert gwGammaRows["2x"] == pytest.approx(2.0 * gwGammaRows["1x"], abs=1e-5)
-    assert gwGammaRows["1x"] != pytest.approx(0.5, abs=1e-3)
-    assert gwGammaRows["1x"] != pytest.approx(1.0, abs=1e-3)
 
     # probeSubView smoothed floor deficit matches standalone summarizeChromosomeNullScale when smoothBins > 1
     rngP = np.random.default_rng(202612080)
@@ -5625,13 +5327,13 @@ def test_zero_centered_scores_ds_null_gate_and_broad_gap_cutoff(tmp_path):
         interval_bp=stepBP,
         baseline_window_bp=30_000,
         return_details=True,
-        scoreMode="stabilized",
+        scoreMode="studentTProbit",
     )
     assert np.shares_memory(scoresVec, details["z_scores"])
     assert np.array_equal(scoresVec, details["z_scores"])
-    assert abs(float(np.median(scoresVec[~peakMaskVec]))) < 0.05
+    assert abs(float(np.median(scoresVec[~peakMaskVec]))) < 0.20
     peakMedZ = float(np.median(scoresVec[peakMaskVec]))
-    assert 0.20 < peakMedZ < 0.50
+    assert peakMedZ > 2.5
     solVec, _ = solve_chrom_exact(scoresVec, budget=0.05, gamma=0.5)
     tp = int(np.count_nonzero((solVec > 0) & peakMaskVec))
     fp = int(np.count_nonzero((solVec > 0) & ~peakMaskVec))
@@ -5845,7 +5547,7 @@ def test_gls_score_modes_exact_formulas_and_shared_bg_var():
     )
 
     outByMode = {}
-    for mode in ("stabilized", "wald", "studentTProbit"):
+    for mode in ("wald", "studentTProbit"):
         outByMode[mode] = _gls.scoreCenteredGls(zMat, priorDf=10.0, minEffect=0.2, scoreMode=mode)
 
     detW = outByMode["wald"]
@@ -5869,10 +5571,6 @@ def test_gls_score_modes_exact_formulas_and_shared_bg_var():
     # verify exact Random-Effects GLS Wald z identity
     expectedWaldVec = (muVec - 0.2) / np.sqrt(seVec * seVec + tauBgSq)
     assert np.allclose(outByMode["wald"]["scores"], expectedWaldVec, rtol=1e-12, atol=1e-12)
-
-    # verify exact stabilized formula
-    expectedStabVec = (muVec - 0.2) / (seVec + 1.0)
-    assert np.allclose(outByMode["stabilized"]["scores"], expectedStabVec, rtol=1e-12, atol=1e-12)
 
     # verify Student-t probit-z preserves sign of (mu - minEffect) and compresses finite-df tails
     probitVec = outByMode["studentTProbit"]["scores"]
@@ -5918,14 +5616,14 @@ def test_gls_score_modes_edge_cases_single_rep_constant_short_and_gaussian_limit
 
     # constant zero matrix stays identically zero and finite across all modes
     zeroMat = np.zeros((4, 256), dtype=np.float64)
-    for mode in ("stabilized", "wald", "studentTProbit"):
+    for mode in ("wald", "studentTProbit"):
         outZero = _gls.scoreCenteredGls(zeroMat, scoreMode=mode)
         assert float(outZero["bgSharedVar"]) == 0.0
         assert np.all(outZero["scores"] == 0.0)
 
     # very short track (n = 8) stays finite across all modes
     shortMat = rng.normal(0.0, 0.3, size=(3, 8))
-    for mode in ("stabilized", "wald", "studentTProbit"):
+    for mode in ("wald", "studentTProbit"):
         outShort = _gls.scoreCenteredGls(shortMat, scoreMode=mode)
         assert outShort["scores"].shape == (8,)
         assert np.all(np.isfinite(outShort["scores"]))
@@ -6036,7 +5734,7 @@ def test_config_and_end_to_end_run_rocco_gls_score_modes(tmp_path):
         "peakParams": {
             "lengthScaleBP": 1200,
             "peakMode": "both",
-            "gammaMode": "auto",
+            "gamma": 1.0,
         },
         "outputParams": {
             "outputPrefix": str(tmp_path / "e2e_base"),
@@ -6044,11 +5742,11 @@ def test_config_and_end_to_end_run_rocco_gls_score_modes(tmp_path):
         },
     }
 
-    # verify invalid config override fails cleanly and explicit null falls back like gammaMode
+    # verify invalid scoreMode fails cleanly and explicit null resolves to a valid mode
     with pytest.raises(ValueError, match="scoreMode"):
         resolveConfig(applyConfigOverrides(baseCfg, ["peakParams.scoreMode=bogus"]))
     nullModeCfg = resolveConfig(applyConfigOverrides(baseCfg, ["peakParams.scoreMode=null"]))
-    assert nullModeCfg.peakParams.scoreMode in {"stabilized", "wald", "studentTProbit"}
+    assert nullModeCfg.peakParams.scoreMode in {"wald", "studentTProbit"}
 
     for mode in ("wald", "studentTProbit"):
         overridden = applyConfigOverrides(
@@ -6076,7 +5774,7 @@ def test_config_and_end_to_end_run_rocco_gls_score_modes(tmp_path):
             for ln in Path(res["gappedPeakFile"]).read_text(encoding="utf-8").splitlines()
             if ln.strip()
         ]
-        # auto-gamma on baselineFloor RPGC tracks must preserve all planted peaks and broad parents
+        # baselineFloor RPGC tracks preserve planted peaks and broad parents
         assert len(bedLines) >= 8
         assert len(npLines) >= 8
         assert len(gpLines) >= 1
@@ -6092,3 +5790,171 @@ def test_config_and_end_to_end_run_rocco_gls_score_modes(tmp_path):
         ]
         assert len(defRows) >= 4
         assert all(float(r[jacIdx]) == pytest.approx(1.0, abs=1e-9) for r in defRows)
+
+
+@pytest.mark.correctness
+def test_peak_scoring_mode_consistency_summits_and_standalone_parity(tmp_path):
+    from rocco import _gls
+
+    rng = np.random.default_rng(20261213)
+    m, n, stepBP = 3, 4000, 100
+    # plant shared background plus heterogeneous peaks so studentTProbit compresses tails vs wald
+    sharedBgVec = rng.normal(0.0, 0.25, size=n)
+    zMat = sharedBgVec[None, :] + rng.normal(0.0, 0.20, size=(m, n))
+    peakSpecs = [(500, 510, 1.5), (1500, 1510, 2.5), (2500, 2520, 3.5)]
+    for i0, i1, amp in peakSpecs:
+        zMat[:, i0:i1] += amp
+
+    outWald = _gls.scoreCenteredGls(zMat, priorDf=4.0, minEffect=0.0, scoreMode="wald")
+    outProbit = _gls.scoreCenteredGls(zMat, priorDf=4.0, minEffect=0.0, scoreMode="studentTProbit")
+    outMinEff = _gls.scoreCenteredGls(zMat, priorDf=4.0, minEffect=0.8, scoreMode="studentTProbit")
+    intervalsVec = np.arange(n, dtype=np.int64) * stepBP
+    peakRecs = [("chr1", i0 * stepBP, i1 * stepBP) for i0, i1, _ in peakSpecs]
+
+    def _makeTrack(glsOut):
+        return {
+            "chr1": {
+                "intervals": intervalsVec,
+                "binSizeBP": stepBP,
+                "endBP": n * stepBP,
+                "scores": glsOut["scores"],
+                "effectMean": glsOut["mean"],
+                "mappableMask": np.ones(n, dtype=bool),
+            }
+        }
+
+    wSig, wBed6, wP, wQ = score_peaks_from_gls(
+        peakRecs, _makeTrack(outWald), outputFile=tmp_path / "wald.narrowPeak", workingSpanBP=1000.0
+    )
+    pSig, pBed6, pP, pQ = score_peaks_from_gls(
+        peakRecs, _makeTrack(outProbit), outputFile=tmp_path / "probit.narrowPeak", workingSpanBP=1000.0
+    )
+    eSig, _, eP, _ = score_peaks_from_gls(
+        peakRecs, _makeTrack(outMinEff), outputFile=tmp_path / "mineff.narrowPeak", workingSpanBP=1000.0
+    )
+
+    # signalValue and UCSC score stay invariant across scoreMode and minEffect while p/q honor mode
+    assert np.allclose(wSig, pSig, rtol=1e-12, atol=1e-12)
+    assert np.allclose(wSig, eSig, rtol=1e-12, atol=1e-12)
+    assert np.array_equal(wBed6, pBed6)
+    assert np.all(pP > wP)
+    assert np.all(pQ > wQ)
+    assert np.all(eP > pP)
+
+    # verify exact analytical Stouffer tail match for both narrow (nEff=1) and multi-span peaks
+    for idx, (i0, i1, _) in enumerate(peakSpecs):
+        width = (i1 - i0) * stepBP
+        nEff = max(1.0, float(width) / 1000.0)
+        zExpected = float(np.mean(outProbit["scores"][i0:i1])) * np.sqrt(nEff)
+        assert pP[idx] == pytest.approx(float(stats.norm.sf(zExpected)), rel=1e-12)
+
+    # closed-chromatin desert floor bins must not inflate open-chromatin peak significance
+    desertScoresVec = np.full(n, -4.0, dtype=np.float64)
+    desertScoresVec[500:510] = outProbit["scores"][500:510]
+    desertMeanVec = np.full(n, -1.0, dtype=np.float64)
+    desertMeanVec[500:510] = outProbit["mean"][500:510]
+    _, _, dP, _ = score_peaks_from_gls(
+        [peakRecs[0]],
+        {
+            "chr1": {
+                "intervals": intervalsVec,
+                "binSizeBP": stepBP,
+                "endBP": n * stepBP,
+                "scores": desertScoresVec,
+                "effectMean": desertMeanVec,
+                "mappableMask": np.ones(n, dtype=bool),
+            }
+        },
+        outputFile=tmp_path / "desert.narrowPeak",
+        workingSpanBP=1000.0,
+    )
+    assert dP[0] == pytest.approx(pP[0], rel=1e-12)
+
+    # summit picks argmax(scores) over a noisier bin with larger effectMean
+    summitScoresVec = np.full(20, 1.0, dtype=np.float64)
+    summitMeanVec = np.full(20, 1.0, dtype=np.float64)
+    summitMeanVec[3], summitScoresVec[3] = 4.5, 2.0
+    summitMeanVec[7], summitScoresVec[7] = 3.2, 6.5
+    summitOut = tmp_path / "summit.narrowPeak"
+    score_peaks_from_gls(
+        [("chr1", 0, 2000)],
+        {
+            "chr1": {
+                "intervals": np.arange(20, dtype=np.int64) * 100,
+                "binSizeBP": 100,
+                "endBP": 2000,
+                "scores": summitScoresVec,
+                "effectMean": summitMeanVec,
+            }
+        },
+        outputFile=summitOut,
+        workingSpanBP=1000.0,
+    )
+    summitRow = summitOut.read_text(encoding="utf-8").strip().split("\t")
+    assert int(summitRow[9]) == 750
+
+    # end-to-end run_rocco vs standalone score_peaks exact parity (treatment-only and with controls)
+    sizesPath, tBams, cBams = _make_control_bams(tmp_path, 20261213, includeMedium=True)
+    for tag, ctrlList in (("noctrl", None), ("ctrl", cBams)):
+        for mode in ("studentTProbit", "wald"):
+            outBed = tmp_path / f"parity_{tag}_{mode}.bed"
+            cfg = {
+                "genomeParams": {
+                    "chromSizesFile": str(sizesPath),
+                    "useBlacklist": False,
+                    "excludeForNorm": [],
+                },
+                "inputParams": (
+                    {"bamFiles": tBams}
+                    if ctrlList is None
+                    else {"bamFiles": tBams, "bamFilesControl": ctrlList}
+                ),
+                "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC", "threads": 1},
+                "peakParams": {
+                    "lengthScaleBP": 1200,
+                    "peakMode": "narrow",
+                    "scoreMode": mode,
+                    "budget": 0.05,
+                    "minPeakScore": 0.0,
+                },
+                "outputParams": {"outputFile": str(outBed), "writeSensitivity": False},
+            }
+            res = run_rocco(cfg)
+            standaloneOut = tmp_path / f"standalone_{tag}_{mode}.narrowPeak"
+            standaloneCounts = tmp_path / f"standalone_{tag}_{mode}.counts.tsv"
+            score_peaks(
+                tBams,
+                res["outputFile"],
+                controlSources=ctrlList,
+                outputFile=standaloneOut,
+                countMatrixFile=standaloneCounts,
+                chromSizesFile=sizesPath,
+                useBlacklist=False,
+                excludeForNorm=[],
+                normMethod="RPGC",
+                stepBP=100,
+                threads=1,
+                scoreMode=mode,
+                lengthScaleBP=1200,
+            )
+            roccoRows = [
+                ln.split("\t")
+                for ln in Path(res["narrowPeakFile"]).read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            standaloneRows = [
+                ln.split("\t")
+                for ln in standaloneOut.read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            assert len(roccoRows) > 0 and len(roccoRows) == len(standaloneRows)
+            for rRow, sRow in zip(roccoRows, standaloneRows):
+                assert rRow[:4] == sRow[:4]
+                assert int(rRow[4]) == int(sRow[4])
+                assert float(rRow[6]) == pytest.approx(float(sRow[6]), abs=1e-4)
+                assert float(rRow[7]) == pytest.approx(float(sRow[7]), abs=1e-4)
+                assert float(rRow[8]) == pytest.approx(float(sRow[8]), abs=1e-4)
+                assert int(rRow[9]) == int(sRow[9])
+            countsDf = pd.read_csv(standaloneCounts, sep="\t", index_col=0)
+            assert countsDf.shape == (len(roccoRows), len(tBams))
+

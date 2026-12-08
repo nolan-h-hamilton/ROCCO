@@ -15,6 +15,7 @@ from .constants import (
 from .dp import (
     build_switch_costs,
     objective_value,
+    resolveDpGamma,
     solve_chrom_exact,
     solve_penalized_chain,
 )
@@ -35,11 +36,9 @@ from .readtracks import (
     readChromosomeTrack,
 )
 from .scores import (
-    EmpiricalNull,
     raw_count_matrix,
     score_peaks,
     score_peaks_from_gls,
-    score_peaks_from_tracks,
 )
 
 _ROCCO_EXPORTS = {
@@ -61,7 +60,6 @@ _SUBMODULES = {
 
 __all__ = [
     "DEFAULT_EFFECTIVE_GENOME_SIZES",
-    "EmpiricalNull",
     "__version__",
     "applyConfigOverrides",
     "buildNormalization",
@@ -84,13 +82,13 @@ __all__ = [
     "readChromosomeTrack",
     "resolveBlacklistRanges",
     "resolveConfig",
+    "resolveDpGamma",
     "resolveEffectiveGenomeSizeBP",
     "resolveGenomeSizes",
     "run_rocco",
     "score_loci_wls",
     "score_peaks",
     "score_peaks_from_gls",
-    "score_peaks_from_tracks",
     "solve_chrom_exact",
     "solve_penalized_chain",
     "summarizeChromosomeNullScale",
