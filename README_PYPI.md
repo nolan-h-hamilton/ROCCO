@@ -8,6 +8,10 @@
 **Contents**
 - [Input/Output](#inputoutput)
 - [Running and configuring ROCCO](#running-and-configuring-rocco)
+  - [Key parameters](#key-parameters)
+  - [Diagnostics](#diagnostics)
+  - [Examples](#examples)
+    - [Bulk ATAC-seq (`hg38`)](#bulk-atac-seq-hg38)
 - [Paper/Citation](#papercitation)
 - [Installation](#installation)
   - [PyPI (`pip`)](#pypi-pip)
@@ -73,39 +77,75 @@ If using ROCCO with an assembly not listed above, please provide the chromosome 
 * `chromSizesFile`: chromosome names and sizes.
 * `effectiveGenomeSizeBP`: [effective genome size](https://deeptools.readthedocs.io/en/latest/content/feature/effectiveGenomeSize.html), used for RPGC normalization (optional; derived from `chromSizesFile` if omitted).
 
-When troubleshooting or tuning, consider processing a subset of chromosomes:
+When troubleshooting or tuning, consider processing a subset of chromosomes for efficiency:
 
 ```yaml
 genomeParams:
   chromosomes: [chr11, chr20, chr21, chr22]
 ```
 
-Most consequential parameters are data-derived and plugged-in by default, but users can override them to tune performance. The soft/hard selection budget and gamma total-variation penalty control stringency and resolution of peaks:
+### Key parameters
 
-```yaml
-peakParams:
-  # <Increase,decrease> scaleChromBudgets for <less, more>-stringent results
-  # domain: [0,inf.)
-  scaleChromBudgets: 1.0 # default - uses exact data-derived budget/penalties
+Many consequential parameters are data-derived in ROCCO so that
+tuning burden should be low in typical use cases. But users can
+choose to override these if needed for problem-specific tuning. Some
+key parameters include:
 
-  # <Increase,decrease> gamma for <lower, higher> peak resolution
-  # domain: [0,inf.) or 'auto'
-  gamma: 0.5 # default
+* `countingParams.intervalSizeBP` (default: `100`): size of counting bins in bp. Smaller
+values typically increase peak resolution, and larger values can reduce noisy calls (FPR).
+
+* `peakParams.budget` (default: `null`, domain: `(0, 1]`): bounds the proportion of the genome which can be covered by peaks, i.e., smaller budgets make ROCCO more selective. When left unset, budgets are data-derived for each chromosome automatically.
+
+* `peakParams.budgetMode` (default: `'proportional'`, domain: `'proportional'` or `'flat'`): controls how a manual `peakParams.budget` is applied across chromosomes. `'proportional'` rescales data-derived per-chromosome budgets so their genome-wide mean matches `budget`. `'flat'` applies a single scalar `budget` uniformly to every chromosome (requires `peakParams.budget` to be set). Note that `flat` will raise if `peakParams.budget` is not set.
+
+* `peakParams.scaleChromBudgets` (default: `1.0`, domain: `(0, inf.)`): scales the data-derived per-chromosome budgets up (`> 1.0`, less stringent) or down (`< 1.0`, more stringent)
+
+* `peakParams.gamma` (default: `0.5`, domain: `[0, inf.)` or `'auto'`): controls peak resolution - smaller gammas yield finer, more numerous peaks. Setting `gamma: auto` scales the transition penalty automatically with an *experimental* weight on the data-derived null SD of scores (and bin size).
+
+* `peakParams.lengthScaleBP` (default: `null`, domain: positive integer in bp): overrides automatic feature length-scale estimation, controlling the local background window, smoothing, and correlation span for budget estimation and peak significance scoring
+
+### Diagnostics
+
+See `<outputPrefix>.sensitivity.tsv` (written alongside the output BED by default; disable with `outputParams.writeSensitivity: false`) to check how results may depend on selected or estimated parameters. `jaccardVsDefault` measures similarity in peak calls
+to those obtained using the chosen/estimated parameters.
+
+* `chrom`: `GENOME_WIDE` aggregate or chromosome name
+* `axis`, `setting`, `value`, `isDefault`: perturbed parameter axis, display label, numeric value, and whether it matches the active run
+* `budgetPct`, `pooledBudgetPct`: resolved active vs. pooled mappable coverage budget (%)
+* `shBgToNull`: ratio of shared chromatin background SD to median replicate null SD
+* `selectedPct`, `peakCount`, `medianWidthBP`: resulting mappable coverage (%), peak count, and median peak width (bp)
+* `jaccardVsDefault`: bin-level Jaccard overlap of selected loci against the active run
+
+### Examples
+
+#### Bulk ATAC-seq (`hg38`)
+
+Download four LCL atac-seq BAM files directly from ENCODE:
+
+```shell
+for acc in ENCFF326QXM ENCFF447ZRG ENCFF462RHM ENCFF495DQP; do
+  wget "https://www.encodeproject.org/files/${acc}/@@download/${acc}.bam"
+done
 ```
 
-Other potentially useful parameters for tuning include:
+Specify the input files in a YAML file named `demoAtac.yaml` in your working directory:
 
 ```yaml
-peakParams:
-  # Override automatic per-chromosome budgets with a single fixed coverage fraction
-  # domain: (0,1] or null
-  budget: null # default - estimated per chromosome from the data
-
-  # Override automatic feature length-scale estimation (in bp)
-  # domain: positive integer (bp) or null
-  lengthScaleBP: null # default - estimated from data
+genomeParams:
+  name: hg38
+inputParams:
+  files:
+    - ENCFF326QXM.bam
+    - ENCFF447ZRG.bam
+    - ENCFF462RHM.bam
+    - ENCFF495DQP.bam
 ```
 
+Run ROCCO
+
+```shell
+rocco --config demoAtac.yaml
+```
 
 ## Paper/Citation
 
