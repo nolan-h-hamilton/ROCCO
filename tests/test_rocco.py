@@ -278,7 +278,9 @@ def test_score_loci_wls_log_scales_input():
     assert np.allclose(details["mean"], np.array([-1.0, 0.0, 2.0]))
     assert details["centeringWindowBP"] == 30_000
     assert details["centeringWindowBins"] == 3
-    expectedZ = details["mean"] / (details["standard_error"] + 1.0)
+    expectedZ = details["mean"] / np.sqrt(
+        details["standard_error"] ** 2 + details["bgSharedVar"]
+    )
     assert np.allclose(details["z_scores"], expectedZ)
     assert np.allclose(scores, expectedZ)
 
@@ -292,7 +294,9 @@ def test_score_loci_wls_explicit_min_effect_shrinks_standardized_score():
         return_details=True,
     )
     assert np.isclose(details["min_effect"], 0.5)
-    expectedZ = (details["mean"] - 0.5) / (details["standard_error"] + 1.0)
+    expectedZ = (details["mean"] - 0.5) / np.sqrt(
+        details["standard_error"] ** 2 + details["bgSharedVar"]
+    )
     assert np.allclose(details["z_scores"], expectedZ)
     assert np.allclose(scores, expectedZ)
 
@@ -3720,7 +3724,7 @@ def test_auto_gamma_scales_with_empirical_null_scale(tmp_path):
         _write_paired_bam(bamPath, {"chr1": chromLen}, {"chr1": frags})
         bamPaths.append(str(bamPath))
 
-    # gamma="auto" shorthand scales as (100 / intervalBP) * sig0
+    # gamma="auto" shorthand scales as (100 / intervalBP) * sig0 under stabilized scoring
     cfg = resolveConfig(
         {
             "genomeParams": {
@@ -3732,6 +3736,7 @@ def test_auto_gamma_scales_with_empirical_null_scale(tmp_path):
             "countingParams": {"intervalSizeBP": stepBP, "normMethod": "RPGC"},
             "peakParams": {
                 "gamma": "auto",
+                "scoreMode": "stabilized",
                 "lengthScaleBP": 1000,
             },
             "outputParams": {"outputFile": str(tmp_path / "auto_budget.bed")},
@@ -3761,6 +3766,7 @@ def test_auto_gamma_scales_with_empirical_null_scale(tmp_path):
             "peakParams": {
                 "gamma": 0.75,
                 "gammaMode": "auto",
+                "scoreMode": "stabilized",
                 "lengthScaleBP": 1000,
             },
             "outputParams": {"outputFile": str(tmp_path / "auto_scaled.bed")},
@@ -3771,6 +3777,28 @@ def test_auto_gamma_scales_with_empirical_null_scale(tmp_path):
         scaledCache["chr1"]["scores"][scaledCache["chr1"]["mappableMask"]]
     )
     assert scaledCache["chr1"]["gamma"] == pytest.approx(0.75 * 1.0 * sig100, rel=1e-4)
+
+    # unit-null studentTProbit mode uses gammaNullScale = 1 under gamma="auto"
+    probitAutoCfg = resolveConfig(
+        {
+            "genomeParams": {
+                "chromSizesFile": str(sizesFile),
+                "useBlacklist": False,
+                "excludeForNorm": [],
+            },
+            "inputParams": {"bamFiles": bamPaths},
+            "countingParams": {"intervalSizeBP": stepBP, "normMethod": "RPGC"},
+            "peakParams": {
+                "gamma": "auto",
+                "scoreMode": "studentTProbit",
+                "lengthScaleBP": 1000,
+            },
+            "outputParams": {"outputFile": str(tmp_path / "auto_probit.bed")},
+        }
+    )
+    probitAutoCache, _ = ROCCO_IMPL._build_chrom_cache(probitAutoCfg)
+    assert probitAutoCache["chr1"]["gammaNullScale"] == pytest.approx(1.0, abs=1e-12)
+    assert probitAutoCache["chr1"]["gamma"] == pytest.approx(100.0 / stepBP, rel=1e-12)
 
     # conflicting gamma="auto" and gammaMode="fixed" is rejected
     with pytest.raises(ValueError, match="conflicts"):
@@ -4879,7 +4907,8 @@ def test_baseline_floor_desert_suppression_and_pipeline_wiring(tmp_path, monkeyp
         bumpMask[start : start + 8] = True
     # floor collapses zero-cliff desert bumps near zero while leaving open-chromatin centering unchanged
     assert float(np.median(scUnfl[bumpMask])) > 0.75
-    assert float(np.median(scFloor[bumpMask])) < 0.10
+    assert float(np.median(scFloor[bumpMask])) < 0.15
+    assert float(np.median(detFloor["mean"][bumpMask])) < 0.08
     assert np.allclose(
         detFloor["centered_matrix"][:, 3300:5700],
         detUnfl["centered_matrix"][:, 3300:5700],
@@ -5443,14 +5472,28 @@ def test_tier0_hygiene_config_dp_pooling_minlength_sensitivity_and_probes(tmp_pa
     cfgAutoExcl = resolveConfig(
         {
             **baseCfg,
-            "peakParams": {"lengthScaleBP": 1200, "gammaMode": "auto", "gamma": 0.5, "budget": 0.05, "peakMode": None},
+            "peakParams": {
+                "lengthScaleBP": 1200,
+                "gammaMode": "auto",
+                "gamma": 0.5,
+                "scoreMode": "stabilized",
+                "budget": 0.05,
+                "peakMode": None,
+            },
         }
     )
     cfgAutoOnlyChr1 = resolveConfig(
         {
             **baseCfg,
             "genomeParams": {"chromSizesFile": str(sizesFile), "useBlacklist": False, "chromosomes": ["chr1"], "excludeForNorm": ["chrX"]},
-            "peakParams": {"lengthScaleBP": 1200, "gammaMode": "auto", "gamma": 0.5, "budget": 0.05, "peakMode": None},
+            "peakParams": {
+                "lengthScaleBP": 1200,
+                "gammaMode": "auto",
+                "gamma": 0.5,
+                "scoreMode": "stabilized",
+                "budget": 0.05,
+                "peakMode": None,
+            },
         }
     )
     cacheBoth, _ = ROCCO_IMPL._build_chrom_cache(cfgAutoExcl)
@@ -5478,7 +5521,14 @@ def test_tier0_hygiene_config_dp_pooling_minlength_sensitivity_and_probes(tmp_pa
     resAuto = run_rocco(
         {
             **baseCfg,
-            "peakParams": {"lengthScaleBP": 1200, "gammaMode": "auto", "gamma": 0.5, "budget": 0.05, "peakMode": None},
+            "peakParams": {
+                "lengthScaleBP": 1200,
+                "gammaMode": "auto",
+                "gamma": 0.5,
+                "scoreMode": "stabilized",
+                "budget": 0.05,
+                "peakMode": None,
+            },
             "outputParams": {"outputPrefix": str(tmp_path / "sens_gamma_auto"), "writeSensitivity": True},
         }
     )
@@ -5575,6 +5625,7 @@ def test_zero_centered_scores_ds_null_gate_and_broad_gap_cutoff(tmp_path):
         interval_bp=stepBP,
         baseline_window_bp=30_000,
         return_details=True,
+        scoreMode="stabilized",
     )
     assert np.shares_memory(scoresVec, details["z_scores"])
     assert np.array_equal(scoresVec, details["z_scores"])

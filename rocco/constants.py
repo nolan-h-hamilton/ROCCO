@@ -34,7 +34,7 @@ def rightTruncNormalSdScale(q: float) -> float:
 
 
 _DEFAULT_SCALE_MULTIPLIER: float = 10.0
-_DEFAULT_SCORE_MODE: str = "stabilized"
+_DEFAULT_SCORE_MODE: str = "studentTProbit"
 _VALID_SCORE_MODES: frozenset[str] = frozenset(
     {"stabilized", "wald", "studentTProbit"}
 )
