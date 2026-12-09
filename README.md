@@ -101,7 +101,7 @@ values typically increase peak resolution, and larger values can reduce noisy ca
 
 * `peakParams.scoreMode` (default: `'student'`, domain: `'student'`, `'wald'`, `'prob'`, `'composite'`): selects how each genomic interval's locus score is computed from the estimated local mean $\hat{\mu}_i$, standard error $\mathrm{SE}_i$, shared background variance $\hat{\tau}_{\mathrm{bg}}^2$, and effective degrees of freedom $\nu_{\mathrm{eff},i}$:
 
-  * `'student'` (default): df-adjusted Wald statistic from $\hat{\mu}_i$, $\mathrm{SE}_i$, and $\hat{\tau}_{\mathrm{bg}}^2$, converted to an equivalent $z$-score (optional minimum effect via `peakParams.scoreMinEffect`, default `0`).
+  * `'student'`: df-adjusted Wald statistic from $\hat{\mu}_i$, $\mathrm{SE}_i$, and $\hat{\tau}_{\mathrm{bg}}^2$, converted to an equivalent $z$-score (optional minimum effect via `peakParams.scoreMinEffect`, default `0`).
   * `'wald'`: unadjusted Wald $z$-statistic
   * `'prob'`: Student-$t$ probability in $[0, 1]$ that the local $\log_2$ mean ($\mu_i$) exceeds `peakParams.scoreProbThreshold` (default `0.5`).
   * `'composite'`: combines estimated mean, uncertainty penalty, and local contrast with adjacent bins, weighted by `peakParams.scoreCompositeWeights` (default `[1.0, 1.0, 1.0]`).

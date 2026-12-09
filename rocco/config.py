@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, fields
 import logging
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 import ccounts
@@ -1784,9 +1785,23 @@ def _parsePeakConfig(
     )
 
 
+def _experimentOutputStem(experimentName: str) -> str:
+    # collapse whitespace and unsafe path characters so derived filenames stay one component
+    safeName = re.sub(r"[^A-Za-z0-9._-]+", "_", experimentName).strip("._-")
+    if not safeName:
+        raise ValueError(
+            "`experimentName` must contain at least one alphanumeric character "
+            "to derive default output filenames; set `outputParams.outputPrefix` "
+            "or `outputParams.outputFile` explicitly"
+        )
+    return f"{safeName}_peaks"
+
+
 def _parseOutputConfig(
     configMap: Mapping[str, Any],
     baseDir: Path,
+    *,
+    experimentName: str = "rocco",
 ) -> OutputConfig:
     prefixRaw = checkStr(
         _cfgGet(configMap, "outputParams.outputPrefix", None),
@@ -1801,16 +1816,18 @@ def _parseOutputConfig(
     rawOutputFileVal = (
         _cfgGet(configMap, "outputParams.outputFile", None) if hasOutputFile else None
     )
-    if outputPrefix is not None and (not hasOutputFile or rawOutputFileVal is None):
+    outputFileRaw = checkStr(
+        rawOutputFileVal,
+        "outputParams.outputFile",
+        allowNone=True,
+    )
+    if outputFileRaw is not None:
+        outputFile = _resolveRelativePath(outputFileRaw, baseDir)
+    elif outputPrefix is not None:
         outputFile = f"{outputPrefix}.bed"
     else:
-        outputFileRaw = checkStr(
-            rawOutputFileVal if hasOutputFile else "rocco_peaks.bed",
-            "outputParams.outputFile",
-        )
-        if outputFileRaw is None:
-            raise ValueError("`outputParams.outputFile` must be a non-empty path")
-        outputFile = _resolveRelativePath(outputFileRaw, baseDir)
+        defaultStem = _experimentOutputStem(experimentName)
+        outputFile = _resolveRelativePath(f"{defaultStem}.bed", baseDir)
 
     writeSensitivity = checkBool(
         _cfgGet(configMap, "outputParams.writeSensitivity", True),
@@ -1859,7 +1876,11 @@ def resolveConfig(
             "No normalization chromosomes remain after applying `genomeParams.excludeForNorm`"
         )
     peakParams = _parsePeakConfig(rawConfig)
-    outputParams = _parseOutputConfig(rawConfig, resolvedBaseDir)
+    outputParams = _parseOutputConfig(
+        rawConfig,
+        resolvedBaseDir,
+        experimentName=experimentName,
+    )
 
     return RoccoConfig(
         experimentName=experimentName,

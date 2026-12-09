@@ -7394,4 +7394,129 @@ def test_config_score_mode_option_mismatch_warnings_and_validation(caplog):
         ROCCO_CONFIG.resolveConfig({**base, "peakParams": {"scoreMode": "prob", "scoreProbThreshold": -0.2}})
 
 
+@pytest.mark.correctness
+def test_experiment_name_output_filenames_and_precedence(tmp_path, monkeypatch):
+    cfgDir = tmp_path / "cfg"
+    cwdDir = tmp_path / "cwd"
+    cfgDir.mkdir()
+    cwdDir.mkdir()
+
+    sizesFile = cfgDir / "tiny.sizes"
+    sizesFile.write_text("chr1\t20000\n", encoding="utf-8")
+    rng = np.random.default_rng(202612091)
+    bamNames = []
+    for rep in range(3):
+        frags = [(int(s), 150, 60, 0) for s in rng.integers(0, 19_800, size=60)]
+        for _ in range(25):
+            frags.append((int(8_000 + rng.integers(0, 400)), 150, 60, 0))
+        bamName = f"exp_{rep}.bam"
+        _write_paired_bam(cfgDir / bamName, {"chr1": 20_000}, {"chr1": frags})
+        bamNames.append(bamName)
+
+    yamlPath = cfgDir / "exp.yaml"
+    yamlPath.write_text(
+        yaml.safe_dump(
+            {
+                "experimentName": "atac_demo",
+                "genomeParams": {
+                    "chromSizesFile": "tiny.sizes",
+                    "useBlacklist": False,
+                    "excludeForNorm": [],
+                },
+                "inputParams": {"bamFiles": bamNames},
+                "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC", "threads": 1},
+                "peakParams": {"lengthScaleBP": 1200, "budget": 0.08, "broadMinPeakBP": 300},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(cwdDir)
+    res = run_rocco(yamlPath)
+    expectedStem = str((cwdDir / "atac_demo_peaks").resolve())
+    assert res["outputFile"] == f"{expectedStem}.bed"
+    assert res["narrowPeakFile"] == f"{expectedStem}.narrowPeak"
+    assert res["gappedPeakFile"] == f"{expectedStem}.gappedPeak"
+    assert res["sensitivityFile"] == f"{expectedStem}.sensitivity.tsv"
+    for key in ("outputFile", "narrowPeakFile", "gappedPeakFile", "sensitivityFile"):
+        assert Path(res[key]).is_file()
+
+    # verify --set experimentName drives all output filenames through main()
+    ROCCO_IMPL.main(["--config", str(yamlPath), "--set", "experimentName=cli_exp"])
+    cliStem = cwdDir / "cli_exp_peaks"
+    for suffix in (".bed", ".narrowPeak", ".gappedPeak", ".sensitivity.tsv"):
+        assert Path(f"{cliStem}{suffix}").is_file()
+
+    # sanitize spaces, punctuation, and path separators while keeping experimentName intact for logs
+    cfgSpaces = resolveConfig(
+        yamlPath,
+        overrides=["experimentName=H3K4me3 / T-cell (rep 1)"],
+    )
+    assert cfgSpaces.experimentName == "H3K4me3 / T-cell (rep 1)"
+    assert cfgSpaces.outputParams.outputPrefix is None
+    assert cfgSpaces.outputParams.outputFile == str(
+        (cwdDir / "H3K4me3_T-cell_rep_1_peaks.bed").resolve()
+    )
+
+    cfgTraverse = resolveConfig(yamlPath, overrides=["experimentName=../escape/run"])
+    assert Path(cfgTraverse.outputParams.outputFile).parent == cwdDir.resolve()
+    assert cfgTraverse.outputParams.outputFile == str(
+        (cwdDir / "escape_run_peaks.bed").resolve()
+    )
+
+    # reject non-alphanumeric experimentName only when deriving default output filenames
+    with pytest.raises(ValueError, match="alphanumeric"):
+        resolveConfig(yamlPath, overrides=["experimentName=///"])
+    cfgExplicitWithPunct = resolveConfig(
+        yamlPath,
+        overrides=["experimentName=///", "outputParams.outputPrefix=explicit_pref"],
+    )
+    assert cfgExplicitWithPunct.outputParams.outputFile == str(
+        (cwdDir / "explicit_pref.bed").resolve()
+    )
+
+    # explicit outputPrefix / outputFile take precedence, and null resets fall back to experimentName
+    yamlWithOutputs = cfgDir / "exp_with_outputs.yaml"
+    yamlWithOutputs.write_text(
+        yaml.safe_dump(
+            {
+                "experimentName": "named_run",
+                "genomeParams": {"chromSizesFile": "tiny.sizes", "useBlacklist": False},
+                "inputParams": {"bamFiles": bamNames},
+                "outputParams": {"outputFile": "explicit.bed", "outputPrefix": "explicit_pref"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfgExplicit = resolveConfig(yamlWithOutputs)
+    assert cfgExplicit.outputParams.outputFile == str((cfgDir / "explicit.bed").resolve())
+    assert cfgExplicit.outputParams.outputPrefix == str((cfgDir / "explicit_pref").resolve())
+
+    cfgResetFile = resolveConfig(yamlWithOutputs, overrides=["outputParams.outputFile=null"])
+    assert cfgResetFile.outputParams.outputFile == str((cfgDir / "explicit_pref.bed").resolve())
+
+    cfgResetBoth = resolveConfig(
+        yamlWithOutputs,
+        overrides=["outputParams.outputFile=null", "outputParams.outputPrefix=null"],
+    )
+    assert cfgResetBoth.outputParams.outputPrefix is None
+    assert cfgResetBoth.outputParams.outputFile == str(
+        (cwdDir / "named_run_peaks.bed").resolve()
+    )
+
+    with pytest.raises(ValueError, match="outputParams.outputFile"):
+        resolveConfig(yamlPath, overrides=['outputParams.outputFile=""'])
+
+    # explicit baseDir controls where experimentName-derived defaults resolve
+    altDir = tmp_path / "alt_base"
+    altDir.mkdir()
+    cfgAltBase = resolveConfig(
+        {
+            "experimentName": "alt_exp",
+            "genomeParams": {"chromSizesFile": str(sizesFile), "useBlacklist": False},
+            "inputParams": {"bamFiles": [str(cfgDir / b) for b in bamNames]},
+        },
+        baseDir=altDir,
+    )
+    assert cfgAltBase.outputParams.outputFile == str((altDir / "alt_exp_peaks.bed").resolve())
 
