@@ -76,10 +76,10 @@ inputParams:
 
 [`ccounts`](https://github.com/nolan-h-hamilton/ccounts)-packaged genome resources for `hg38`, `hg19`, `hs1`, `mm10`, `mm39`, `dm6`, `dm3`, `ce10`, `ce11`, `sacCer2`, `sacCer3`, `rn6`, `rn7`, `rn8`, and `danRer11` can be used with `genomeParams.name` to supply chromosome sizes (canonical chromosomes only), effective genome size, and default blacklists where available.
 
-If using ROCCO with an assembly not listed above, please provide the chromosome sizes file and effective genome size explicitly under `genomeParams`:
+If using ROCCO with an assembly not listed above, please provide
 
-* `chromSizesFile`: chromosome names and sizes.
-* `effectiveGenomeSizeBP`: [effective genome size](https://deeptools.readthedocs.io/en/latest/content/feature/effectiveGenomeSize.html), used for RPGC normalization (optional; derived from `chromSizesFile` if omitted).
+* `chromSizesFile`: chromosome names and sizes, available from UCSC, e.g., for hg38: `https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.chrom.sizes`.
+* (Optional) `effectiveGenomeSizeBP`: [effective genome size](https://deeptools.readthedocs.io/en/latest/content/feature/effectiveGenomeSize.html), used for RPGC normalization (optional; *derived from `chromSizesFile` if omitted*).
 
 ### Key parameters
 

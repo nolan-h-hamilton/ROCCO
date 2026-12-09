@@ -8,6 +8,7 @@
 
 from libc.math cimport erfc, exp, expm1, fabs, isfinite, lgamma, log, log1p, sqrt
 
+import itertools
 import numpy as np
 
 from ._cChecking cimport (
@@ -1064,16 +1065,19 @@ cdef void _fitStratumLogVarPooledC(
     alphaOutPtr[0] = alphaHat
 
 
-cdef void _disjointPairShrinkageC(
+cdef void _splitHalfShrinkageC(
     const double[:, ::1] zMat,
     const long long[::1] activeIdxVec,
     const long long[::1] subIdxVec,
     const long long[::1] stSubVec,
+    const double[::1] xSubVec,
     const double[::1] centersVec,
     const double[:, ::1] smLogVMat,
     const double[::1] invGVec,
     const double[::1] invGLevVec,
-    const double[::1] wActVec,
+    const int[:, ::1] halfAIdxMat,
+    const int[:, ::1] halfBIdxMat,
+    int nSplits,
     int k,
     double fallbackDf,
     int useShotNoise,
@@ -1083,49 +1087,97 @@ cdef void _disjointPairShrinkageC(
     const double[:, ::1] lkTableMat,
     double[::1] countsVec,
     double[::1] vLocVec,
+    double[::1] invSAVec,
+    double[::1] invSBVec,
+    double[::1] eFloorAVec,
+    double[::1] eFloorBVec,
+    double[:, ::1] levAMat,
+    double[:, ::1] levBMat,
+    double[::1] d1Vec,
+    double[::1] d2Vec,
     double[::1] rMeanVec,
     double[::1] rVarSumVec,
-    double[:, ::1] dabMeanMat,
-    double[::1] rowSumVec,
-    double[::1] covSumVec,
+    double[:, ::1] meanAMat,
+    double[:, ::1] meanBMat,
+    double[:, ::1] covAccMat,
     double[::1] wStrataVec,
 ) noexcept nogil:
-    r"""Estimate per-stratum variance shrinkage weights via disjoint-pair covariance."""
+    r"""Estimate per-stratum shrinkage weights via balanced split-half covariance in one pass."""
     cdef int mAct = <int>activeIdxVec.shape[0]
+    cdef int mA = <int>halfAIdxMat.shape[1]
+    cdef int mB = <int>halfBIdxMat.shape[1]
     cdef Py_ssize_t nSub = subIdxVec.shape[0]
-    cdef int a, b, s, pIdx, nPairs, leftIdx, rightIdx
+    cdef int a, r, j, s, leftIdx, rightIdx
     cdef Py_ssize_t t, idx
-    cdef double xVal, frac, logV, vVal, diff, qVal, eqVal, rDiff
-    cdef double za, zb, denom, dabC, sTot, sqSum, rowSq, dof, varR, varTheta, nDisj, wVal
-    cdef double d0Floor, wMax, vFloor, lHat, tVal
+    cdef double xVal, frac, logV, vVal, diff, cVal, d1Val, d2Val
+    cdef double qVal, eqVal, rVal, dR, cnt, invCnt
+    cdef double sCA, sCB, levVal, levSumA, levSumB, eFloorA, eFloorB
+    cdef double sD1A, sD2A, sD1B, sD2B
+    cdef double invSA, invSB, qA, eA, rA, qB, eB, rB, dA, dB
+    cdef double dof, varR, covSumS, varTheta, wVal, d0Floor, wMax, vFloor, lHat, tVal
 
     vFloor = 1.0e-8 if (useShotNoise != 0 and alphaHat > 0.0) else 1.0e-5
 
-    if mAct < 4:
+    if mAct < 4 or nSplits < 1 or mA < 2 or mB < 2 or (mA + mB) != mAct:
         wVal = <double>(mAct - 1) / (<double>(mAct - 1) + (fallbackDf if fallbackDf > 1.0e-6 else 1.0e-6))
         for s in range(k):
             wStrataVec[s] = wVal
         return
 
-    nPairs = (mAct * (mAct - 1)) >> 1
-    nDisj = (<double>mAct * <double>(mAct - 1) * <double>(mAct - 2) * <double>(mAct - 3)) * 0.125
+    # compute inverse precision sums per half, leverage coefficients c_a * (1 - c_a / S), and scaled floors
+    for r in range(nSplits):
+        sCA = 0.0
+        for j in range(mA):
+            sCA += invGVec[halfAIdxMat[r, j]]
+        invSA = 1.0 / (sCA if sCA > 1.0e-12 else 1.0e-12)
+        invSAVec[r] = invSA
+
+        sCB = 0.0
+        for j in range(mB):
+            sCB += invGVec[halfBIdxMat[r, j]]
+        invSB = 1.0 / (sCB if sCB > 1.0e-12 else 1.0e-12)
+        invSBVec[r] = invSB
+
+        levSumA = 0.0
+        for j in range(mA):
+            cVal = invGVec[halfAIdxMat[r, j]]
+            levVal = cVal * (1.0 - cVal * invSA)
+            if levVal < 0.0:
+                levVal = 0.0
+            levAMat[r, j] = levVal
+            levSumA += levVal
+        # scale floor by L_A / 2 so r_A is invariant to scaling of invG and matches (v_a + v_b) >= 1e-8 at mAct = 4
+        eFloorA = 0.5 * levSumA * 1.0e-8
+        eFloorAVec[r] = eFloorA if eFloorA > 1.0e-15 else 1.0e-15
+
+        levSumB = 0.0
+        for j in range(mB):
+            cVal = invGVec[halfBIdxMat[r, j]]
+            levVal = cVal * (1.0 - cVal * invSB)
+            if levVal < 0.0:
+                levVal = 0.0
+            levBMat[r, j] = levVal
+            levSumB += levVal
+        eFloorB = 0.5 * levSumB * 1.0e-8
+        eFloorBVec[r] = eFloorB if eFloorB > 1.0e-15 else 1.0e-15
 
     for s in range(k):
         countsVec[s] = 0.0
         rMeanVec[s] = 0.0
         rVarSumVec[s] = 0.0
-        covSumVec[s] = 0.0
-        for pIdx in range(nPairs):
-            dabMeanMat[pIdx, s] = 0.0
+        for r in range(nSplits):
+            meanAMat[s, r] = 0.0
+            meanBMat[s, r] = 0.0
+            covAccMat[s, r] = 0.0
 
-    # pass 1 accumulates within-stratum means of r_i and D_{ab,i} in L1-sized tables
+    # single Welford pass updates Var(r_i | s) and split-half Cov(r_{A,i}, r_{B,i} | s)
     for t in range(nSub):
         idx = subIdxVec[t]
         s = <int>stSubVec[t]
         countsVec[s] += 1.0
-        xVal = 0.0
-        for a in range(mAct):
-            xVal += wActVec[a] * zMat[activeIdxVec[a], idx]
+        cnt = countsVec[s]
+        invCnt = 1.0 / cnt
+        xVal = xSubVec[t]
         _interpBracketC(centersVec, k, xVal, &leftIdx, &rightIdx, &frac)
 
         qVal = 0.0
@@ -1141,76 +1193,58 @@ cdef void _disjointPairShrinkageC(
                 vVal = vFloor
             vLocVec[a] = vVal
             diff = zMat[activeIdxVec[a], idx] - xVal
-            qVal += invGVec[a] * diff * diff
+            cVal = invGVec[a]
+            d1Val = cVal * diff
+            d2Val = d1Val * diff
+            qVal += d2Val
             eqVal += invGLevVec[a] * vVal
-        rMeanVec[s] += qVal / (eqVal if eqVal > 1.0e-8 else 1.0e-8)
+            d1Vec[a] = d1Val
+            d2Vec[a] = d2Val
 
-        pIdx = 0
-        for a in range(mAct):
-            za = zMat[activeIdxVec[a], idx]
-            for b in range(a + 1, mAct):
-                zb = zMat[activeIdxVec[b], idx]
-                denom = vLocVec[a] + vLocVec[b]
-                dabMeanMat[pIdx, s] += ((za - zb) * (za - zb)) / (denom if denom > 1.0e-8 else 1.0e-8)
-                pIdx += 1
+        rVal = qVal / (eqVal if eqVal > 1.0e-8 else 1.0e-8)
+        dR = rVal - rMeanVec[s]
+        rMeanVec[s] += dR * invCnt
+        rVarSumVec[s] += dR * (rVal - rMeanVec[s])
 
-    for s in range(k):
-        if countsVec[s] > 0.0:
-            rMeanVec[s] /= countsVec[s]
-            for pIdx in range(nPairs):
-                dabMeanMat[pIdx, s] /= countsVec[s]
+        # sum half A and half B directly rather than by complement subtraction to avoid roundoff loss
+        for r in range(nSplits):
+            sD1A = 0.0
+            sD2A = 0.0
+            eA = 0.0
+            for j in range(mA):
+                a = halfAIdxMat[r, j]
+                sD1A += d1Vec[a]
+                sD2A += d2Vec[a]
+                eA += levAMat[r, j] * vLocVec[a]
 
-    # pass 2 evaluates exact O(m^2) inclusion-exclusion sum over all disjoint pairs:
-    # 2 * sum_{disjoint} D_ab * D_cd = S^2 - sum_a R_a^2 + sum_{a<b} D_ab^2
-    for t in range(nSub):
-        idx = subIdxVec[t]
-        s = <int>stSubVec[t]
+            sD1B = 0.0
+            sD2B = 0.0
+            eB = 0.0
+            for j in range(mB):
+                a = halfBIdxMat[r, j]
+                sD1B += d1Vec[a]
+                sD2B += d2Vec[a]
+                eB += levBMat[r, j] * vLocVec[a]
 
-        xVal = 0.0
-        for a in range(mAct):
-            xVal += wActVec[a] * zMat[activeIdxVec[a], idx]
+            invSA = invSAVec[r]
+            invSB = invSBVec[r]
+            qA = sD2A - (sD1A * sD1A) * invSA
+            if qA < 0.0:
+                qA = 0.0
+            eFloorA = eFloorAVec[r]
+            rA = qA / (eA if eA > eFloorA else eFloorA)
 
-        _interpBracketC(centersVec, k, xVal, &leftIdx, &rightIdx, &frac)
+            qB = sD2B - (sD1B * sD1B) * invSB
+            if qB < 0.0:
+                qB = 0.0
+            eFloorB = eFloorBVec[r]
+            rB = qB / (eB if eB > eFloorB else eFloorB)
 
-        qVal = 0.0
-        eqVal = 0.0
-        for a in range(mAct):
-            logV = smLogVMat[a, leftIdx] + frac * (smLogVMat[a, rightIdx] - smLogVMat[a, leftIdx])
-            vVal = exp(logV)
-            if useShotNoise != 0 and alphaHat > 0.0:
-                lHat = baselinesMat[activeIdxVec[a], idx] + xVal
-                tVal = _shotNoiseVarC(lHat, sMultVec[activeIdxVec[a]], &lkTableMat[a, 0])
-                vVal += alphaHat * tVal
-            if vVal < vFloor:
-                vVal = vFloor
-            vLocVec[a] = vVal
-            diff = zMat[activeIdxVec[a], idx] - xVal
-            qVal += invGVec[a] * diff * diff
-            eqVal += invGLevVec[a] * vVal
-        rDiff = (qVal / (eqVal if eqVal > 1.0e-8 else 1.0e-8)) - rMeanVec[s]
-        rVarSumVec[s] += rDiff * rDiff
-
-        for a in range(mAct):
-            rowSumVec[a] = 0.0
-        sTot = 0.0
-        sqSum = 0.0
-        pIdx = 0
-        for a in range(mAct):
-            za = zMat[activeIdxVec[a], idx]
-            for b in range(a + 1, mAct):
-                zb = zMat[activeIdxVec[b], idx]
-                denom = vLocVec[a] + vLocVec[b]
-                dabC = (((za - zb) * (za - zb)) / (denom if denom > 1.0e-8 else 1.0e-8)) - dabMeanMat[pIdx, s]
-                sTot += dabC
-                rowSumVec[a] += dabC
-                rowSumVec[b] += dabC
-                sqSum += dabC * dabC
-                pIdx += 1
-
-        rowSq = 0.0
-        for a in range(mAct):
-            rowSq += rowSumVec[a] * rowSumVec[a]
-        covSumVec[s] += (sTot * sTot) - rowSq + sqSum
+            dA = rA - meanAMat[s, r]
+            meanAMat[s, r] += dA * invCnt
+            dB = rB - meanBMat[s, r]
+            meanBMat[s, r] += dB * invCnt
+            covAccMat[s, r] += dA * (rB - meanBMat[s, r])
 
     d0Floor = fallbackDf if fallbackDf > 1.0e-6 else 1.0e-6
     wMax = <double>(mAct - 1) / (<double>(mAct - 1) + d0Floor)
@@ -1221,7 +1255,10 @@ cdef void _disjointPairShrinkageC(
             dof = countsVec[s] - 1.0
             varR = rVarSumVec[s] / dof
             if varR > 1.0e-10:
-                varTheta = covSumVec[s] / (2.0 * dof * nDisj)
+                covSumS = 0.0
+                for r in range(nSplits):
+                    covSumS += covAccMat[s, r]
+                varTheta = covSumS / (<double>nSplits * dof)
                 if varTheta > 0.0:
                     wVal = varTheta / varR
                     # enforce minimum prior df so concordant bins cannot collapse SE
@@ -1665,6 +1702,186 @@ cdef void _bgScoreAutocorrC(
                 elif rhoVal > 1.0:
                     rhoVal = 1.0
                 rhoOutVec[h] = rhoVal
+
+
+def _buildBalancedSplits(wActVec: np.ndarray, int nSplits=8):
+    """Build deterministic rows of half-sample indices with balanced precision weights for step 3 shrinkage.
+
+    * For ``mAct`` in ``{4, 5, 6}``, enumerates all unique balanced splits
+      (3 for ``mAct = 4``, 10 for ``mAct = 5`` and ``mAct = 6``)
+    * For ``mAct = 7``, selects ``nSplits`` balanced 3-versus-4 splits by greedy
+      max-min separation
+    * For ``mAct >= 8``, pairs adjacent replicates sorted by precision and selects
+      ``nSplits`` pair assignments by greedy max-min separation
+    """
+    cdef int mAct = <int>wActVec.shape[0]
+    if mAct < 4 or nSplits < 1:
+        return np.empty((0, 0), dtype=np.int32)
+
+    wArr = np.asarray(wActVec, dtype=np.float64)
+    wSum = float(np.sum(wArr))
+    if np.isfinite(wSum) and wSum > 0.0 and np.all(np.isfinite(wArr)):
+        wNormVec = wArr / wSum
+    else:
+        wNormVec = np.full(mAct, 1.0 / float(mAct), dtype=np.float64)
+
+    orderVec = np.argsort(wNormVec, kind="mergesort")
+    wSortedVec = wNormVec[orderVec]
+    cdef int mA = mAct // 2
+
+    if mAct == 4:
+        # all 3 unordered 2-versus-2 splits
+        combMat = np.array(((0, 1), (0, 2), (0, 3)), dtype=np.int32)
+        return np.ascontiguousarray(orderVec[combMat], dtype=np.int32)
+    if mAct == 5:
+        # all 10 unique 2-versus-3 splits
+        combMat = np.array(list(itertools.combinations(range(5), 2)), dtype=np.int32)
+        return np.ascontiguousarray(orderVec[combMat], dtype=np.int32)
+    if mAct == 6:
+        # all 10 unordered 3-versus-3 splits
+        combMat = np.array(
+            [c for c in itertools.combinations(range(6), 3) if c[0] == 0],
+            dtype=np.int32,
+        )
+        return np.ascontiguousarray(orderVec[combMat], dtype=np.int32)
+    if mAct == 7:
+        # select nSplits balanced 3-versus-4 splits by greedy max-min distance from all 35 subsets
+        combMat = np.array(list(itertools.combinations(range(7), 3)), dtype=np.int32)
+        wAVec = wSortedVec[combMat].sum(axis=1)
+        imbalVec = np.abs(wAVec - 0.5)
+        rankVec = np.argsort(imbalVec, kind="mergesort")
+        combMat = combMat[rankVec]
+        imbalVec = imbalVec[rankVec]
+        bestImbal = float(imbalVec[0])
+        poolMaskVec = imbalVec <= bestImbal + 0.15
+        minPool = min(max(16, 2 * nSplits), int(combMat.shape[0]))
+        if int(poolMaskVec.sum()) < minPool:
+            poolIdxVec = np.arange(minPool, dtype=np.int32)
+        else:
+            poolIdxVec = np.flatnonzero(poolMaskVec)
+        poolCombMat = combMat[poolIdxVec]
+        poolImbalVec = imbalVec[poolIdxVec]
+        nPool = int(poolCombMat.shape[0])
+        maskMat = np.zeros((nPool, 7), dtype=np.uint8)
+        maskMat[np.arange(nPool)[:, None], poolCombMat] = 1
+        targetR = min(nSplits, nPool)
+        lastIdx = 0
+        selIdxList = [lastIdx]
+        chosenVec = np.zeros(nPool, dtype=bool)
+        chosenVec[lastIdx] = True
+        minDistVec = np.full(nPool, 7, dtype=np.int32)
+        for _ in range(1, targetR):
+            dVec = np.count_nonzero(maskMat != maskMat[lastIdx][None, :], axis=1)
+            symDistVec = np.minimum(dVec, 7 - dVec)
+            np.minimum(minDistVec, symDistVec, out=minDistVec)
+            minDistVec[chosenVec] = -1
+            bestD = int(minDistVec.max())
+            tieIdxVec = np.flatnonzero(minDistVec == bestD)
+            bestIdx = int(tieIdxVec[int(np.argmin(poolImbalVec[tieIdxVec]))])
+            chosenVec[bestIdx] = True
+            selIdxList.append(bestIdx)
+            lastIdx = bestIdx
+        return np.ascontiguousarray(orderVec[poolCombMat[selIdxList]], dtype=np.int32)
+
+    # pair adjacent precision-sorted replicates and keep lowest-weight orderVec[0] in half B when odd
+    startOff = mAct - 2 * mA
+    isOdd = startOff == 1
+    pairLowVec = orderVec[startOff::2]
+    pairHighVec = orderVec[startOff + 1 :: 2]
+    wLowVec = wNormVec[pairLowVec]
+    wDiffVec = wNormVec[pairHighVec] - wLowVec
+    wLowSum = float(wLowVec.sum())
+
+    # enumerate pair assignments for mA <= 10 and build Walsh-Hadamard vectors for larger mA
+    if mA <= 10:
+        nAll = 1 << (mA - 1)
+        maskVec = np.arange(nAll, dtype=np.int32)
+        candMat = np.zeros((nAll, mA), dtype=np.uint8)
+        for p in range(mA - 1):
+            candMat[:, p + 1] = (maskVec >> p) & 1
+        onesVec = candMat.sum(axis=1, dtype=np.int32)
+        balMaskVec = np.abs(2 * onesVec - mA) <= 2
+        if int(balMaskVec.sum()) >= nSplits:
+            candMat = candMat[balMaskVec]
+    else:
+        nBits = (mA - 1).bit_length()
+        maxWalsh = min(1 << nBits, max(256, 16 * nSplits))
+        pVec = np.arange(mA, dtype=np.int32)
+        maskVec = np.arange(1, maxWalsh, dtype=np.int32)
+        andMat = maskVec[:, None] & pVec[None, :]
+        walshMat = np.zeros((maskVec.size, mA), dtype=np.uint8)
+        for b in range(nBits):
+            walshMat ^= ((andMat >> b) & 1).astype(np.uint8)
+        onesVec = walshMat.sum(axis=1, dtype=np.int32)
+        candMat = walshMat[np.abs(2 * onesVec - mA) <= 2]
+        candTarget = max(128, 8 * nSplits)
+        if candMat.shape[0] > candTarget:
+            candMat = candMat[:candTarget]
+        if candMat.shape[0] < nSplits:
+            rng = np.random.default_rng(20260401 + mAct)
+            seenKeys = {candMat[i].tobytes() for i in range(candMat.shape[0])}
+            targetOnes = mA // 2
+            poolIdxVec = np.arange(1, mA)
+            extraList = []
+            for _ in range(max(256, 20 * nSplits)):
+                patVec = np.zeros(mA, dtype=np.uint8)
+                onesPosVec = rng.choice(
+                    poolIdxVec,
+                    size=min(targetOnes, poolIdxVec.size),
+                    replace=False,
+                )
+                patVec[onesPosVec] = 1
+                key = patVec.tobytes()
+                if key not in seenKeys:
+                    seenKeys.add(key)
+                    extraList.append(patVec)
+                    if len(seenKeys) >= candTarget:
+                        break
+            if extraList:
+                extraMat = np.asarray(extraList, dtype=np.uint8)
+                candMat = np.vstack((candMat, extraMat)) if candMat.shape[0] > 0 else extraMat
+
+    nCand = int(candMat.shape[0])
+    wA0Vec = wLowSum + candMat @ wDiffVec
+    imbal0Vec = np.abs(wA0Vec - 0.5)
+    if isOdd:
+        wA1Vec = wLowSum + (1.0 - candMat) @ wDiffVec
+        imbal1Vec = np.abs(wA1Vec - 0.5)
+        flipVec = imbal1Vec < imbal0Vec
+        imbalVec = np.where(flipVec, imbal1Vec, imbal0Vec)
+    else:
+        flipVec = np.zeros(nCand, dtype=bool)
+        imbalVec = imbal0Vec
+
+    altVec = (np.arange(mA, dtype=np.uint8) & 1)
+    altMatchesVec = np.flatnonzero(np.all(candMat == altVec[None, :], axis=1))
+    firstIdx = int(altMatchesVec[0]) if altMatchesVec.size > 0 else 0
+
+    # greedy max-min selection by symmetric partition distance, breaking ties by weight balance
+    targetR = min(nSplits, nCand)
+    lastIdx = firstIdx
+    selIdxList = [lastIdx]
+    chosenVec = np.zeros(nCand, dtype=bool)
+    chosenVec[lastIdx] = True
+    minDistVec = np.full(nCand, mA, dtype=np.int32)
+    for _ in range(1, targetR):
+        dVec = np.count_nonzero(candMat != candMat[lastIdx][None, :], axis=1)
+        symDistVec = np.minimum(dVec, mA - dVec)
+        np.minimum(minDistVec, symDistVec, out=minDistVec)
+        minDistVec[chosenVec] = -1
+        bestD = int(minDistVec.max())
+        tieIdxVec = np.flatnonzero(minDistVec == bestD)
+        bestIdx = int(tieIdxVec[int(np.argmin(imbalVec[tieIdxVec]))])
+        chosenVec[bestIdx] = True
+        selIdxList.append(bestIdx)
+        lastIdx = bestIdx
+
+    selPatMat = candMat[selIdxList].copy()
+    if isOdd:
+        selFlipVec = flipVec[selIdxList]
+        selPatMat[selFlipVec] = 1 - selPatMat[selFlipVec]
+    outMat = np.where(selPatMat == 0, pairLowVec[None, :], pairHighVec[None, :])
+    return np.ascontiguousarray(outMat, dtype=np.int32)
 
 
 def _assignIntensityStrata(xSubVec: np.ndarray, int nStrata = 16):
@@ -2112,7 +2329,6 @@ def scoreCenteredGls(
     cdef double[::1] gammaNewView = np.empty(mAct, dtype=np.float64)
     cdef double[::1] vLocView = np.empty(mAct, dtype=np.float64)
     cdef double[::1] e2TotView = np.empty(mAct, dtype=np.float64)
-    cdef double[::1] rowSumView = np.empty(mAct, dtype=np.float64)
 
     cdef int k, kCap = max(nStrata, 1)
     cdef double[::1] countsView = np.empty(kCap, dtype=np.float64)
@@ -2197,22 +2413,53 @@ def scoreCenteredGls(
         lev = 1.0 - wActView[a]
         invGLevView[a] = invGView[a] * (lev if lev > 1.0e-3 else 1.0e-3)
 
-    # step 3: estimate per-stratum shrinkage weights w_s via disjoint-pair covariance
+    # step 3: estimate per-stratum shrinkage weights w_s via balanced split-half covariance
     wStrataVec = np.zeros(k, dtype=np.float64)
     cdef double[::1] wStrataView = wStrataVec
     cdef double[::1] centersView = centersVec
     cdef double[::1] innerView = innerVec
-    cdef int nPairs = max((mAct * (mAct - 1)) >> 1, 1)
-    cdef double[:, ::1] dabMeanView = np.empty((nPairs, k), dtype=np.float64)
+    cdef int nSplits = 0
+    cdef int mAAlloc = 1, mBAlloc = 1
+    if mAct >= 4:
+        halfAIdxMat = _buildBalancedSplits(wActVec, 8)
+        nSplits = <int>halfAIdxMat.shape[0]
+        mAAlloc = <int>halfAIdxMat.shape[1]
+        mBAlloc = mAct - mAAlloc
+        splitMaskMat = np.ones((nSplits, mAct), dtype=bool)
+        splitMaskMat[np.arange(nSplits)[:, None], halfAIdxMat] = False
+        halfBIdxMat = np.ascontiguousarray(
+            np.broadcast_to(np.arange(mAct, dtype=np.int32), (nSplits, mAct))[splitMaskMat].reshape(
+                nSplits, mBAlloc
+            ),
+            dtype=np.int32,
+        )
+    else:
+        halfAIdxMat = np.empty((1, 1), dtype=np.int32)
+        halfBIdxMat = np.empty((1, 1), dtype=np.int32)
+    cdef int[:, ::1] halfAIdxView = halfAIdxMat
+    cdef int[:, ::1] halfBIdxView = halfBIdxMat
+    cdef int nSplitsAlloc = nSplits if nSplits > 0 else 1
+    cdef double[::1] invSAView = np.empty(nSplitsAlloc, dtype=np.float64)
+    cdef double[::1] invSBView = np.empty(nSplitsAlloc, dtype=np.float64)
+    cdef double[::1] eFloorAView = np.empty(nSplitsAlloc, dtype=np.float64)
+    cdef double[::1] eFloorBView = np.empty(nSplitsAlloc, dtype=np.float64)
+    cdef double[:, ::1] levAView = np.empty((nSplitsAlloc, mAAlloc), dtype=np.float64)
+    cdef double[:, ::1] levBView = np.empty((nSplitsAlloc, mBAlloc), dtype=np.float64)
+    cdef double[::1] d1View = np.empty(mAct, dtype=np.float64)
+    cdef double[::1] d2View = np.empty(mAct, dtype=np.float64)
     cdef double[::1] rMeanView = np.empty(k, dtype=np.float64)
     cdef double[::1] rVarSumView = np.empty(k, dtype=np.float64)
-    cdef double[::1] covSumView = np.empty(k, dtype=np.float64)
+    cdef double[:, ::1] meanAView = np.empty((k, nSplitsAlloc), dtype=np.float64)
+    cdef double[:, ::1] meanBView = np.empty((k, nSplitsAlloc), dtype=np.float64)
+    cdef double[:, ::1] covAccView = np.empty((k, nSplitsAlloc), dtype=np.float64)
     with nogil:
-        _disjointPairShrinkageC(
-            zView, activeIdxView, subIdxView, stSubView, centersView, smLogVView,
-            invGView, invGLevView, wActView, k, priorDf, useShotNoiseFlag, alphaHat,
-            baseView, sMultView, lkTableView, countsView, vLocView, rMeanView, rVarSumView,
-            dabMeanView, rowSumView, covSumView, wStrataView,
+        _splitHalfShrinkageC(
+            zView, activeIdxView, subIdxView, stSubView, xSubView, centersView, smLogVView,
+            invGView, invGLevView, halfAIdxView, halfBIdxView, nSplits, k, priorDf,
+            useShotNoiseFlag, alphaHat, baseView, sMultView, lkTableView, countsView,
+            vLocView, invSAView, invSBView, eFloorAView, eFloorBView, levAView, levBView,
+            d1View, d2View, rMeanView, rVarSumView, meanAView, meanBView, covAccView,
+            wStrataView,
         )
 
     stratumDfVec = np.empty(k, dtype=np.float64)

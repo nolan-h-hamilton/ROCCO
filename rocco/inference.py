@@ -231,7 +231,7 @@ def _score_centered_wls_matrix(
     compThreshVal = checkFloat(compositeThreshold, "compositeThreshold", minVal=0.0)
     probThreshVal = checkFloat(probThreshold, "probThreshold", minVal=0.0)
 
-    # single-group (X = 1) quasi-REML + intensity-stratified + disjoint-pair GLS in Cython
+    # single-group (X = 1) quasi-REML + intensity-stratified + split-half GLS in Cython
     core = _gls.scoreCenteredGls(
         centered,
         validMaskVec=valid_mask,

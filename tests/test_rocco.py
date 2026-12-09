@@ -7520,3 +7520,236 @@ def test_experiment_name_output_filenames_and_precedence(tmp_path, monkeypatch):
     )
     assert cfgAltBase.outputParams.outputFile == str((altDir / "alt_exp_peaks.bed").resolve())
 
+
+@pytest.mark.correctness
+def test_gls_balanced_split_half_shrinkage_invariants_parity_and_large_m():
+    from rocco import _gls
+
+    # verify split counts, uniqueness, scale invariance, balance, and pairwise separation
+    expectedRows = {
+        2: 0,
+        3: 0,
+        4: 3,
+        5: 10,
+        6: 10,
+        7: 8,
+        8: 8,
+        9: 8,
+        10: 8,
+        16: 8,
+        18: 8,
+        19: 8,
+        20: 8,
+        32: 8,
+        34: 8,
+        48: 8,
+        64: 8,
+        192: 8,
+    }
+    minSymDistTargets = {
+        18: 6,
+        19: 6,
+        20: 8,
+        32: 16,
+        34: 16,
+        64: 32,
+        192: 96,
+    }
+    for mAct, expR in expectedRows.items():
+        wVec = np.geomspace(0.2, 2.0, mAct)
+        wVec /= wVec.sum()
+        splitMat = _gls._buildBalancedSplits(wVec, 8)
+        assert splitMat.dtype == np.int32
+        assert splitMat.flags["C_CONTIGUOUS"]
+        if expR == 0:
+            assert splitMat.shape == (0, 0)
+            continue
+        mA = mAct // 2
+        assert splitMat.shape == (expR, mA)
+        # unnormalized positive weights must produce identical splits
+        assert np.array_equal(splitMat, _gls._buildBalancedSplits(wVec * 100.0, 8))
+        seenParts = set()
+        maskMat = np.zeros((expR, mAct), dtype=np.uint8)
+        for r in range(expR):
+            row = splitMat[r].tolist()
+            assert len(set(row)) == mA
+            assert all(0 <= idx < mAct for idx in row)
+            maskMat[r, row] = 1
+            part = frozenset(row)
+            canon = (
+                part
+                if (mAct % 2 == 1 or 0 in part)
+                else frozenset(range(mAct)) - part
+            )
+            seenParts.add(canon)
+            if mAct >= 10:
+                wA = float(wVec[row].sum())
+                assert 0.45 <= wA <= 0.55
+        assert len(seenParts) == expR
+        if mAct in minSymDistTargets:
+            minSymDist = min(
+                min(
+                    int(np.count_nonzero(maskMat[i] != maskMat[j])),
+                    mAct - int(np.count_nonzero(maskMat[i] != maskMat[j])),
+                )
+                for i in range(expR)
+                for j in range(i + 1, expR)
+            )
+            assert minSymDist >= minSymDistTargets[mAct]
+
+    # degenerate weights and large nSplits requests stay well-defined
+    assert _gls._buildBalancedSplits(np.zeros(7, dtype=np.float64), 8).shape == (8, 3)
+    assert _gls._buildBalancedSplits(np.full(8, np.nan, dtype=np.float64), 8).shape == (8, 4)
+    assert _gls._buildBalancedSplits(np.full(7, 1.0 / 7.0, dtype=np.float64), 24).shape == (24, 3)
+
+    # verify exact numerical agreement with a 2-pass split-half reference in NumPy and permutation invariance
+    rng = np.random.default_rng(20261209)
+    for useShotNoise in (False, True):
+        for m in (4, 5, 6, 7, 8, 12, 18, 20, 24):
+            n = 3200
+            scalesVec = np.geomspace(0.4, 2.0, m)
+            thetaVec = np.exp(rng.normal(0.0, 0.30, size=n))
+            zMat = np.ascontiguousarray(
+                rng.normal(0.0, 0.3, size=(1, n))
+                + rng.normal(0.0, 0.4, size=(m, n)) * scalesVec[:, None] * np.sqrt(thetaVec)[None, :],
+                dtype=np.float64,
+            )
+            baseMat = np.ascontiguousarray(rng.uniform(0.1, 1.0, size=(m, n)), dtype=np.float64)
+            sMultVec = np.ascontiguousarray(np.geomspace(0.3, 1.8, m), dtype=np.float64)
+            det = _gls.scoreCenteredGls(
+                zMat,
+                priorDf=10.0,
+                nStrata=6,
+                useShotNoise=useShotNoise,
+                baselinesMat=baseMat if useShotNoise else None,
+                sampleMultipliers=sMultVec if useShotNoise else None,
+                applyLog2p1=True,
+                returnCurveDetails=True,
+            )
+
+            # build an independent 2-pass reference in NumPy from the same step 1-2 outputs
+            actIdxVec = det["activeIdxVec"]
+            subIdxVec = det["subIdxVec"]
+            stSubVec = det["stSubVec"]
+            xSubVec = det["xSubVec"]
+            centersVec = det["centersVec"]
+            smLogVMat = det["smLogVMat"]
+            alphaHat = float(det["alphaHat"])
+            mAct = int(actIdxVec.size)
+            k = int(centersVec.size)
+            invGVec = 1.0 / det["sample_scales"][actIdxVec]
+            wActVec = det["sample_weights"][actIdxVec]
+            invGLevVec = invGVec * np.maximum(1.0 - wActVec, 1.0e-3)
+            halfAIdxMat = _gls._buildBalancedSplits(wActVec, 8)
+            vFloor = 1.0e-8 if (useShotNoise and alphaHat > 0.0) else 1.0e-5
+            zSubMat = zMat[actIdxVec][:, subIdxVec]
+            vSubMat = np.empty((mAct, subIdxVec.size), dtype=np.float64)
+            for a in range(mAct):
+                vAVec = np.exp(np.interp(xSubVec, centersVec, smLogVMat[a]))
+                if useShotNoise and alphaHat > 0.0:
+                    sM = float(sMultVec[actIdxVec[a]])
+                    lkVec = np.log2(sM * np.arange(85, dtype=np.float64) + 1.0)
+                    lHatVec = baseMat[actIdxVec[a], subIdxVec] + xSubVec
+                    yHatVec = np.exp(lHatVec * np.log(2.0)) - 1.0
+                    for t in range(subIdxVec.size):
+                        lh = float(lHatVec[t])
+                        yh = float(yHatVec[t])
+                        if lh <= 0.0 or yh <= 0.0:
+                            continue
+                        lam = yh / sM
+                        if lam >= 28.0:
+                            vAVec[t] += alphaHat * (sM * yh) / ((np.log(2.0) ** 2) * (yh + 1.0) ** 2)
+                        else:
+                            p = np.exp(-lam)
+                            m1 = 0.0
+                            m2 = 0.0
+                            for kc in range(85):
+                                d = float(lkVec[kc]) - lh
+                                m1 += p * d
+                                m2 += p * d * d
+                                if kc > lam and p < 1.0e-13:
+                                    break
+                                p *= lam / (kc + 1.0)
+                            vAVec[t] += alphaHat * max(0.0, m2 - m1 * m1)
+                vSubMat[a] = np.maximum(vAVec, vFloor)
+
+            diffMat = zSubMat - xSubVec[None, :]
+            rVec = np.sum(invGVec[:, None] * (diffMat ** 2), axis=0) / np.maximum(
+                np.sum(invGLevVec[:, None] * vSubMat, axis=0), 1.0e-8
+            )
+            wRefVec = np.zeros(k, dtype=np.float64)
+            wMax = (mAct - 1.0) / ((mAct - 1.0) + 10.0)
+            for s in range(k):
+                maskVec = stSubVec == s
+                if int(maskVec.sum()) < 32:
+                    continue
+                varR = float(np.var(rVec[maskVec], ddof=1))
+                if varR <= 1.0e-10:
+                    continue
+                covVals = []
+                for r in range(halfAIdxMat.shape[0]):
+                    idxAVec = halfAIdxMat[r]
+                    idxBVec = np.array(
+                        [a for a in range(mAct) if a not in set(idxAVec.tolist())],
+                        dtype=np.int64,
+                    )
+                    cAVec = invGVec[idxAVec]
+                    wAVec = cAVec / cAVec.sum()
+                    levAVec = cAVec * (1.0 - wAVec)
+                    eFloorA = max(0.5 * float(levAVec.sum()) * 1.0e-8, 1.0e-15)
+                    muAVec = np.sum(wAVec[:, None] * zSubMat[idxAVec][:, maskVec], axis=0)
+                    rAVec = np.sum(
+                        cAVec[:, None] * ((zSubMat[idxAVec][:, maskVec] - muAVec[None, :]) ** 2),
+                        axis=0,
+                    ) / np.maximum(np.sum(levAVec[:, None] * vSubMat[idxAVec][:, maskVec], axis=0), eFloorA)
+                    cBVec = invGVec[idxBVec]
+                    wBVec = cBVec / cBVec.sum()
+                    levBVec = cBVec * (1.0 - wBVec)
+                    eFloorB = max(0.5 * float(levBVec.sum()) * 1.0e-8, 1.0e-15)
+                    muBVec = np.sum(wBVec[:, None] * zSubMat[idxBVec][:, maskVec], axis=0)
+                    rBVec = np.sum(
+                        cBVec[:, None] * ((zSubMat[idxBVec][:, maskVec] - muBVec[None, :]) ** 2),
+                        axis=0,
+                    ) / np.maximum(np.sum(levBVec[:, None] * vSubMat[idxBVec][:, maskVec], axis=0), eFloorB)
+                    covVals.append(float(np.cov(rAVec, rBVec, ddof=1)[0, 1]))
+                varTheta = float(np.mean(covVals))
+                if varTheta > 0.0:
+                    wRefVec[s] = min(wMax, varTheta / varR)
+            assert np.allclose(det["shrinkage_weights"], wRefVec, rtol=1.0e-12, atol=1.0e-12)
+
+            # row-order permutation invariance
+            permVec = rng.permutation(m)
+            detPerm = _gls.scoreCenteredGls(
+                np.ascontiguousarray(zMat[permVec]),
+                priorDf=10.0,
+                nStrata=6,
+                useShotNoise=useShotNoise,
+                baselinesMat=np.ascontiguousarray(baseMat[permVec]) if useShotNoise else None,
+                sampleMultipliers=np.ascontiguousarray(sMultVec[permVec]) if useShotNoise else None,
+                applyLog2p1=True,
+            )
+            assert np.allclose(detPerm["shrinkage_weights"], det["shrinkage_weights"], rtol=1.0e-12, atol=1.0e-12)
+            assert np.allclose(detPerm["scores"], det["scores"], rtol=1.0e-10, atol=1.0e-10)
+
+    # dropping a dead replicate leaves mAct = 5 and uses all 10 splits
+    rngDead = np.random.default_rng(20261210)
+    zDeadMat = np.vstack(
+        [
+            rngDead.normal(0.0, 0.5, size=(5, 2500))
+            * np.sqrt(np.exp(rngDead.normal(0.0, 0.7, size=2500)))[None, :],
+            np.zeros((1, 2500), dtype=np.float64),
+        ]
+    )
+    detDead = _gls.scoreCenteredGls(np.ascontiguousarray(zDeadMat), nStrata=4)
+    assert bool(detDead["dead_replicates"][5])
+    assert np.all(np.isfinite(detDead["shrinkage_weights"]))
+    assert float(np.mean(detDead["shrinkage_weights"])) > 0.25
+
+    # large-m null dispersion is not inflated by excess subset variance
+    rngNull = np.random.default_rng(20261211)
+    zNullLargeMat = np.ascontiguousarray(
+        rngNull.normal(0.0, 1.0, size=(64, 4000)) * np.geomspace(0.3, 3.0, 64)[:, None],
+        dtype=np.float64,
+    )
+    detNullLarge = _gls.scoreCenteredGls(zNullLargeMat, nStrata=4, useShotNoise=False)
+    assert float(np.max(detNullLarge["shrinkage_weights"])) < 0.10
