@@ -26,7 +26,11 @@ from ._checking import (
 from .constants import (
     _DEFAULT_GAMMA,
     _DEFAULT_SCALE_MULTIPLIER,
+    _DEFAULT_SCORE_COMPOSITE_THRESHOLD,
+    _DEFAULT_SCORE_COMPOSITE_WEIGHTS,
     _DEFAULT_SCORE_MODE,
+    _DEFAULT_SCORE_PROB_THRESHOLD,
+    _DEFAULT_SCORE_SHOT_NOISE,
     _VALID_SCORE_MODES,
     resolveBlacklistRanges,
     resolveEffectiveGenomeSizeBP,
@@ -133,6 +137,10 @@ _configOverrideKeys: frozenset[str] = (
             "peakParams.scoreMode",
             "peakParams.scorePriorDF",
             "peakParams.scoreMinEffect",
+            "peakParams.scoreShotNoise",
+            "peakParams.scoreCompositeWeights",
+            "peakParams.scoreCompositeThreshold",
+            "peakParams.scoreProbThreshold",
             "peakParams.minLengthBP",
             "peakParams.peakMode",
             "peakParams.minPeakScore",
@@ -268,6 +276,12 @@ class PeakConfig:
     scaleMultiplier: float
     lengthScaleOptions: dict[str, Any]
     scoreMode: str = _DEFAULT_SCORE_MODE
+    scoreShotNoise: bool = _DEFAULT_SCORE_SHOT_NOISE
+    scoreCompositeWeights: tuple[float, float, float] = (
+        _DEFAULT_SCORE_COMPOSITE_WEIGHTS
+    )
+    scoreCompositeThreshold: float = _DEFAULT_SCORE_COMPOSITE_THRESHOLD
+    scoreProbThreshold: float = _DEFAULT_SCORE_PROB_THRESHOLD
 
 
 @dataclass(frozen=True)
@@ -1592,6 +1606,85 @@ def _parsePeakConfig(
             minVal=0.0,
         )
     )
+    scoreShotNoise = checkBool(
+        _cfgGet(configMap, "peakParams.scoreShotNoise", _DEFAULT_SCORE_SHOT_NOISE),
+        "peakParams.scoreShotNoise",
+    )
+    hasCompWeights = _cfgHas(configMap, "peakParams.scoreCompositeWeights")
+    rawCompWeights = _cfgGet(
+        configMap,
+        "peakParams.scoreCompositeWeights",
+        _DEFAULT_SCORE_COMPOSITE_WEIGHTS,
+    )
+    if rawCompWeights is None:
+        scoreCompositeWeights = _DEFAULT_SCORE_COMPOSITE_WEIGHTS
+    elif isinstance(rawCompWeights, (list, tuple)) and len(rawCompWeights) == 3:
+        scoreCompositeWeights = (
+            checkFloat(
+                rawCompWeights[0],
+                "peakParams.scoreCompositeWeights[0]",
+                minVal=0.0,
+            ),
+            checkFloat(
+                rawCompWeights[1],
+                "peakParams.scoreCompositeWeights[1]",
+                minVal=0.0,
+            ),
+            checkFloat(
+                rawCompWeights[2],
+                "peakParams.scoreCompositeWeights[2]",
+                minVal=0.0,
+            ),
+        )
+    else:
+        raise ValueError(
+            "`peakParams.scoreCompositeWeights` must be a 3-element sequence [c1, c2, c3] of non-negative numbers"
+        )
+    hasCompThresh = _cfgHas(configMap, "peakParams.scoreCompositeThreshold")
+    rawCompThresh = _cfgGet(
+        configMap,
+        "peakParams.scoreCompositeThreshold",
+        _DEFAULT_SCORE_COMPOSITE_THRESHOLD,
+    )
+    scoreCompositeThreshold = (
+        _DEFAULT_SCORE_COMPOSITE_THRESHOLD
+        if rawCompThresh is None
+        else checkFloat(
+            rawCompThresh,
+            "peakParams.scoreCompositeThreshold",
+            minVal=0.0,
+        )
+    )
+    hasProbThresh = _cfgHas(configMap, "peakParams.scoreProbThreshold")
+    rawProbThresh = _cfgGet(
+        configMap,
+        "peakParams.scoreProbThreshold",
+        _DEFAULT_SCORE_PROB_THRESHOLD,
+    )
+    scoreProbThreshold = (
+        _DEFAULT_SCORE_PROB_THRESHOLD
+        if rawProbThresh is None
+        else checkFloat(
+            rawProbThresh,
+            "peakParams.scoreProbThreshold",
+            minVal=0.0,
+        )
+    )
+    if (hasCompWeights or hasCompThresh) and scoreMode != "glsComposite":
+        logger.warning(
+            "`peakParams.scoreCompositeWeights` / `peakParams.scoreCompositeThreshold` "
+            "are ignored unless `peakParams.scoreMode='glsComposite'`"
+        )
+    if hasProbThresh and scoreMode != "probability":
+        logger.warning(
+            "`peakParams.scoreProbThreshold` is ignored unless `peakParams.scoreMode='probability'`"
+        )
+    if scoreMinEffect is not None and scoreMode in {"glsComposite", "probability"}:
+        logger.warning(
+            "`peakParams.scoreMinEffect` applies to `studentTProbit` / `wald` modes; "
+            "use `peakParams.scoreCompositeThreshold` or `peakParams.scoreProbThreshold` for `%s`",
+            scoreMode,
+        )
     rawMinLengthBP = _cfgGet(configMap, "peakParams.minLengthBP", None)
     minLengthBP = (
         None
@@ -1684,6 +1777,10 @@ def _parsePeakConfig(
         scaleMultiplier=scaleMultiplier,
         lengthScaleOptions=lengthScaleOptions,
         scoreMode=scoreMode,
+        scoreShotNoise=scoreShotNoise,
+        scoreCompositeWeights=scoreCompositeWeights,
+        scoreCompositeThreshold=scoreCompositeThreshold,
+        scoreProbThreshold=scoreProbThreshold,
     )
 
 

@@ -6,7 +6,7 @@
 
 """Single-group (X = 1) distribution-free moderated variance estimation and GLS."""
 
-from libc.math cimport erfc, exp, fabs, isfinite, lgamma, log, log1p, sqrt
+from libc.math cimport erfc, exp, expm1, fabs, isfinite, lgamma, log, log1p, sqrt
 
 import numpy as np
 
@@ -14,17 +14,24 @@ from ._cChecking cimport (
     checkContig1dF64C,
     checkContig2dF64C,
     checkFiniteF64C,
+    checkNonNegFiniteF64C,
     checkPosFiniteF64C,
     checkPosIntC,
     checkValidMaskU8C,
 )
 from .constants import (
+    _DEFAULT_SCORE_COMPOSITE_THRESHOLD,
+    _DEFAULT_SCORE_COMPOSITE_WEIGHTS,
     _DEFAULT_SCORE_MODE,
+    _DEFAULT_SCORE_PROB_THRESHOLD,
+    _DEFAULT_SCORE_SHOT_NOISE,
     _VALID_SCORE_MODES,
 )
 
 cdef int _SCORE_MODE_WALD = 0
 cdef int _SCORE_MODE_STUDENT_T_PROBIT = 1
+cdef int _SCORE_MODE_GLS_COMPOSITE = 2
+cdef int _SCORE_MODE_PROBABILITY = 3
 
 cdef double _LOG_2 = 0.6931471805599453
 cdef double _LOG_SQRT_PI = 0.5723649429247001
@@ -148,8 +155,39 @@ cdef inline double _negNdtriExpC(double logP) noexcept nogil:
     return z
 
 
+cdef inline double _studentTAbsLogSfC(double t, double nuEff) noexcept nogil:
+    cdef double t2, a, u, x, omx, bln, cf, logIb, ib
+    if t > 1.0e150:
+        a = 0.5 * nuEff
+        bln = _betalnHalfC(a)
+        return -_LOG_2 - a * (2.0 * log(t) - log(nuEff)) - log(a) - bln
+    t2 = t * t
+    u = t2 / nuEff
+    a = 0.5 * nuEff
+    x = 1.0 / (1.0 + u)
+    bln = _betalnHalfC(a)
+    if u >= 1.5 / (a + 1.0):
+        cf = _betacfC(a, 0.5, x)
+        return (
+            -_LOG_2
+            - (a + 0.5) * log1p(u)
+            + 0.5 * log(u)
+            - log(a)
+            - bln
+            + log(cf)
+        )
+    # reflect incomplete beta near the center so 1 - x stays in the fast CF region
+    omx = u / (1.0 + u)
+    cf = _betacfC(0.5, a, omx)
+    logIb = 0.5 * log(omx) - a * log1p(u) + _LOG_2 - bln + log(cf)
+    ib = exp(logIb)
+    if ib >= 1.0:
+        ib = 1.0 - 1.0e-16
+    return -_LOG_2 + log1p(-ib)
+
+
 cdef inline double _studentTProbitC(double zVal, double nuEff) noexcept nogil:
-    cdef double sign, t, t2, a, u, x, omx, bln, cf, logSf, logIb, ib, invNu
+    cdef double sign, t, t2, u, invNu, logSf
     if not isfinite(zVal):
         return zVal
     if zVal == 0.0:
@@ -158,50 +196,62 @@ cdef inline double _studentTProbitC(double zVal, double nuEff) noexcept nogil:
         return zVal
     sign = 1.0 if zVal > 0.0 else -1.0
     t = fabs(zVal)
-    # bypass t^2 overflow past 1e150 using exact leading-order survival log-asymptotic
-    if t > 1.0e150:
-        a = 0.5 * nuEff
-        bln = _betalnHalfC(a)
-        logSf = -_LOG_2 - a * (2.0 * log(t) - log(nuEff)) - log(a) - bln
-        return sign * _negNdtriExpC(logSf)
-    t2 = t * t
-    u = t2 / nuEff
     # use Cornish-Fisher expansion in the large-df Gaussian regime where CF converges slowly
-    if nuEff >= 1.0e5 and u <= 1.0e-4:
-        invNu = 1.0 / nuEff
-        return sign * (
-            t
-            - t * (t2 + 1.0) * (0.25 * invNu)
-            + t * (13.0 * t2 * t2 + 8.0 * t2 + 3.0) * (invNu * invNu / 96.0)
-        )
-
-    a = 0.5 * nuEff
-    x = 1.0 / (1.0 + u)
-    bln = _betalnHalfC(a)
-    if u >= 1.5 / (a + 1.0):
-        cf = _betacfC(a, 0.5, x)
-        logSf = (
-            -_LOG_2
-            - (a + 0.5) * log1p(u)
-            + 0.5 * log(u)
-            - log(a)
-            - bln
-            + log(cf)
-        )
-    else:
-        # reflect incomplete beta near the center so 1 - x stays in the fast CF region
-        omx = u / (1.0 + u)
-        cf = _betacfC(0.5, a, omx)
-        logIb = 0.5 * log(omx) - a * log1p(u) + _LOG_2 - bln + log(cf)
-        ib = exp(logIb)
-        if ib >= 1.0:
-            ib = 1.0 - 1.0e-16
-        logSf = -_LOG_2 + log1p(-ib)
+    if t <= 1.0e150 and nuEff >= 1.0e5:
+        t2 = t * t
+        u = t2 / nuEff
+        if u <= 1.0e-4:
+            invNu = 1.0 / nuEff
+            return sign * (
+                t
+                - t * (t2 + 1.0) * (0.25 * invNu)
+                + t * (13.0 * t2 * t2 + 8.0 * t2 + 3.0) * (invNu * invNu / 96.0)
+            )
+    logSf = _studentTAbsLogSfC(t, nuEff)
     return sign * _negNdtriExpC(logSf)
+
+
+cdef inline double _studentTCdfC(double zVal, double nuEff) noexcept nogil:
+    cdef double sign, t, t2, u, invNu, zEq, logSf, pVal
+    if not isfinite(zVal):
+        if zVal > 0.0:
+            return 1.0
+        if zVal < 0.0:
+            return 0.0
+        return zVal
+    if zVal == 0.0:
+        return 0.5
+    if nuEff <= 0.0 or nuEff >= 1.0e12 or not isfinite(nuEff):
+        return 0.5 * erfc(-zVal * _SQRT_HALF)
+    sign = 1.0 if zVal > 0.0 else -1.0
+    t = fabs(zVal)
+    if t <= 1.0e150 and nuEff >= 1.0e5:
+        t2 = t * t
+        u = t2 / nuEff
+        if u <= 1.0e-4:
+            invNu = 1.0 / nuEff
+            zEq = sign * (
+                t
+                - t * (t2 + 1.0) * (0.25 * invNu)
+                + t * (13.0 * t2 * t2 + 8.0 * t2 + 3.0) * (invNu * invNu / 96.0)
+            )
+            return 0.5 * erfc(-zEq * _SQRT_HALF)
+    logSf = _studentTAbsLogSfC(t, nuEff)
+    # use -expm1(logSf) on the upper tail to preserve precision near 0 and 1
+    pVal = -expm1(logSf) if zVal > 0.0 else exp(logSf)
+    if pVal < 0.0:
+        return 0.0
+    if pVal > 1.0:
+        return 1.0
+    return pVal
 
 
 def _evalStudentTProbit(double zVal, double nuEff) -> float:
     return _studentTProbitC(zVal, nuEff)
+
+
+def _evalStudentTCdf(double zVal, double nuEff) -> float:
+    return _studentTCdfC(zVal, nuEff)
 
 
 cdef inline int _bisectRightC(
@@ -1278,6 +1328,28 @@ cdef void _fusedGlsScorePassC(
             stratumIdxPtr[i] = s
 
 
+cdef inline double _evalEffDfC(
+    Py_ssize_t i,
+    double seSq,
+    const int *stratumIdxPtr,
+    const double[::1] stratumDfVec,
+    double tauBgSq,
+) noexcept nogil:
+    cdef int s = stratumIdxPtr[i] if stratumIdxPtr != NULL else 0
+    cdef double nuS = stratumDfVec[s]
+    cdef double ratio, scaleFactor, nuEff
+    if nuS <= 0.0 or not isfinite(nuS):
+        return -1.0
+    ratio = tauBgSq / (seSq if seSq > 1.0e-15 else 1.0e-15)
+    if ratio >= 1.0e6:
+        return -1.0
+    scaleFactor = 1.0 + ratio
+    nuEff = nuS * scaleFactor * scaleFactor
+    if nuEff >= 1.0e12 or not isfinite(nuEff):
+        return -1.0
+    return nuEff
+
+
 cdef inline double _evalUnflooredScoreScalarC(
     Py_ssize_t i,
     const double[::1] meanUnflVec,
@@ -1288,8 +1360,7 @@ cdef inline double _evalUnflooredScoreScalarC(
     double minEff,
     int scoreModeCode,
 ) noexcept nogil:
-    cdef int s
-    cdef double diff, seVal, seSq, denom, zVal, nuS, ratio, scaleFactor, nuEff
+    cdef double diff, seVal, seSq, denom, zVal, nuEff
 
     diff = meanUnflVec[i] - minEff
     seVal = seVec[i]
@@ -1300,20 +1371,7 @@ cdef inline double _evalUnflooredScoreScalarC(
         return zVal
 
     # compute Welch-Satterthwaite effective df combining finite-df SE^2 with chromosome-wide tauBgSq
-    s = stratumIdxPtr[i] if stratumIdxPtr != NULL else 0
-    nuS = stratumDfVec[s]
-    if nuS <= 0.0 or not isfinite(nuS):
-        nuEff = -1.0
-    else:
-        ratio = tauBgSq / (seSq if seSq > 1.0e-15 else 1.0e-15)
-        if ratio >= 1.0e6:
-            nuEff = -1.0
-        else:
-            scaleFactor = 1.0 + ratio
-            nuEff = nuS * scaleFactor * scaleFactor
-            if nuEff >= 1.0e12 or not isfinite(nuEff):
-                nuEff = -1.0
-
+    nuEff = _evalEffDfC(i, seSq, stratumIdxPtr, stratumDfVec, tauBgSq)
     return _studentTProbitC(zVal, nuEff)
 
 
@@ -1334,6 +1392,71 @@ cdef void _applyGlsScoreTransformC(
         scoresVec[i] = _evalUnflooredScoreScalarC(
             i, meanVec, seVec, stratumIdxPtr, stratumDfVec, tauBgSq, minEff, scoreModeCode
         )
+
+
+cdef void _applyGlsProbabilityScoreC(
+    const double[::1] meanVec,
+    const double[::1] seVec,
+    const int *stratumIdxPtr,
+    const double[::1] stratumDfVec,
+    double tauBgSq,
+    double probThresh,
+    double[::1] scoresVec,
+) noexcept nogil:
+    cdef Py_ssize_t n = meanVec.shape[0]
+    cdef Py_ssize_t i
+    cdef double diff, seVal, seSq, denom, tVal, nuEff
+
+    for i in range(n):
+        diff = meanVec[i] - probThresh
+        seVal = seVec[i]
+        seSq = seVal * seVal
+        denom = sqrt(seSq + tauBgSq)
+        tVal = diff / (denom if denom > 1.0e-12 else 1.0e-12)
+        nuEff = _evalEffDfC(i, seSq, stratumIdxPtr, stratumDfVec, tauBgSq)
+        scoresVec[i] = _studentTCdfC(tVal, nuEff)
+
+
+cdef void _applyGlsCompositeScoreC(
+    const double[::1] meanVec,
+    const double[::1] seVec,
+    const unsigned char *validMaskPtr,
+    double c1,
+    double c2,
+    double c3,
+    double tau,
+    double[::1] scoresVec,
+) noexcept nogil:
+    cdef Py_ssize_t n = meanVec.shape[0]
+    cdef Py_ssize_t i
+    cdef double g1, g1Pos, g2, g3, dLeft, dRight, maxDiff, adjVal, val
+
+    for i in range(n):
+        g1 = meanVec[i]
+        if g1 < tau:
+            scoresVec[i] = 0.0
+            continue
+        g2 = seVec[i]
+        g3 = 0.0
+        if c3 > 0.0 and n > 1 and (validMaskPtr == NULL or validMaskPtr[i] != 0):
+            g1Pos = g1 if g1 > 0.0 else 0.0
+            dLeft = 0.0
+            dRight = 0.0
+            # rectify neighbors at 0 so negative baselines do not create false boundary spikes
+            if i > 0 and (validMaskPtr == NULL or validMaskPtr[i - 1] != 0):
+                adjVal = meanVec[i - 1]
+                if adjVal < 0.0:
+                    adjVal = 0.0
+                dLeft = fabs(g1Pos - adjVal)
+            if i + 1 < n and (validMaskPtr == NULL or validMaskPtr[i + 1] != 0):
+                adjVal = meanVec[i + 1]
+                if adjVal < 0.0:
+                    adjVal = 0.0
+                dRight = fabs(g1Pos - adjVal)
+            maxDiff = dLeft if dLeft >= dRight else dRight
+            g3 = maxDiff / (g1Pos + 1.0)
+        val = c1 * g1 - c2 * g2 + c3 * g3
+        scoresVec[i] = val if val > 0.0 else 0.0
 
 
 cdef void _singleReplicateScoreC(
@@ -1598,7 +1721,29 @@ def _resolveScoreModeCode(scoreMode) -> tuple[str, int]:
         )
     if scoreMode == "wald":
         return scoreMode, _SCORE_MODE_WALD
+    if scoreMode == "glsComposite":
+        return scoreMode, _SCORE_MODE_GLS_COMPOSITE
+    if scoreMode == "probability":
+        return scoreMode, _SCORE_MODE_PROBABILITY
     return scoreMode, _SCORE_MODE_STUDENT_T_PROBIT
+
+
+def _resolveCompositeWeights(compositeWeights) -> tuple[float, float, float]:
+    wArr = checkContig1dF64C(
+        compositeWeights,
+        "compositeWeights",
+        allowEmpty=False,
+        requireFinite=True,
+    )
+    if wArr.shape[0] != 3:
+        raise ValueError("`compositeWeights` must contain exactly 3 weights (c1, c2, c3)")
+    c1 = float(wArr[0])
+    c2 = float(wArr[1])
+    c3 = float(wArr[2])
+    checkNonNegFiniteF64C(c1, "compositeWeights[0]")
+    checkNonNegFiniteF64C(c2, "compositeWeights[1]")
+    checkNonNegFiniteF64C(c3, "compositeWeights[2]")
+    return c1, c2, c3
 
 
 def scoreCenteredGls(
@@ -1615,24 +1760,30 @@ def scoreCenteredGls(
     baselinesMat=None,
     double effFloor=0.0,
     bint applyPostFloor=False,
+    bint useShotNoise=_DEFAULT_SCORE_SHOT_NOISE,
+    compositeWeights=_DEFAULT_SCORE_COMPOSITE_WEIGHTS,
+    double compositeThreshold=_DEFAULT_SCORE_COMPOSITE_THRESHOLD,
+    double probThreshold=_DEFAULT_SCORE_PROB_THRESHOLD,
     bint returnCurveDetails=False,
     bint returnAux=False,
 ):
     r"""Primary per-chromosome scoring routine for centered replicate tracks.
 
     Performs moderated GLS over replicates :math:`z_{j,i}` to produce
-    zero-centered per-locus consensus scores passed to peak calling and significance calibration:
+    per-locus consensus scores passed to peak calling and significance calibration:
 
     * **Replicate scales:** estimate relative variance scales :math:`\gamma_j` via
       1-pass informative-locus stratified quasi-REML (:math:`\prod_j \gamma_j = 1`)
     * **Variance trends:** fit pooled stratum curve :math:`\hat{g}_0(s)` plus EB-shrunk
       deviations :math:`\hat{\delta}_{a,s}` with damped local-GLS leverage weights and
-      optional shot-noise floor :math:`\hat{\alpha} T_{j,i}`
+      optional Poisson shot-noise floor :math:`\hat{\alpha} T_{j,i}` when ``useShotNoise=True``
     * **Variance moderation:** estimate per-stratum shrinkage weights :math:`w_s` and
       stratum degrees of freedom :math:`\nu_s = (m_{\text{act}} - 1) / w_s`
     * **GLS locus scoring:** run GLS and :math:`\hat{\tau}_{\text{bg}}^2` strictly
-      unfloored, apply optional post-GLS ``wmean_max`` offset, compute locus scores,
-      and estimate empirical background score lag-ACF :math:`\hat{\rho}_s(d)`
+      unfloored, apply optional post-GLS ``wmean_max`` offset, emit locus scores under
+      ``scoreMode`` (``studentTProbit``, ``wald``, ``glsComposite``, or ``probability``),
+      and estimate empirical background score lag-ACF :math:`\hat{\rho}_s(d)` on
+      unfloored calibrated Z-scores
     """
     zMat = checkContig2dF64C(
         centeredMat,
@@ -1648,8 +1799,23 @@ def scoreCenteredGls(
     checkPosIntC(maxFitLoci, "maxFitLoci")
     checkPosIntC(stepBP, "stepBP")
     checkFiniteF64C(effFloor, "effFloor")
+    checkNonNegFiniteF64C(compositeThreshold, "compositeThreshold")
+    checkNonNegFiniteF64C(probThreshold, "probThreshold")
+    cdef double compTau = compositeThreshold
+    cdef double probThresh = probThreshold
+    c1Val, c2Val, c3Val = _resolveCompositeWeights(compositeWeights)
+    cdef double compC1 = float(c1Val)
+    cdef double compC2 = float(c2Val)
+    cdef double compC3 = float(c3Val)
     scoreModeName, scoreModeCodeVal = _resolveScoreModeCode(scoreMode)
     cdef int scoreModeCode = <int>scoreModeCodeVal
+    cdef bint isNonZMode = (
+        scoreModeCode == _SCORE_MODE_GLS_COMPOSITE
+        or scoreModeCode == _SCORE_MODE_PROBABILITY
+    )
+    cdef int statModeCode = (
+        _SCORE_MODE_STUDENT_T_PROBIT if isNonZMode else scoreModeCode
+    )
 
     cdef int dMax = 4000 // stepBP
     if dMax < 24:
@@ -1658,6 +1824,12 @@ def scoreCenteredGls(
         dMax = 40
 
     cdef double minEff = minEffect if minEffect > 0.0 else 0.0
+    cdef double statMinEff = (
+        probThresh
+        if scoreModeCode == _SCORE_MODE_PROBABILITY
+        else (0.0 if scoreModeCode == _SCORE_MODE_GLS_COMPOSITE else minEff)
+    )
+    cdef double acMinEff = 0.0 if isNonZMode else minEff
     cdef Py_ssize_t nMaskValid
     maskU8Vec, nMaskValid = checkValidMaskU8C(
         validMaskVec,
@@ -1676,7 +1848,11 @@ def scoreCenteredGls(
 
     cdef bint hasPostFloor = (baselinesMat is not None) and (applyPostFloor or effFloor > 0.0)
     cdef bint needBaseArr = hasPostFloor or (
-        applyLog2p1 and sampleMultipliers is not None and baselinesMat is not None and m >= 2
+        useShotNoise
+        and applyLog2p1
+        and sampleMultipliers is not None
+        and baselinesMat is not None
+        and m >= 2
     )
     if needBaseArr:
         baseArr = checkContig2dF64C(
@@ -1690,7 +1866,7 @@ def scoreCenteredGls(
     else:
         baseArr = np.empty((1, 1), dtype=np.float64)
 
-    if applyLog2p1 and sampleMultipliers is not None:
+    if useShotNoise and applyLog2p1 and sampleMultipliers is not None:
         sMultArr = checkContig1dF64C(
             sampleMultipliers,
             "sampleMultipliers",
@@ -1716,6 +1892,13 @@ def scoreCenteredGls(
     cdef double[::1] meanView = meanVec
     cdef double[::1] seView = seVec
     cdef double[::1] scoresView = scoresVec
+    cdef double[::1] statScoresView
+    if isNonZMode:
+        statScoresVec = np.empty(n, dtype=np.float64)
+        statScoresView = statScoresVec
+    else:
+        statScoresVec = scoresVec
+        statScoresView = scoresView
     cdef double[::1] meanPostView
     if hasPostFloor:
         meanPostVec = np.empty(n, dtype=np.float64)
@@ -1735,9 +1918,12 @@ def scoreCenteredGls(
     cdef int *stratumIdxPtr = NULL
     cdef const unsigned char[::1] maskU8View
     cdef const unsigned char *maskPtr = NULL
-    if maskU8Vec is not None and nMaskValid >= 128:
+    cdef const unsigned char *rawMaskPtr = NULL
+    if maskU8Vec is not None:
         maskU8View = maskU8Vec
-        maskPtr = &maskU8View[0]
+        rawMaskPtr = &maskU8View[0]
+        if nMaskValid >= 128:
+            maskPtr = rawMaskPtr
 
     bgAutocorrVec = np.zeros(dMax, dtype=np.float64)
     cdef double[::1] bgAutocorrView = bgAutocorrVec
@@ -1757,6 +1943,9 @@ def scoreCenteredGls(
     )
     cdef long long[::1] acCutIdxView = acCutIdxVec
     cdef double[::1] acScoreSubView
+    cdef bint acRecompute = hasPostFloor or (
+        scoreModeCode == _SCORE_MODE_PROBABILITY and statMinEff > 0.0
+    )
 
     # single-replicate fallback skips cross-replicate variance modeling
     if m == 1:
@@ -1775,11 +1964,32 @@ def scoreCenteredGls(
                 NULL,
                 stratumDfView,
                 tauBgSq,
-                minEff,
-                scoreModeCode,
-                scoresView,
+                statMinEff,
+                statModeCode,
+                statScoresView,
             )
-        if hasPostFloor:
+            if scoreModeCode == _SCORE_MODE_GLS_COMPOSITE:
+                _applyGlsCompositeScoreC(
+                    meanPostView,
+                    seView,
+                    rawMaskPtr,
+                    compC1,
+                    compC2,
+                    compC3,
+                    compTau,
+                    scoresView,
+                )
+            elif scoreModeCode == _SCORE_MODE_PROBABILITY:
+                _applyGlsProbabilityScoreC(
+                    meanPostView,
+                    seView,
+                    NULL,
+                    stratumDfView,
+                    tauBgSq,
+                    probThresh,
+                    scoresView,
+                )
+        if acRecompute:
             acScoreSubVec = np.empty(acCutIdxVec.shape[0], dtype=np.float64)
             acScoreSubView = acScoreSubVec
             with nogil:
@@ -1790,25 +2000,25 @@ def scoreCenteredGls(
                     NULL,
                     stratumDfView,
                     tauBgSq,
-                    minEff,
-                    scoreModeCode,
+                    acMinEff,
+                    statModeCode,
                     acScoreSubView,
                 )
             bgScoreCut = _estimateBgScoreCut(acScoreSubVec)
         else:
-            bgScoreCut = _estimateBgScoreCut(scoresVec[acCutIdxVec])
+            bgScoreCut = _estimateBgScoreCut(statScoresVec[acCutIdxVec])
         with nogil:
             _bgScoreAutocorrC(
                 maskPtr,
                 meanView,
-                scoresView,
+                statScoresView,
                 seView,
                 NULL,
                 stratumDfView,
                 tauBgSq,
-                minEff,
-                scoreModeCode,
-                1 if hasPostFloor else 0,
+                acMinEff,
+                statModeCode,
+                1 if acRecompute else 0,
                 bgScoreCut,
                 dMax,
                 acMaxPairs,
@@ -1830,11 +2040,14 @@ def scoreCenteredGls(
             "stratumDf": stratumDfVec,
             "bgSharedVar": float(tauBgSq),
             "scoreMode": scoreModeName,
+            "useShotNoise": False,
             "dead_replicates": np.zeros(1, dtype=bool),
             "bgReplicateVarVec": np.array([float(seVec[0] * seVec[0])], dtype=np.float64),
             "bgScoreAutocorrVec": bgAutocorrVec,
             "bgScoreAnchorCount": int(bgAnchorCount),
         }
+        if isNonZMode:
+            outSingle["statScores"] = statScoresVec
         if returnCurveDetails:
             outSingle["smLogVMat"] = np.array(
                 [[float(np.log(max(float(seVec[0] * seVec[0]), 1.0e-5)))]],
@@ -1877,9 +2090,15 @@ def scoreCenteredGls(
     activeIdxVec = np.ascontiguousarray(np.flatnonzero(~deadMaskArr), dtype=np.int64)
     cdef long long[::1] activeIdxView = activeIdxVec
     cdef int mAct = <int>activeIdxVec.shape[0]
-    cdef int useShotNoise = (
+    cdef int useShotNoiseFlag = (
         1
-        if (applyLog2p1 and sampleMultipliers is not None and baselinesMat is not None and mAct >= 2)
+        if (
+            useShotNoise
+            and applyLog2p1
+            and sampleMultipliers is not None
+            and baselinesMat is not None
+            and mAct >= 2
+        )
         else 0
     )
     cdef double alphaHat = 0.0
@@ -1928,7 +2147,7 @@ def scoreCenteredGls(
     cdef int a, s, kCount
     cdef double sMultA, lev
     cdef double[:, ::1] lkTableView
-    if useShotNoise != 0:
+    if useShotNoiseFlag != 0:
         lkTableMat = np.empty((mAct, 85), dtype=np.float64)
         lkTableView = lkTableMat
         for a in range(mAct):
@@ -1965,7 +2184,7 @@ def scoreCenteredGls(
     with nogil:
         _fitStratumLogVarPooledC(
             zView, activeIdxView, subIdxView, stSubView, xSubView, k,
-            gammaActView, wActView, useShotNoise, baseView, sMultView, lkTableView,
+            gammaActView, wActView, useShotNoiseFlag, baseView, sMultView, lkTableView,
             countsView, validG0View, wLocView, diffSumView, diffBarView,
             e2SumView, e4SumView, e2TotView, tBarView,
             vRawView, vBioView, varLogView, pMatView, varDRawView, dRawView, dSmView,
@@ -1991,7 +2210,7 @@ def scoreCenteredGls(
     with nogil:
         _disjointPairShrinkageC(
             zView, activeIdxView, subIdxView, stSubView, centersView, smLogVView,
-            invGView, invGLevView, wActView, k, priorDf, useShotNoise, alphaHat,
+            invGView, invGLevView, wActView, k, priorDf, useShotNoiseFlag, alphaHat,
             baseView, sMultView, lkTableView, countsView, vLocView, rMeanView, rVarSumView,
             dabMeanView, rowSumView, covSumView, wStrataView,
         )
@@ -2004,7 +2223,7 @@ def scoreCenteredGls(
             else np.inf
         )
 
-    needStratumIdx = (scoreModeCode == _SCORE_MODE_STUDENT_T_PROBIT) or returnAux
+    needStratumIdx = (statModeCode == _SCORE_MODE_STUDENT_T_PROBIT) or returnAux
     if needStratumIdx:
         stratumIdxVec = np.empty(n, dtype=np.int32)
         stratumIdxView = stratumIdxVec
@@ -2023,7 +2242,7 @@ def scoreCenteredGls(
     with nogil:
         _fusedGlsScorePassC(
             zView, activeIdxView, innerView, centersView, smLogVView,
-            invGView, invGLevView, wActView, wStrataView, useShotNoise, alphaHat,
+            invGView, invGLevView, wActView, wStrataView, useShotNoiseFlag, alphaHat,
             baseView, sMultView, lkTableView, vLocView, stratumIdxPtr, meanView, seView,
             1 if hasPostFloor else 0, effFloor, meanPostView,
             1 if returnAux else 0, sigmaLocView,
@@ -2039,17 +2258,38 @@ def scoreCenteredGls(
             stratumIdxPtr,
             stratumDfView,
             tauBgSq,
-            minEff,
-            scoreModeCode,
-            scoresView,
+            statMinEff,
+            statModeCode,
+            statScoresView,
         )
+        if scoreModeCode == _SCORE_MODE_GLS_COMPOSITE:
+            _applyGlsCompositeScoreC(
+                meanPostView,
+                seView,
+                rawMaskPtr,
+                compC1,
+                compC2,
+                compC3,
+                compTau,
+                scoresView,
+            )
+        elif scoreModeCode == _SCORE_MODE_PROBABILITY:
+            _applyGlsProbabilityScoreC(
+                meanPostView,
+                seView,
+                stratumIdxPtr,
+                stratumDfView,
+                tauBgSq,
+                probThresh,
+                scoresView,
+            )
 
     # step 5a: evaluate unfloored background per-replicate variance at x = 0
     bgVarActVec = np.empty(mAct, dtype=np.float64)
     cdef double[::1] bgVarActView = bgVarActVec
     cdef int bgLeftIdx = 0, bgRightIdx = 0
     cdef double bgFrac = 0.0, bgLogV, bgVVal, bgTVal, bgVFloor
-    bgVFloor = 1.0e-8 if (useShotNoise != 0 and alphaHat > 0.0) else 1.0e-5
+    bgVFloor = 1.0e-8 if (useShotNoiseFlag != 0 and alphaHat > 0.0) else 1.0e-5
     with nogil:
         _interpBracketC(centersView, k, 0.0, &bgLeftIdx, &bgRightIdx, &bgFrac)
         for a in range(mAct):
@@ -2057,15 +2297,15 @@ def scoreCenteredGls(
                 smLogVView[a, bgRightIdx] - smLogVView[a, bgLeftIdx]
             )
             bgVVal = exp(bgLogV)
-            if useShotNoise != 0 and alphaHat > 0.0:
+            if useShotNoiseFlag != 0 and alphaHat > 0.0:
                 bgTVal = tBarView[a, bgLeftIdx] + bgFrac * (
                     tBarView[a, bgRightIdx] - tBarView[a, bgLeftIdx]
                 )
                 bgVVal += alphaHat * bgTVal
             bgVarActView[a] = bgVVal if bgVVal > bgVFloor else bgVFloor
 
-    # step 5b: empirical background score lag-ACF on unfloored scores <= bgScoreCut
-    if hasPostFloor:
+    # step 5b: empirical background score lag-ACF on unfloored calibrated Z-scores <= bgScoreCut
+    if acRecompute:
         acScoreSubVec = np.empty(acCutIdxVec.shape[0], dtype=np.float64)
         acScoreSubView = acScoreSubVec
         with nogil:
@@ -2076,25 +2316,25 @@ def scoreCenteredGls(
                 stratumIdxPtr,
                 stratumDfView,
                 tauBgSq,
-                minEff,
-                scoreModeCode,
+                acMinEff,
+                statModeCode,
                 acScoreSubView,
             )
         bgScoreCut = _estimateBgScoreCut(acScoreSubVec)
     else:
-        bgScoreCut = _estimateBgScoreCut(scoresVec[acCutIdxVec])
+        bgScoreCut = _estimateBgScoreCut(statScoresVec[acCutIdxVec])
     with nogil:
         _bgScoreAutocorrC(
             maskPtr,
             meanView,
-            scoresView,
+            statScoresView,
             seView,
             stratumIdxPtr,
             stratumDfView,
             tauBgSq,
-            minEff,
-            scoreModeCode,
-            1 if hasPostFloor else 0,
+            acMinEff,
+            statModeCode,
+            1 if acRecompute else 0,
             bgScoreCut,
             dMax,
             acMaxPairs,
@@ -2124,11 +2364,14 @@ def scoreCenteredGls(
         "stratumDf": stratumDfVec,
         "bgSharedVar": float(tauBgSq),
         "scoreMode": scoreModeName,
+        "useShotNoise": bool(useShotNoiseFlag != 0),
         "dead_replicates": deadMaskArr,
         "bgReplicateVarVec": bgVarFullVec,
         "bgScoreAutocorrVec": bgAutocorrVec,
         "bgScoreAnchorCount": int(bgAnchorCount),
     }
+    if isNonZMode:
+        outDict["statScores"] = statScoresVec
     if returnCurveDetails:
         outDict["smLogVMat"] = smLogVMat
         outDict["centersVec"] = centersVec

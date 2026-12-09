@@ -38,7 +38,11 @@ from .constants import (
     _DEFAULT_MIN_LOG_LIK_GAIN,
     _DEFAULT_PROBE_MAX_SUBSAMPLE,
     _DEFAULT_SCALE_MULTIPLIER,
+    _DEFAULT_SCORE_COMPOSITE_THRESHOLD,
+    _DEFAULT_SCORE_COMPOSITE_WEIGHTS,
     _DEFAULT_SCORE_MODE,
+    _DEFAULT_SCORE_PROB_THRESHOLD,
+    _DEFAULT_SCORE_SHOT_NOISE,
     _DEFAULT_SPATIAL_BLOCKS,
     _DEFAULT_TILE_BP,
     _FALLBACK_LENGTH_SCALE_BP,
@@ -199,6 +203,10 @@ def _score_centered_wls_matrix(
     baselinesMat: np.ndarray | None = None,
     effFloor: float = 0.0,
     applyPostFloor: bool = False,
+    useShotNoise: bool = _DEFAULT_SCORE_SHOT_NOISE,
+    compositeWeights: Sequence[float] = _DEFAULT_SCORE_COMPOSITE_WEIGHTS,
+    compositeThreshold: float = _DEFAULT_SCORE_COMPOSITE_THRESHOLD,
+    probThreshold: float = _DEFAULT_SCORE_PROB_THRESHOLD,
     returnCurveDetails: bool = False,
     returnAux: bool = False,
 ) -> tuple[np.ndarray, Dict[str, Any]]:
@@ -210,6 +218,18 @@ def _score_centered_wls_matrix(
     )
     min_effect_val = float(0.0 if min_effect is None else max(min_effect, 0.0))
     scoreModeVal = str(checkChoice(scoreMode, "scoreMode", _VALID_SCORE_MODES))
+    useShotNoiseVal = checkBool(useShotNoise, "useShotNoise")
+    compWeightsArr = check1dArray(
+        compositeWeights,
+        "compositeWeights",
+        dtype=np.float64,
+        expectedLen=3,
+        requireFinite=True,
+    )
+    if np.any(compWeightsArr < 0.0):
+        raise ValueError("`compositeWeights` entries must be non-negative")
+    compThreshVal = checkFloat(compositeThreshold, "compositeThreshold", minVal=0.0)
+    probThreshVal = checkFloat(probThreshold, "probThreshold", minVal=0.0)
 
     # single-group (X = 1) quasi-REML + intensity-stratified + disjoint-pair GLS in Cython
     core = _gls.scoreCenteredGls(
@@ -224,6 +244,10 @@ def _score_centered_wls_matrix(
         baselinesMat=baselinesMat,
         effFloor=float(effFloor),
         applyPostFloor=bool(applyPostFloor),
+        useShotNoise=useShotNoiseVal,
+        compositeWeights=compWeightsArr,
+        compositeThreshold=compThreshVal,
+        probThreshold=probThreshVal,
         returnCurveDetails=bool(returnCurveDetails),
         returnAux=bool(returnAux),
     )
@@ -242,6 +266,7 @@ def _score_centered_wls_matrix(
         "standard_error": se,
         "min_effect": min_effect_val,
         "scoreMode": scoreModeVal,
+        "useShotNoise": bool(core["useShotNoise"]),
         "bgSharedVar": bgSharedVar,
         "stratumDf": stratumDfVec,
         "sample_scales": np.asarray(core["sample_scales"], dtype=np.float64),
@@ -252,6 +277,10 @@ def _score_centered_wls_matrix(
         "bgScoreAutocorrVec": bgScoreAutocorrVec,
         "bgScoreAnchorCount": bgScoreAnchorCount,
     }
+    if "statScores" in core:
+        statScores = np.asarray(core["statScores"], dtype=np.float64)
+        checkArrayFinite(statScores, "statScores")
+        details["statScores"] = statScores
     if returnCurveDetails:
         for key in (
             "smLogVMat",
@@ -295,6 +324,10 @@ def score_loci_wls(
     baselineFloor: float | None = None,
     scoreMode: str = _DEFAULT_SCORE_MODE,
     sampleMultipliers: np.ndarray | Sequence[float] | None = None,
+    useShotNoise: bool = _DEFAULT_SCORE_SHOT_NOISE,
+    compositeWeights: Sequence[float] = _DEFAULT_SCORE_COMPOSITE_WEIGHTS,
+    compositeThreshold: float = _DEFAULT_SCORE_COMPOSITE_THRESHOLD,
+    probThreshold: float = _DEFAULT_SCORE_PROB_THRESHOLD,
     returnCurveDetails: bool = False,
     returnAux: bool = False,
 ) -> np.ndarray | Tuple[np.ndarray, Dict[str, Any]]:
@@ -302,9 +335,11 @@ def score_loci_wls(
 
     1. Transforms non-negative raw tracks via ``log2(x + 1)`` when ``applyLog2p1=True``.
     2. Subtracts rolling-median baselines without pre-clamping so nuisance estimation
-       and ``bgSharedVar`` run strictly unfloored.
+       and ``bgSharedVar`` run strictly unfloored (with optional shot-noise floor when
+       ``useShotNoise=True``).
     3. Forwards ``baselines`` and ``effFloor`` so ``scoreCenteredGls`` applies the
-       post-GLS ``wmean_max`` offset onto ``mean`` and ``scores`` when requested.
+       post-GLS ``wmean_max`` offset onto ``mean`` and emits locus scores under
+       ``scoreMode`` (``studentTProbit``, ``wald``, ``glsComposite``, or ``probability``).
     """
     matrix = check2dMatrix(
         chrom_matrix,
@@ -315,7 +350,19 @@ def score_loci_wls(
     )
     intervalBPVal = checkInt(interval_bp, "interval_bp", minVal=1)
     applyLog2p1Val = checkBool(applyLog2p1, "applyLog2p1")
+    useShotNoiseVal = checkBool(useShotNoise, "useShotNoise")
     scoreModeVal = str(checkChoice(scoreMode, "scoreMode", _VALID_SCORE_MODES))
+    compWeightsArr = check1dArray(
+        compositeWeights,
+        "compositeWeights",
+        dtype=np.float64,
+        expectedLen=3,
+        requireFinite=True,
+    )
+    if np.any(compWeightsArr < 0.0):
+        raise ValueError("`compositeWeights` entries must be non-negative")
+    compThreshVal = checkFloat(compositeThreshold, "compositeThreshold", minVal=0.0)
+    probThreshVal = checkFloat(probThreshold, "probThreshold", minVal=0.0)
     baselineFloorVal: float | None = None
     if baselineFloor is not None:
         baselineFloorVal = checkFloat(
@@ -324,7 +371,7 @@ def score_loci_wls(
             minVal=0.0 if applyLog2p1Val else None,
         )
     multVec: np.ndarray | None = None
-    if applyLog2p1Val and sampleMultipliers is not None:
+    if useShotNoiseVal and applyLog2p1Val and sampleMultipliers is not None:
         multVec = check1dArray(
             sampleMultipliers,
             "sampleMultipliers",
@@ -407,6 +454,10 @@ def score_loci_wls(
         baselinesMat=baselinesArg,
         effFloor=effFloorVal,
         applyPostFloor=(baselineFloorVal is not None),
+        useShotNoise=useShotNoiseVal,
+        compositeWeights=compWeightsArr,
+        compositeThreshold=compThreshVal,
+        probThreshold=probThreshVal,
         returnCurveDetails=returnCurveDetails,
         returnAux=returnAux,
     )
@@ -422,6 +473,7 @@ def score_loci_wls(
         "centeringWindowBins": int(window_bins),
         "baselineFloor": baselineFloorVal,
         "scoreMode": scoreModeVal,
+        "useShotNoise": bool(core_details["useShotNoise"]),
         "bgSharedVar": float(core_details["bgSharedVar"]),
         "stratumDf": np.asarray(core_details["stratumDf"], dtype=np.float64),
         "mean": np.asarray(core_details["mean"], dtype=np.float64),
@@ -443,6 +495,8 @@ def score_loci_wls(
         "bgScoreAnchorCount": int(core_details["bgScoreAnchorCount"]),
         "centered_matrix": centered,
     }
+    if "statScores" in core_details:
+        details["statScores"] = np.asarray(core_details["statScores"], dtype=np.float64)
     if returnCurveDetails:
         for key in (
             "smLogVMat",
@@ -1460,6 +1514,7 @@ def summarizeCalibrationBlock(
     scoreMode: str = _DEFAULT_SCORE_MODE,
     baselineFloor: float | None = None,
     sampleMultipliers: np.ndarray | Sequence[float] | None = None,
+    useShotNoise: bool = _DEFAULT_SCORE_SHOT_NOISE,
 ) -> dict[str, Any]:
     """Run the GLS and null-scale estimator on the edge-free interior of a 4w calibration block."""
     arrMat = check2dMatrix(
@@ -1525,6 +1580,7 @@ def summarizeCalibrationBlock(
         baselineFloor=baselineFloorVal,
         scoreMode=scoreMode,
         sampleMultipliers=sampleMultipliers if applyLog2p1Val else None,
+        useShotNoise=useShotNoise,
     )
     summary = _summarizeNullScaleCore(
         arrMat,

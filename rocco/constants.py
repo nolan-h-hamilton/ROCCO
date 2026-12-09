@@ -37,7 +37,15 @@ _DEFAULT_GAMMA: float = 1.0
 _GAMMA_REFERENCE_BIN_BP: int = 100
 _DEFAULT_SCALE_MULTIPLIER: float = 10.0
 _DEFAULT_SCORE_MODE: str = "studentTProbit"
-_VALID_SCORE_MODES: frozenset[str] = frozenset({"wald", "studentTProbit"})
+_VALID_SCORE_MODES: frozenset[str] = frozenset(
+    {"wald", "studentTProbit", "glsComposite", "probability"}
+)
+_DEFAULT_SCORE_SHOT_NOISE: bool = True
+_DEFAULT_SCORE_COMPOSITE_WEIGHTS: tuple[float, float, float] = (1.0, 1.0, 1.0)
+_DEFAULT_SCORE_COMPOSITE_THRESHOLD: float = 0.0
+_DEFAULT_SCORE_PROB_THRESHOLD: float = 0.5
+_PROB_DP_EXCESS_REF: float = 2.0
+_COMPOSITE_DP_GAMMA_SCALE: float = 0.33
 _DEFAULT_TILE_BP: int = 5000
 _DEFAULT_MIN_BUDGET: float = 0.0025
 _DEFAULT_MAX_BUDGET: float = 0.25

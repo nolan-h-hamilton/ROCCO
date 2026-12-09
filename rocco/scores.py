@@ -31,7 +31,11 @@ from .config import _VALID_SOURCE_KINDS, _defaultSampleName, _detectSourceKind
 from .constants import (
     _DEFAULT_PRIOR_BLOCK_COUNT,
     _DEFAULT_SCALE_MULTIPLIER,
+    _DEFAULT_SCORE_COMPOSITE_THRESHOLD,
+    _DEFAULT_SCORE_COMPOSITE_WEIGHTS,
     _DEFAULT_SCORE_MODE,
+    _DEFAULT_SCORE_PROB_THRESHOLD,
+    _DEFAULT_SCORE_SHOT_NOISE,
     _FALLBACK_WORKING_SPAN_BP,
     _LONG_ZERO_WINDOW_BP,
     _VALID_SCORE_MODES,
@@ -462,6 +466,21 @@ def score_peaks_from_gls(
             dtype=np.float64,
             expectedLen=nBins,
         )
+        statScoresVec = _loadGlsTrackArray(track, "statScores", "statScoresSpoolPath")
+        if statScoresVec is not None:
+            statScoresVec = check1dArray(
+                statScoresVec,
+                f"statScores[{chrom}]",
+                dtype=np.float64,
+                expectedLen=nBins,
+            )
+        # use calibrated Z-scores for HAC p-values and tie-free probability summits
+        zScoresVec = statScoresVec if statScoresVec is not None else scoresVec
+        summitSourceVec = (
+            statScoresVec
+            if (statScoresVec is not None and str(track.get("scoreMode", "")) == "probability")
+            else scoresVec
+        )
         effectMeanVec = _loadGlsTrackArray(track, "effectMean", "effectMeanSpoolPath")
         if effectMeanVec is not None:
             effectMeanVec = check1dArray(
@@ -526,6 +545,8 @@ def score_peaks_from_gls(
             "nBins": nBins,
             "effectMeanVec": effectMeanVec,
             "scoresVec": scoresVec,
+            "zScoresVec": zScoresVec,
+            "summitSourceVec": summitSourceVec,
             "validMaskVec": validMaskVec,
             "taperRhoVec": taperRhoVec,
             "sumTaperRho": sumTaperRho,
@@ -573,7 +594,7 @@ def score_peaks_from_gls(
 
         localMaskVec = meta["validMaskVec"][i0:i1]
         hasMappable = bool(np.any(localMaskVec))
-        localScoresVec = meta["scoresVec"][i0:i1]
+        localScoresVec = meta["zScoresVec"][i0:i1]
         selScoresVec = localScoresVec[localMaskVec] if hasMappable else localScoresVec
         finiteScoresVec = selScoresVec[np.isfinite(selScoresVec)]
         if finiteScoresVec.size > 0:
@@ -627,10 +648,11 @@ def score_peaks_from_gls(
                     np.clip(resolvedOffsets[peakName], 0, max(width - 1, 0))
                 )
             else:
+                localSummitVec = meta["summitSourceVec"][i0:i1]
                 summitScoresVec = (
-                    np.where(localMaskVec, localScoresVec, np.nan)
+                    np.where(localMaskVec, localSummitVec, np.nan)
                     if hasMappable
-                    else localScoresVec
+                    else localSummitVec
                 )
                 if np.any(np.isfinite(summitScoresVec)):
                     localIdx = int(np.nanargmax(summitScoresVec))
@@ -693,6 +715,10 @@ def score_peaks(
     scoreMode: str = _DEFAULT_SCORE_MODE,
     priorDf: float = 10.0,
     minEffect: float | None = None,
+    useShotNoise: bool = _DEFAULT_SCORE_SHOT_NOISE,
+    compositeWeights: Sequence[float] = _DEFAULT_SCORE_COMPOSITE_WEIGHTS,
+    compositeThreshold: float = _DEFAULT_SCORE_COMPOSITE_THRESHOLD,
+    probThreshold: float = _DEFAULT_SCORE_PROB_THRESHOLD,
     lengthScaleBP: int | None = None,
     scaleMultiplier: float = _DEFAULT_SCALE_MULTIPLIER,
     baselineWindowBP: int | None = None,
@@ -715,6 +741,18 @@ def score_peaks(
     minEffectVal = (
         None if minEffect is None else checkFloat(minEffect, "minEffect", minVal=0.0)
     )
+    useShotNoiseVal = checkBool(useShotNoise, "useShotNoise")
+    compWeightsArr = check1dArray(
+        compositeWeights,
+        "compositeWeights",
+        dtype=np.float64,
+        expectedLen=3,
+        requireFinite=True,
+    )
+    if np.any(compWeightsArr < 0.0):
+        raise ValueError("`compositeWeights` entries must be non-negative")
+    compThreshVal = checkFloat(compositeThreshold, "compositeThreshold", minVal=0.0)
+    probThreshVal = checkFloat(probThreshold, "probThreshold", minVal=0.0)
     scaleFactorVal = checkFloat(scaleFactor, "scaleFactor", minVal=0.0, minStrict=True)
     fixControlVal = checkBool(fixControl, "fixControl")
     pseudocountVal = checkFloat(pseudocount, "pseudocount", minVal=0.0, minStrict=True)
@@ -1057,8 +1095,12 @@ def score_peaks(
                 sampleMultipliers=(
                     track.get("sampleMultipliers") if applyLog2p1Val else None
                 ),
+                useShotNoise=useShotNoiseVal,
+                compositeWeights=compWeightsArr,
+                compositeThreshold=compThreshVal,
+                probThreshold=probThreshVal,
             )
-            glsTracks[chrom] = {
+            glsEntry: dict[str, Any] = {
                 "intervals": chromIntervals,
                 "binSizeBP": intervalBP,
                 "endBP": endBP,
@@ -1073,6 +1115,11 @@ def score_peaks(
                 ),
                 "bgScoreAnchorCount": int(scoreDetails["bgScoreAnchorCount"]),
             }
+            if "statScores" in scoreDetails:
+                glsEntry["statScores"] = np.asarray(
+                    scoreDetails["statScores"], dtype=np.float32
+                )
+            glsTracks[chrom] = glsEntry
 
     if not glsTracks:
         raise ValueError("No chromosome tracks contained data for standalone peak scoring")

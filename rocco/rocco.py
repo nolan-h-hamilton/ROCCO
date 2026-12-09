@@ -43,15 +43,18 @@ from rocco.config import (
     resolveConfig,
 )
 from rocco.constants import (
+    _COMPOSITE_DP_GAMMA_SCALE,
     _DEFAULT_BUDGET_SUBSAMPLE,
     _DEFAULT_MAX_BUDGET,
     _DEFAULT_MIN_BUDGET,
     _DEFAULT_PRIOR_BLOCK_COUNT,
     _DEFAULT_PROBE_MAX_SUBSAMPLE,
+    _DEFAULT_SCORE_COMPOSITE_WEIGHTS,
     _DEFAULT_SPATIAL_BLOCKS,
     _FALLBACK_LENGTH_SCALE_BP,
     _FALLBACK_WORKING_SPAN_BP,
     _LONG_ZERO_WINDOW_BP,
+    _PROB_DP_EXCESS_REF,
     _SENSITIVITY_GAMMA_FACTORS,
     _SHARED_BG_DOMINANCE_ICC,
     _UNMAPPABLE_SCORE_FLOOR,
@@ -413,6 +416,103 @@ def _effectiveSolveBudget(
     return _budget_value(chromBudget)
 
 
+def _solveChromWithMode(
+    solveScores: np.ndarray,
+    chromData: Mapping[str, Any],
+    *,
+    budget: float | None,
+    gamma: float,
+    selectionPenalty: float | None,
+) -> tuple[np.ndarray, float, dict[str, Any]]:
+    """Solve one chromosome DP, matching transition scale and guards to ``scoreMode``.
+
+    1. For unit-calibrated Z-score modes (``studentTProbit``, ``wald``), delegates
+       directly to ``solve_chrom_exact`` with unchanged parameters.
+    2. For ``probability`` scores in ``[0, 1]``, guards ceiling saturation under
+       budget quantiles and scales ``gamma`` analytically by ``(1 - lambda) / 2``.
+    3. For ``glsComposite`` scores on the ``log2`` scale, guards zero-gap bridging
+       and scales ``gamma`` structurally by ``0.33 * max(c1, c3)``.
+    """
+    scoreMode = str(chromData.get("scoreMode", "studentTProbit"))
+    if scoreMode not in ("probability", "glsComposite") or solveScores.size == 0:
+        return solve_chrom_exact(
+            solveScores,
+            budget=budget,
+            gamma=gamma,
+            selection_penalty=selectionPenalty,
+            return_details=True,
+        )
+
+    budgetVal: float | None = None
+    targetCount: int | None = None
+    if selectionPenalty is not None:
+        lam = float(selectionPenalty)
+        budgetModeLabel = "manual_selection_penalty"
+    elif budget is not None:
+        budgetVal = checkUnitInterval(
+            float(budget),
+            "budget",
+            includeZero=True,
+            includeOne=True,
+        )
+        targetCount = int(np.floor(solveScores.size * budgetVal))
+        budgetModeLabel = "soft_selection_penalty"
+        if budgetVal <= 0.0:
+            lam = 1.0 + 1.0e-6 if scoreMode == "probability" else float(np.max(solveScores)) + 1.0
+        elif budgetVal >= 1.0:
+            lam = 0.0
+        else:
+            qVal = float(np.clip(1.0 - budgetVal, 0.0, 1.0))
+            lam = float(max(0.0, np.quantile(solveScores, qVal)))
+            if scoreMode == "probability" and lam >= 1.0 - 1.0e-6:
+                # cap saturated [0, 1] ceiling quantiles so peaks retain positive headroom
+                lam = 0.95
+            elif scoreMode == "glsComposite" and lam <= 0.0:
+                # enforce a small positive penalty so zero-floored gaps are not bridged
+                mMask = chromData.get("mappableMask")
+                posMask = (
+                    (solveScores > 0.0) & np.asarray(mMask, dtype=bool)
+                    if mMask is not None
+                    else (solveScores > 0.0)
+                )
+                posVals = solveScores[posMask]
+                lam = (
+                    0.5 * float(np.quantile(posVals, 0.05))
+                    if posVals.size > 0
+                    else 1.0e-6
+                )
+    else:
+        lam = 0.0
+        budgetModeLabel = "unpenalized"
+
+    if scoreMode == "probability":
+        headroom = max(1.0 - lam, 1.0e-6)
+        effGamma = float(gamma) * (headroom / _PROB_DP_EXCESS_REF)
+    else:
+        compWeights = chromData.get(
+            "scoreCompositeWeights",
+            _DEFAULT_SCORE_COMPOSITE_WEIGHTS,
+        )
+        cScale = max(float(compWeights[0]), float(compWeights[2]))
+        if cScale <= 0.0:
+            cScale = 1.0
+        effGamma = float(gamma) * _COMPOSITE_DP_GAMMA_SCALE * cScale
+
+    sol, obj, meta = solve_chrom_exact(
+        solveScores,
+        budget=None,
+        gamma=effGamma,
+        selection_penalty=lam,
+        return_details=True,
+    )
+    meta["budget_mode"] = budgetModeLabel
+    meta["effective_gamma"] = float(effGamma)
+    if budgetVal is not None and selectionPenalty is None:
+        meta["budget"] = float(budgetVal)
+        meta["budget_target_count"] = int(targetCount or 0)
+    return sol, float(obj), meta
+
+
 def _solve_cached_chromosome(chrom_: str) -> tuple[str, float, dict, np.ndarray, str]:
     state = _CHROM_SOLVE_PROCESS_STATE
     if state is None:
@@ -439,12 +539,12 @@ def _solve_cached_chromosome(chrom_: str) -> tuple[str, float, dict, np.ndarray,
             includeZero=True,
             includeOne=True,
         )
-    chrom_sol, chrom_obj, chrom_meta = solve_chrom_exact(
+    chrom_sol, chrom_obj, chrom_meta = _solveChromWithMode(
         solve_scores,
+        chrom_data,
         budget=chrom_budget_val,
         gamma=chrom_gamma,
-        selection_penalty=state["selection_penalty"],
-        return_details=True,
+        selectionPenalty=state["selection_penalty"],
     )
     chrom_outfile = chrom_solution_to_bed(
         chrom_,
@@ -582,6 +682,7 @@ def _build_chrom_cache(
                         if blockControlsApplied
                         else calBlock.get("sampleMultipliers")
                     ),
+                    useShotNoise=peakCfg.scoreShotNoise,
                 )
 
             if cachedBlocks:
@@ -710,6 +811,10 @@ def _build_chrom_cache(
                 sampleMultipliers=(
                     track.get("sampleMultipliers") if applyLog2p1 else None
                 ),
+                useShotNoise=peakCfg.scoreShotNoise,
+                compositeWeights=peakCfg.scoreCompositeWeights,
+                compositeThreshold=peakCfg.scoreCompositeThreshold,
+                probThreshold=peakCfg.scoreProbThreshold,
             )
             checkArrayFinite(chromScores, f"{chrom}.scores")
             scoreDetails.pop("centered_matrix", None)
@@ -757,6 +862,10 @@ def _build_chrom_cache(
                 ),
                 "scoringMethod": "GLS",
                 "scoreMode": str(peakCfg.scoreMode),
+                "scoreShotNoise": bool(peakCfg.scoreShotNoise),
+                "scoreCompositeWeights": tuple(peakCfg.scoreCompositeWeights),
+                "scoreCompositeThreshold": float(peakCfg.scoreCompositeThreshold),
+                "scoreProbThreshold": float(peakCfg.scoreProbThreshold),
                 "bgSharedVar": float(scoreDetails["bgSharedVar"]),
                 "bgScoreAutocorrVec": np.asarray(
                     scoreDetails["bgScoreAutocorrVec"], dtype=np.float64
@@ -810,14 +919,29 @@ def _build_chrom_cache(
                     scoreDetails.get("mean", chromScores),
                     dtype=np.float32,
                 )
+                statScoresRaw = scoreDetails.get("statScores")
                 if lowMemory and prefixSpoolDir is not None:
                     meanPath = os.path.join(
                         prefixSpoolDir, f"effect_mean_{chromIndex}.npy"
                     )
                     np.save(meanPath, effectMeanVec, allow_pickle=False)
                     cacheEntry["effectMeanSpoolPath"] = meanPath
+                    if statScoresRaw is not None:
+                        statPath = os.path.join(
+                            prefixSpoolDir, f"stat_scores_{chromIndex}.npy"
+                        )
+                        np.save(
+                            statPath,
+                            np.asarray(statScoresRaw, dtype=np.float32),
+                            allow_pickle=False,
+                        )
+                        cacheEntry["statScoresSpoolPath"] = statPath
                 else:
                     cacheEntry["effectMean"] = effectMeanVec
+                    if statScoresRaw is not None:
+                        cacheEntry["statScores"] = np.asarray(
+                            statScoresRaw, dtype=np.float32
+                        )
 
             chrom_cache[chrom] = cacheEntry
             if logger.isEnabledFor(logging.DEBUG):
@@ -905,6 +1029,10 @@ def _extractPeakConfig(configOrPeak: RoccoConfig | PeakConfig | Mapping[str, Any
         "scaleChromBudgets": cfg.scaleChromBudgets,
         "gamma": cfg.gamma,
         "scoreMode": cfg.scoreMode,
+        "scoreShotNoise": cfg.scoreShotNoise,
+        "scoreCompositeWeights": cfg.scoreCompositeWeights,
+        "scoreCompositeThreshold": cfg.scoreCompositeThreshold,
+        "scoreProbThreshold": cfg.scoreProbThreshold,
         "selectionPenalty": cfg.selectionPenalty,
         "minLengthBP": cfg.minLengthBP,
         "broadMaxGapBP": cfg.broadMaxGapBP,
@@ -1269,12 +1397,12 @@ def _build_broad_parent_records(
         # keep broad penalty no stricter than strong penalty even under programmatic negative inputs
         weakPenalty = 0.5 * strongPen if strongPen >= 0.0 else strongPen
         gapCutoff = 0.5 * weakPenalty if weakPenalty > 0.0 else 0.0
-        weak_solution, _, weak_meta = solve_chrom_exact(
+        weak_solution, _, weak_meta = _solveChromWithMode(
             weak_scores,
+            chrom_data,
             budget=None,
             gamma=float(chrom_data.get("dpGamma", chrom_data["gamma"])),
-            selection_penalty=weakPenalty,
-            return_details=True,
+            selectionPenalty=weakPenalty,
         )
         chrom_data["broadSolution"] = weak_solution.astype(np.uint8, copy=False)
         chrom_data["broadSolveMetadata"] = {
@@ -1722,12 +1850,12 @@ def _write_sensitivity_tsv(
         cached = solveCache.get(key)
         if cached is not None:
             return cached
-        solVec, _, _ = solve_chrom_exact(
+        solVec, _, _ = _solveChromWithMode(
             flooredScoresByChrom[chrom],
+            chrom_cache[chrom],
             budget=None if manualPen else float(budgetForDP or 0.0),
             gamma=float(gammaVal),
-            selection_penalty=peakCfg.selectionPenalty,
-            return_details=True,
+            selectionPenalty=peakCfg.selectionPenalty,
         )
         res = _summarizeSol(chrom, np.asarray(solVec, dtype=np.uint8) > 0)
         solveCache[key] = res

@@ -6919,3 +6919,463 @@ def test_config_collinear_budget_and_selection_penalty_warnings(caplog):
     assert "scaleChromBudgets" in warnText
 
 
+@pytest.mark.correctness
+def test_score_shot_noise_toggle_disables_shot_noise_and_matches_no_multipliers(tmp_path):
+    from rocco import _gls
+
+    rng = np.random.default_rng(20261221)
+    m, n = 4, 16_000
+    multVec = np.array([0.25, 0.5, 1.5, 4.0], dtype=np.float64)
+    # sparse Poisson counts scaled by unequal multipliers induce clear shot noise
+    lamBase = np.where(rng.random(n) < 0.20, 1.2, 0.08)
+    for pos in range(400, n - 400, 600):
+        lamBase[pos : pos + 12] += 12.0
+    rawMat = np.empty((m, n), dtype=np.float64)
+    for j in range(m):
+        rawMat[j] = rng.poisson(lamBase / multVec[j]).astype(np.float64) * multVec[j]
+
+    scOn, detOn = score_loci_wls(
+        rawMat,
+        interval_bp=50,
+        baseline_window_bp=15_000,
+        return_details=True,
+        applyLog2p1=True,
+        sampleMultipliers=multVec,
+        useShotNoise=True,
+        returnCurveDetails=True,
+    )
+    scOff, detOff = score_loci_wls(
+        rawMat,
+        interval_bp=50,
+        baseline_window_bp=15_000,
+        return_details=True,
+        applyLog2p1=True,
+        sampleMultipliers=multVec,
+        useShotNoise=False,
+        returnCurveDetails=True,
+    )
+    scNone, detNone = score_loci_wls(
+        rawMat,
+        interval_bp=50,
+        baseline_window_bp=15_000,
+        return_details=True,
+        applyLog2p1=True,
+        sampleMultipliers=None,
+        useShotNoise=True,
+        returnCurveDetails=True,
+    )
+
+    assert detOn["useShotNoise"] is True
+    assert float(detOn["alphaHat"]) > 0.0
+    assert detOff["useShotNoise"] is False
+    assert float(detOff["alphaHat"]) == 0.0
+    assert np.array_equal(scOff, scNone)
+    assert np.array_equal(detOff["mean"], detNone["mean"])
+    assert np.array_equal(detOff["standard_error"], detNone["standard_error"])
+    assert np.array_equal(detOff["smLogVMat"], detNone["smLogVMat"])
+    assert np.array_equal(detOff["gammaBioVec"], detNone["gammaBioVec"])
+    assert not np.allclose(scOn, scOff)
+
+    # verify scoreShotNoise=false wires through _build_chrom_cache and score_peaks
+    chromSizes = {"chr1": 120_000}
+    sizesPath = tmp_path / "chrom.sizes"
+    sizesPath.write_text("chr1\t120000\n", encoding="utf-8")
+    bamPaths: list[str] = []
+    for rep in range(3):
+        repRng = np.random.default_rng(202612210 + rep)
+        reads: list[tuple[int, bool, int, str | None]] = []
+        for pos in repRng.integers(0, 119_900, size=1500):
+            reads.append((int(pos), bool(repRng.integers(0, 2)), 60, None))
+        for pStart in range(10_000, 110_000, 15_000):
+            for _ in range(60):
+                reads.append((int(repRng.integers(pStart, pStart + 400)), False, 60, None))
+        bamPath = tmp_path / f"sn_rep{rep}.bam"
+        _write_single_end_bam(bamPath, chromSizes, {"chr1": reads})
+        bamPaths.append(str(bamPath))
+
+    cfgOff = resolveConfig(
+        applyConfigOverrides(
+            {
+                "genomeParams": {"chromSizesFile": str(sizesPath), "useBlacklist": False, "excludeForNorm": []},
+                "inputParams": {"bamFiles": bamPaths},
+                "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC", "threads": 1},
+                "peakParams": {"lengthScaleBP": 1000, "peakMode": "narrow"},
+                "outputParams": {"outputPrefix": str(tmp_path / "sn_off"), "writeSensitivity": False},
+            },
+            ["peakParams.scoreShotNoise=false"],
+        )
+    )
+    cacheOff, _ = ROCCO_IMPL._build_chrom_cache(cfgOff)
+    assert cacheOff["chr1"]["scoreShotNoise"] is False
+    peakBed = tmp_path / "sn_peaks.bed"
+    peakBed.write_text("chr1\t10000\t10400\tp1\nchr1\t25000\t25400\tp2\n", encoding="utf-8")
+    sigVec, _, pVec, qVec = score_peaks(
+        bamPaths,
+        peakBed,
+        outputFile=tmp_path / "sn_scored.narrowPeak",
+        chromSizesFile=sizesPath,
+        useBlacklist=False,
+        stepBP=100,
+        threads=1,
+        lengthScaleBP=1000,
+        useShotNoise=False,
+    )
+    assert np.all(np.isfinite(sigVec)) and np.all(sigVec > 0.0)
+    assert np.all(pVec < 1.0e-3) and np.all(qVec < 1.0e-3)
+    # direct Cython call with useShotNoise=False ignores sampleMultipliers cleanly
+    outDirect = _gls.scoreCenteredGls(
+        detOn["centered_matrix"],
+        sampleMultipliers=multVec,
+        useShotNoise=False,
+        returnCurveDetails=True,
+    )
+    assert outDirect["useShotNoise"] is False
+    assert float(outDirect["alphaHat"]) == 0.0
+
+
+@pytest.mark.correctness
+def test_gls_composite_score_formula_weights_threshold_mask_and_desert_cliff():
+    from rocco import _gls
+
+    rng = np.random.default_rng(20261222)
+    m, n = 4, 4000
+    rawMat = np.maximum(0.0, rng.normal(1.2, 0.35, size=(m, n)))
+    for pos in range(300, n - 300, 450):
+        rawMat[:, pos : pos + 10] += 8.0
+    validMask = np.ones(n, dtype=bool)
+    validMask[1200:1240] = False
+
+    weights = (1.5, 0.75, 1.25)
+    tau = 0.25
+    scComp, detComp = score_loci_wls(
+        rawMat,
+        interval_bp=50,
+        baseline_window_bp=15_000,
+        valid_mask=validMask,
+        baselineFloor=0.8,
+        return_details=True,
+        scoreMode="glsComposite",
+        compositeWeights=weights,
+        compositeThreshold=tau,
+    )
+    scProbit, _ = score_loci_wls(
+        rawMat,
+        interval_bp=50,
+        baseline_window_bp=15_000,
+        valid_mask=validMask,
+        baselineFloor=0.8,
+        return_details=True,
+        scoreMode="studentTProbit",
+    )
+
+    # verify exact formula against Eq 2 with g1=mean, g2=standard_error, rectified valid g3
+    g1 = detComp["mean"]
+    g2 = detComp["standard_error"]
+    ref = np.maximum(g1, 0.0)
+    adjValid = validMask[:-1] & validMask[1:]
+    dAdj = np.where(adjValid, np.abs(ref[1:] - ref[:-1]), 0.0)
+    dLeft = np.r_[0.0, dAdj]
+    dRight = np.r_[dAdj, 0.0]
+    g3 = np.where(validMask, np.maximum(dLeft, dRight) / (ref + 1.0), 0.0)
+    expected = np.where(g1 >= tau, np.maximum(0.0, weights[0] * g1 - weights[1] * g2 + weights[2] * g3), 0.0)
+    assert np.allclose(scComp, expected, rtol=1e-12, atol=1e-12)
+    assert np.all(scComp >= 0.0)
+    assert np.allclose(detComp["statScores"], scProbit, rtol=1e-12, atol=1e-12)
+
+    # raising compositeThreshold monotonically increases sparsity
+    scHighTau = score_loci_wls(
+        rawMat,
+        interval_bp=50,
+        baseline_window_bp=15_000,
+        valid_mask=validMask,
+        baselineFloor=0.8,
+        scoreMode="glsComposite",
+        compositeWeights=weights,
+        compositeThreshold=1.5,
+    )
+    assert int(np.count_nonzero(scHighTau > 0.0)) < int(np.count_nonzero(scComp > 0.0))
+    assert np.all(scHighTau[detComp["mean"] < 1.5] == 0.0)
+
+    # negative desert neighbors must not generate spurious boundary spikes in g3
+    zCliffMat = np.zeros((3, 600), dtype=np.float64)
+    zCliffMat[:, :300] = -3.0
+    zCliffMat[:, 300:] = 0.05 + rng.normal(0.0, 0.01, size=(3, 300))
+    outCliff = _gls.scoreCenteredGls(
+        zCliffMat,
+        scoreMode="glsComposite",
+        compositeWeights=(1.0, 0.0, 1.0),
+        compositeThreshold=0.0,
+    )
+    assert float(outCliff["scores"][300]) < 0.15
+
+    # single-replicate and single-locus tracks stay finite and follow the same formula
+    outSingle = _gls.scoreCenteredGls(
+        detComp["centered_matrix"][:1, :64].copy(),
+        scoreMode="glsComposite",
+    )
+    assert np.all(np.isfinite(outSingle["scores"])) and np.all(outSingle["scores"] >= 0.0)
+    outOneBin = _gls.scoreCenteredGls(
+        np.array([[1.2], [1.3], [1.1]], dtype=np.float64),
+        scoreMode="glsComposite",
+    )
+    assert outOneBin["scores"].shape == (1,) and np.all(np.isfinite(outOneBin["scores"]))
+
+    # invalid composite arguments raise ValueError
+    with pytest.raises(ValueError, match="compositeWeights"):
+        score_loci_wls(rawMat, interval_bp=50, scoreMode="glsComposite", compositeWeights=(1.0, 1.0))
+    with pytest.raises(ValueError, match="compositeWeights"):
+        score_loci_wls(rawMat, interval_bp=50, scoreMode="glsComposite", compositeWeights=(1.0, -0.5, 1.0))
+    with pytest.raises(ValueError, match="compositeThreshold"):
+        score_loci_wls(rawMat, interval_bp=50, scoreMode="glsComposite", compositeThreshold=-0.1)
+
+
+@pytest.mark.correctness
+def test_probability_score_exact_student_t_cdf_tails_thresholds_and_dp_guards():
+    from rocco import _gls
+
+    # verify exact Student-t CDF helper across finite df, Gaussian limit, and extreme tails
+    for nu in (2.5, 12.0, 1.0e5, 1.0e13, float("inf")):
+        for z in (-30.0, -5.0, -0.75, 0.0, 0.75, 5.0, 30.0):
+            got = _gls._evalStudentTCdf(z, nu)
+            ref = float(stats.norm.cdf(z)) if (not np.isfinite(nu) or nu >= 1.0e12) else float(stats.t.cdf(z, df=nu))
+            assert got == pytest.approx(ref, rel=1e-11, abs=1e-13)
+            probitVal = _gls._evalStudentTProbit(z, nu)
+            assert got == pytest.approx(float(stats.norm.cdf(probitVal)), rel=1e-10, abs=1e-12)
+
+    rng = np.random.default_rng(20261223)
+    m, n = 3, 6000
+    sharedBg = rng.normal(0.0, 0.20, size=n)
+    zMat = sharedBg[None, :] + rng.normal(0.0, 0.25, size=(m, n))
+    zMat[:, 1000:1040] += 2.2
+
+    outP0 = _gls.scoreCenteredGls(zMat, priorDf=6.0, scoreMode="probability", probThreshold=0.0, returnAux=True)
+    outP05 = _gls.scoreCenteredGls(zMat, priorDf=6.0, scoreMode="probability", probThreshold=0.5, returnAux=True)
+    outP15 = _gls.scoreCenteredGls(zMat, priorDf=6.0, scoreMode="probability", probThreshold=1.5, returnAux=True)
+    outProbit05 = _gls.scoreCenteredGls(zMat, priorDf=6.0, minEffect=0.5, scoreMode="studentTProbit")
+
+    assert np.all((outP05["scores"] >= 0.0) & (outP05["scores"] <= 1.0))
+    assert np.allclose(outP05["statScores"], outProbit05["scores"], rtol=1e-12, atol=1e-12)
+    assert np.allclose(outP05["scores"], stats.norm.cdf(outProbit05["scores"]), rtol=1e-10, atol=1e-12)
+    assert np.all(outP0["scores"] >= outP05["scores"] - 1e-15)
+    assert np.all(outP05["scores"] >= outP15["scores"] - 1e-15)
+
+    # single-replicate Gaussian limit matches normal CDF of standardized excess
+    out1 = _gls.scoreCenteredGls(zMat[:1, :1000].copy(), scoreMode="probability", probThreshold=0.5)
+    denom1 = np.sqrt(out1["standard_error"] ** 2 + float(out1["bgSharedVar"]))
+    assert np.allclose(out1["scores"], stats.norm.cdf((out1["mean"] - 0.5) / denom1), rtol=1e-12, atol=1e-12)
+
+    # ceiling-saturation guard recovers peaks even when saturated unit plateau exceeds budget
+    nSat = 20_000
+    satMat = np.maximum(0.0, rng.normal(1.0, 0.2, size=(10, nSat)))
+    truthMask = np.zeros(nSat, dtype=bool)
+    for k in range(100):
+        s = 200 + k * 190
+        truthMask[s : s + 10] = True
+        satMat[:, s : s + 10] += 12.0
+    pSat, _ = score_loci_wls(
+        satMat, interval_bp=50, baseline_window_bp=15_000, return_details=True,
+        scoreMode="probability", probThreshold=0.5,
+    )
+    assert float(np.mean(pSat >= 1.0 - 1e-12)) > 0.03
+    solSat, _, metaSat = ROCCO_IMPL._solveChromWithMode(
+        pSat,
+        {"scoreMode": "probability", "mappableMask": np.ones(nSat, dtype=bool)},
+        budget=0.03,
+        gamma=2.0,
+        selectionPenalty=None,
+    )
+    assert float(np.count_nonzero((solSat > 0) & truthMask) / np.count_nonzero(truthMask)) == 1.0
+    assert int(np.count_nonzero((solSat > 0) & (~truthMask))) == 0
+    assert metaSat["selection_penalty"] == pytest.approx(0.95)
+
+    # pure-null shared-background plus single-replicate spikes calls zero bins under Bayes penalty
+    nullBg = rng.normal(0.0, 0.35, size=15_000)
+    nullMat = np.maximum(0.0, 1.5 + nullBg[None, :] + rng.normal(0.0, 0.25, size=(3, 15_000)))
+    for k in range(25):
+        nullMat[0, 300 + k * 550 : 308 + k * 550] += 10.0
+    pNull, _ = score_loci_wls(
+        nullMat, interval_bp=50, baseline_window_bp=15_000, return_details=True,
+        scoreMode="probability", probThreshold=0.5,
+    )
+    solNull, _, _ = ROCCO_IMPL._solveChromWithMode(
+        pNull,
+        {"scoreMode": "probability", "mappableMask": np.ones(15_000, dtype=bool)},
+        budget=None,
+        gamma=2.0,
+        selectionPenalty=0.5,
+    )
+    assert int(np.count_nonzero(solNull)) == 0
+
+    # glsComposite zero-gap bridging guard avoids merging across 0 background when budget > frac(S > 0)
+    sparseS = np.zeros(2000, dtype=np.float64)
+    sparseS[200:215] = 2.5
+    sparseS[1400:1415] = 2.5
+    solComp, _, metaComp = ROCCO_IMPL._solveChromWithMode(
+        sparseS,
+        {"scoreMode": "glsComposite", "scoreCompositeWeights": (1.0, 1.0, 1.0), "mappableMask": np.ones(2000, dtype=bool)},
+        budget=0.05,
+        gamma=2.0,
+        selectionPenalty=None,
+    )
+    assert metaComp["selection_penalty"] > 0.0
+    assert int(np.count_nonzero(solComp[215:1400])) == 0
+    assert int(np.count_nonzero(solComp[200:215])) == 15
+    assert int(np.count_nonzero(solComp[1400:1415])) == 15
+
+    with pytest.raises(ValueError, match="probThreshold"):
+        score_loci_wls(nullMat, interval_bp=50, scoreMode="probability", probThreshold=-0.1)
+
+
+@pytest.mark.correctness
+def test_run_rocco_and_score_peaks_gls_composite_and_probability_modes(tmp_path):
+    chromSizes = {"chr1": 150_000}
+    sizesPath = tmp_path / "chrom.sizes"
+    sizesPath.write_text("chr1\t150000\n", encoding="utf-8")
+
+    bamPaths: list[str] = []
+    for rep in range(3):
+        repRng = np.random.default_rng(202612240 + rep)
+        reads: list[tuple[int, bool, int, str | None]] = []
+        for pos in repRng.integers(0, 149_900, size=2200):
+            reads.append((int(pos), bool(repRng.integers(0, 2)), 60, None))
+        for pStart in range(10_000, 140_000, 15_000):
+            for _ in range(70):
+                reads.append((int(repRng.integers(pStart, pStart + 500)), bool(repRng.integers(0, 2)), 60, None))
+            for _ in range(70):
+                reads.append((int(repRng.integers(pStart + 800, pStart + 1300)), bool(repRng.integers(0, 2)), 60, None))
+            for _ in range(45):
+                reads.append((int(repRng.integers(pStart, pStart + 1300)), bool(repRng.integers(0, 2)), 60, None))
+        bamPath = tmp_path / f"mode_rep{rep}.bam"
+        _write_single_end_bam(bamPath, chromSizes, {"chr1": reads})
+        bamPaths.append(str(bamPath))
+
+    baseCfg = {
+        "genomeParams": {"chromSizesFile": str(sizesPath), "useBlacklist": False, "excludeForNorm": []},
+        "inputParams": {"bamFiles": bamPaths},
+        "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC", "threads": 1},
+        "peakParams": {"lengthScaleBP": 1200, "peakMode": "both", "gamma": 1.0},
+        "outputParams": {"outputPrefix": str(tmp_path / "m_base"), "writeSensitivity": True},
+    }
+
+    cases = [
+        (
+            "glsComposite",
+            [
+                "peakParams.scoreMode=glsComposite",
+                "peakParams.scoreCompositeWeights=[1.0, 0.75, 1.0]",
+                "peakParams.scoreCompositeThreshold=0.1",
+            ],
+        ),
+        (
+            "prob_budget",
+            [
+                "peakParams.scoreMode=probability",
+                "peakParams.scoreProbThreshold=0.5",
+            ],
+        ),
+        (
+            "prob_pen",
+            [
+                "peakParams.scoreMode=probability",
+                "peakParams.scoreProbThreshold=0.5",
+                "peakParams.selectionPenalty=0.5",
+            ],
+        ),
+    ]
+    for tag, overrides in cases:
+        resMem = run_rocco(
+            resolveConfig(
+                applyConfigOverrides(
+                    baseCfg,
+                    [*overrides, f"outputParams.outputPrefix={tmp_path / f'run_{tag}_mem'}"],
+                )
+            )
+        )
+        resLow = run_rocco(
+            resolveConfig(
+                applyConfigOverrides(
+                    baseCfg,
+                    [
+                        *overrides,
+                        "countingParams.lowMemory=true",
+                        f"outputParams.outputPrefix={tmp_path / f'run_{tag}_low'}",
+                    ],
+                )
+            )
+        )
+        bedText = Path(resMem["outputFile"]).read_text(encoding="utf-8")
+        npText = Path(resMem["narrowPeakFile"]).read_text(encoding="utf-8")
+        gpText = Path(resMem["gappedPeakFile"]).read_text(encoding="utf-8")
+        assert bedText == Path(resLow["outputFile"]).read_text(encoding="utf-8")
+        assert npText == Path(resLow["narrowPeakFile"]).read_text(encoding="utf-8")
+        assert gpText == Path(resLow["gappedPeakFile"]).read_text(encoding="utf-8")
+        bedLines = [ln for ln in bedText.splitlines() if ln.strip()]
+        npLines = [ln for ln in npText.splitlines() if ln.strip()]
+        gpLines = [ln for ln in gpText.splitlines() if ln.strip()]
+        assert len(bedLines) >= 8
+        assert len(npLines) >= 8
+        assert len(gpLines) >= 1
+        # verify narrowPeak p-values use calibrated Z-scores (planted peaks are strongly significant)
+        negLog10Ps = [float(ln.split("\t")[7]) for ln in npLines]
+        assert float(np.median(negLog10Ps)) > 3.0
+        for row in gpLines:
+            _assertValidBed12GappedPeakRow(row.split("\t"))
+        sensLines = Path(resMem["sensitivityFile"]).read_text(encoding="utf-8").splitlines()
+        hdr = sensLines[0].split("\t")
+        defIdx, jacIdx = hdr.index("isDefault"), hdr.index("jaccardVsDefault")
+        defRows = [ln.split("\t") for ln in sensLines[1:] if ln.strip() and ln.split("\t")[defIdx] == "true"]
+        assert len(defRows) >= 1
+        assert all(float(r[jacIdx]) == pytest.approx(1.0, abs=1e-9) for r in defRows)
+
+    # verify standalone score_peaks supports glsComposite and probability with calibrated p-values
+    peakBed = tmp_path / "planted.bed"
+    peakBed.write_text(
+        "\n".join(f"chr1\t{p}\t{p + 500}\tp{idx}" for idx, p in enumerate(range(10_000, 140_000, 15_000))) + "\n",
+        encoding="utf-8",
+    )
+    for mode, kw in (
+        ("glsComposite", {"compositeWeights": (1.0, 1.0, 1.0), "compositeThreshold": 0.0}),
+        ("probability", {"probThreshold": 0.5}),
+    ):
+        sigVec, _, pVec, qVec = score_peaks(
+            bamPaths,
+            peakBed,
+            outputFile=tmp_path / f"standalone_{mode}.narrowPeak",
+            chromSizesFile=sizesPath,
+            useBlacklist=False,
+            stepBP=100,
+            threads=1,
+            lengthScaleBP=1200,
+            scoreMode=mode,
+            **kw,
+        )
+        assert np.all(sigVec > 0.5)
+        assert np.all(pVec < 1.0e-3)
+        assert np.all(qVec < 1.0e-3)
+
+
+def test_config_score_mode_option_mismatch_warnings_and_validation(caplog):
+    base = {
+        "genomeParams": {"name": "hg38", "useBlacklist": False},
+        "inputParams": {"bamFiles": ["a.bam", "b.bam", "c.bam"]},
+    }
+    with caplog.at_level("WARNING", logger="rocco.config"):
+        ROCCO_CONFIG.resolveConfig({**base, "peakParams": {"scoreMode": "studentTProbit", "scoreProbThreshold": 0.75}})
+        ROCCO_CONFIG.resolveConfig({**base, "peakParams": {"scoreMode": "probability", "scoreCompositeWeights": [1.0, 0.5, 1.0]}})
+        ROCCO_CONFIG.resolveConfig({**base, "peakParams": {"scoreMode": "probability", "scoreMinEffect": 0.5, "peakMode": "narrow"}})
+    warnText = " ".join(rec.getMessage() for rec in caplog.records)
+    assert "scoreProbThreshold" in warnText
+    assert "scoreCompositeWeights" in warnText
+    assert "scoreMinEffect" in warnText
+
+    with pytest.raises(ValueError, match="scoreCompositeWeights"):
+        ROCCO_CONFIG.resolveConfig({**base, "peakParams": {"scoreMode": "glsComposite", "scoreCompositeWeights": [1.0, 1.0]}})
+    with pytest.raises(ValueError, match="scoreCompositeWeights"):
+        ROCCO_CONFIG.resolveConfig({**base, "peakParams": {"scoreMode": "glsComposite", "scoreCompositeWeights": [1.0, -1.0, 1.0]}})
+    with pytest.raises(ValueError, match="scoreCompositeThreshold"):
+        ROCCO_CONFIG.resolveConfig({**base, "peakParams": {"scoreMode": "glsComposite", "scoreCompositeThreshold": -0.2}})
+    with pytest.raises(ValueError, match="scoreProbThreshold"):
+        ROCCO_CONFIG.resolveConfig({**base, "peakParams": {"scoreMode": "probability", "scoreProbThreshold": -0.2}})
+
+
+

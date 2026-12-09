@@ -93,11 +93,9 @@ values typically increase peak resolution, and larger values can reduce noisy ca
 
 * `peakParams.budget` (default: `null`, domain: `(0, 1]`): bounds the proportion of the genome which can be covered by peaks, i.e., smaller budgets make ROCCO more selective. When left unset, budgets are data-derived for each chromosome automatically.
 
-* `peakParams.budgetMode` (default: `'proportional'`, domain: `'proportional'` or `'flat'`): controls how a manual `peakParams.budget` is applied across chromosomes. `'proportional'` rescales data-derived per-chromosome budgets so their genome-wide mean matches `budget`. `'flat'` applies a single scalar `budget` uniformly to every chromosome (requires `peakParams.budget` to be set). Note that `flat` will raise if `peakParams.budget` is not set.
-
 * `peakParams.scaleChromBudgets` (default: `1.0`, domain: `(0, inf.)`): scales the data-derived per-chromosome budgets up (`> 1.0`, less stringent) or down (`< 1.0`, more stringent)
 
-* `peakParams.gamma` (default: `1.0`, domain: `[0, inf.)`): controls peak resolution on the 100 bp reference grid (scaled automatically as `gamma * 100 / intervalSizeBP` for the DP) - smaller gammas yield finer, more numerous peaks.
+* `peakParams.gamma` (default: `1.0`, domain: `[0, inf.)`): controls peak resolution - smaller gammas yield finer, more numerous peaks.
 
 * `peakParams.lengthScaleBP` (default: `null`, domain: positive integer in bp): overrides automatic feature length-scale estimation, controlling the local background window, smoothing, and correlation span for budget estimation and peak significance scoring
 
