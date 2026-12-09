@@ -185,7 +185,6 @@ def solve_chrom_exact(
             "selected_fraction": 0.0,
             "selection_penalty": float(selection_penalty_),
             "budget_mode": budget_mode,
-            "soft_budget_penalty": float(selection_penalty_),
         }
         return empty_solution, 0.0, empty_details
 
@@ -204,7 +203,6 @@ def solve_chrom_exact(
         "selected_fraction": float(selected_count / len(scores_)),
         "selection_penalty": float(selection_penalty_),
         "budget_mode": budget_mode,
-        "soft_budget_penalty": float(selection_penalty_),
     }
     if budget_ is not None:
         details["budget"] = float(budget_)

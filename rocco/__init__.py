@@ -20,7 +20,6 @@ from .dp import (
     solve_penalized_chain,
 )
 from .inference import (
-    candidate_mask_from_wls,
     estimateDawidSkeneBudget,
     estimateGaussianEmpiricalNull,
     finalizeChromosomeBudgets,
@@ -65,7 +64,6 @@ __all__ = [
     "buildNormalization",
     "buildSourceSpecs",
     "build_switch_costs",
-    "candidate_mask_from_wls",
     "chrom_solution_to_bed",
     "combine_chrom_results",
     "cscores_quantiles",

@@ -1851,6 +1851,7 @@ def _sampleCalibrationBlocksFromParams(
             "interiorStart": int(iStart),
             "interiorEnd": int(iEnd),
             "controlsApplied": controlsApplied,
+            "sampleMultipliers": np.asarray(region["sampleMultipliers"], dtype=np.float64),
         }
 
     totalMappableBP = sum(

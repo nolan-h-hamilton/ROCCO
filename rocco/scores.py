@@ -39,7 +39,11 @@ from .constants import (
     resolveEffectiveGenomeSizeBP,
     resolveGenomeSizes,
 )
-from .inference import _resolveBaselineWindowBP, score_loci_wls
+from .inference import (
+    _resolveBaselineWindowBP,
+    computeAutoBaselineFloor,
+    score_loci_wls,
+)
 from .readtracks import (
     _buildNormalizationFromParams,
     _estimateLengthScaleFromParams,
@@ -413,12 +417,17 @@ def score_peaks_from_gls(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Score peak intervals directly from per-bin unit-calibrated GLS locus scores.
 
-    Aggregates per-bin GLS scores (`studentTProbit` or `wald`) across mappable bins in
-    each peak using Stouffer correlation-adjusted weighting
-    `mean(z_i) * sqrt(max(1, effWidth / max(workingSpanBP, step)))`, evaluates exact
-    log-space one-sided normal tails and Benjamini-Hochberg q-values, reports consensus
-    log2 `effectMean` as `signalValue`, places summits at `argmax(scores)`, and writes
-    a 10-column narrowPeak file.
+    Aggregates per-bin GLS scores (``studentTProbit`` or ``wald``) across mappable bins in
+    each peak using:
+    1. Bartlett/Newey-West HAC effective sample size ``N / tau_eff(N)`` from the
+       chromosome background score lag-ACF ``bgScoreAutocorrVec`` when
+       ``bgScoreAnchorCount >= 32``.
+    2. Fallback Stouffer span scaling ``max(1, effWidth / max(workingSpanBP, step))``
+       when ``bgScoreAutocorrVec`` is absent or ``bgScoreAnchorCount < 32``.
+
+    Evaluates exact log-space one-sided normal tails and Benjamini-Hochberg q-values,
+    reports consensus log2 ``effectMean`` as ``signalValue``, places summits at
+    ``argmax(scores)``, and writes a 10-column narrowPeak file.
     """
     chroms, startsVec, endsVec, peakNames = _parsePeakRecords(peaks, minColumns=3)
     nPeaks = len(peakNames)
@@ -485,6 +494,29 @@ def score_peaks_from_gls(
         else:
             validMaskVec = np.ones(nBins, dtype=bool)
 
+        rawAcf = track.get("bgScoreAutocorrVec")
+        rawAnchors = track.get("bgScoreAnchorCount", 0)
+        anchorCount = int(rawAnchors) if rawAnchors is not None else 0
+        taperRhoVec: np.ndarray | None = None
+        sumTaperRho = 0.0
+        sumLagTaperRho = 0.0
+        if rawAcf is not None and anchorCount >= 32:
+            acfVec = check1dArray(
+                rawAcf,
+                f"bgScoreAutocorrVec[{chrom}]",
+                dtype=np.float64,
+                allowEmpty=True,
+            )
+            if acfVec.size > 0:
+                if not np.all(np.isfinite(acfVec)):
+                    acfVec = np.where(np.isfinite(acfVec), acfVec, 0.0)
+                dMax = int(acfVec.size)
+                lagsVec = np.arange(1, dMax + 1, dtype=np.float64)
+                # precompute Bartlett/Newey-West kernel weights (1 - d / (D_max + 1)) * rho(d)
+                taperRhoVec = (1.0 - lagsVec / float(dMax + 1)) * acfVec
+                sumTaperRho = float(np.sum(taperRhoVec))
+                sumLagTaperRho = float(np.dot(lagsVec, taperRhoVec))
+
         glsMeta[str(chrom)] = {
             "startsVec": intervalsVec,
             "centersVec": centersVec,
@@ -495,6 +527,9 @@ def score_peaks_from_gls(
             "effectMeanVec": effectMeanVec,
             "scoresVec": scoresVec,
             "validMaskVec": validMaskVec,
+            "taperRhoVec": taperRhoVec,
+            "sumTaperRho": sumTaperRho,
+            "sumLagTaperRho": sumLagTaperRho,
         }
 
     resolvedSpanBP = (
@@ -542,16 +577,40 @@ def score_peaks_from_gls(
         selScoresVec = localScoresVec[localMaskVec] if hasMappable else localScoresVec
         finiteScoresVec = selScoresVec[np.isfinite(selScoresVec)]
         if finiteScoresVec.size > 0:
-            if hasMappable:
-                effWidth = max(
-                    1.0,
-                    float(min(width, int(np.count_nonzero(localMaskVec)) * step)),
-                )
+            nBinsPeak = int(finiteScoresVec.size)
+            taperRhoVec = meta["taperRhoVec"]
+            if taperRhoVec is not None:
+                if nBinsPeak <= 1:
+                    nEff = 1.0
+                else:
+                    dMax = int(taperRhoVec.size)
+                    if nBinsPeak - 1 >= dMax:
+                        tauRaw = (1.0 + 2.0 * float(meta["sumTaperRho"])) - (
+                            2.0 / float(nBinsPeak)
+                        ) * float(meta["sumLagTaperRho"])
+                    else:
+                        nLags = nBinsPeak - 1
+                        lagsVec = np.arange(1, nLags + 1, dtype=np.float64)
+                        tauRaw = 1.0 + 2.0 * float(
+                            np.dot(
+                                1.0 - lagsVec / float(nBinsPeak),
+                                taperRhoVec[:nLags],
+                            )
+                        )
+                    tauEff = float(np.clip(tauRaw, 1.0, float(nBinsPeak)))
+                    nEff = max(1.0, float(nBinsPeak) / tauEff)
+                zPeakVec[idx] = float(np.mean(finiteScoresVec)) * math.sqrt(nEff)
             else:
-                effWidth = float(width)
-            spanEffBP = max(resolvedSpanBP, float(step))
-            nEffSpans = max(1.0, effWidth / spanEffBP)
-            zPeakVec[idx] = float(np.mean(finiteScoresVec)) * math.sqrt(nEffSpans)
+                if hasMappable:
+                    effWidth = max(
+                        1.0,
+                        float(min(width, int(np.count_nonzero(localMaskVec)) * step)),
+                    )
+                else:
+                    effWidth = float(width)
+                spanEffBP = max(resolvedSpanBP, float(step))
+                nEffSpans = max(1.0, effWidth / spanEffBP)
+                zPeakVec[idx] = float(np.mean(finiteScoresVec)) * math.sqrt(nEffSpans)
 
         meanSource = meta["effectMeanVec"]
         if meanSource is not None:
@@ -900,47 +959,29 @@ def score_peaks(
 
         # match run_rocco baselineFloor policy when auto is selected
         if autoBaselineFloor:
-            if hasControls:
-                resolvedBaselineFloor: float | None = None
-            elif str(normMeta.get("method", "")).upper() == "RPGC":
-                resolvedBaselineFloor = scaleFactorVal
-            elif len(treatSpecs) >= 3:
-                blockRawSum = 0.0
-                blockRawCount = 0
-                for calBlock in _sampleCalibrationBlocksFromParams(
-                    reader,
-                    normalization,
-                    resolvedBaselineWindowBP,
-                    normChroms=normChroms,
-                    fallbackChroms=analyzedChroms,
-                    chromSizes=resolvedSizes,
-                    blacklistRanges=resolvedBlacklist,
-                    scaleFactor=readScaleFactor,
-                    nBlocks=_DEFAULT_PRIOR_BLOCK_COUNT,
-                ):
-                    if bool(calBlock.get("controlsApplied", False)):
-                        continue
-                    blkStart = int(calBlock["interiorStart"])
-                    blkEnd = int(calBlock["interiorEnd"])
-                    blkValidMask = np.asarray(calBlock["validMask"], dtype=bool)[
-                        blkStart:blkEnd
-                    ]
-                    if np.any(blkValidMask):
-                        blkSliceMat = calBlock["normMatrix"][:, blkStart:blkEnd][
-                            :, blkValidMask
-                        ]
-                        blockRawSum += float(np.sum(blkSliceMat, dtype=np.float64))
-                        blockRawCount += int(blkSliceMat.size)
-                meanRawVal = (
-                    blockRawSum / float(blockRawCount) if blockRawCount > 0 else 0.0
-                )
-                resolvedBaselineFloor = (
-                    float(meanRawVal)
-                    if (math.isfinite(meanRawVal) and meanRawVal > 0.0)
+            resolvedBaselineFloor, _, _, _ = computeAutoBaselineFloor(
+                hasControls=hasControls,
+                normMethod=normMeta.get("method"),
+                scaleFactor=scaleFactorVal,
+                iterBlocksFn=(
+                    (
+                        lambda: _sampleCalibrationBlocksFromParams(
+                            reader,
+                            normalization,
+                            resolvedBaselineWindowBP,
+                            normChroms=normChroms,
+                            fallbackChroms=analyzedChroms,
+                            chromSizes=resolvedSizes,
+                            blacklistRanges=resolvedBlacklist,
+                            scaleFactor=readScaleFactor,
+                            nBlocks=_DEFAULT_PRIOR_BLOCK_COUNT,
+                        )
+                    )
+                    if len(treatSpecs) >= 3
                     else None
-                )
-            else:
-                resolvedBaselineFloor = None
+                ),
+                cacheBlocks=False,
+            )
         else:
             resolvedBaselineFloor = explicitBaselineFloor
 
@@ -1001,6 +1042,7 @@ def score_peaks(
                     max(1, _LONG_ZERO_WINDOW_BP // intervalBP),
                 )
             mappableMask = (~blacklistMask) & (~longZeroMask)
+            applyLog2p1Val = not controlsApplied
             chromScores, scoreDetails = score_loci_wls(
                 signalMat,
                 interval_bp=intervalBP,
@@ -1009,9 +1051,12 @@ def score_peaks(
                 valid_mask=mappableMask,
                 baseline_window_bp=resolvedBaselineWindowBP,
                 return_details=True,
-                applyLog2p1=not controlsApplied,
+                applyLog2p1=applyLog2p1Val,
                 baselineFloor=None if controlsApplied else resolvedBaselineFloor,
                 scoreMode=scoreModeVal,
+                sampleMultipliers=(
+                    track.get("sampleMultipliers") if applyLog2p1Val else None
+                ),
             )
             glsTracks[chrom] = {
                 "intervals": chromIntervals,
@@ -1023,6 +1068,10 @@ def score_peaks(
                 "mappableMask": mappableMask,
                 "scoreMode": scoreModeVal,
                 "bgSharedVar": float(scoreDetails["bgSharedVar"]),
+                "bgScoreAutocorrVec": np.asarray(
+                    scoreDetails["bgScoreAutocorrVec"], dtype=np.float64
+                ),
+                "bgScoreAnchorCount": int(scoreDetails["bgScoreAnchorCount"]),
             }
 
     if not glsTracks:

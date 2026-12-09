@@ -48,6 +48,7 @@ from rocco.constants import (
     _DEFAULT_MIN_BUDGET,
     _DEFAULT_PRIOR_BLOCK_COUNT,
     _DEFAULT_PROBE_MAX_SUBSAMPLE,
+    _DEFAULT_SPATIAL_BLOCKS,
     _FALLBACK_LENGTH_SCALE_BP,
     _FALLBACK_WORKING_SPAN_BP,
     _LONG_ZERO_WINDOW_BP,
@@ -59,6 +60,7 @@ from rocco.dp import resolveDpGamma, solve_chrom_exact
 from rocco.inference import (
     _resolveBaselineWindowBP,
     aggregateBlockPrior,
+    computeAutoBaselineFloor,
     finalizeChromosomeBudgets,
     finalizeProbeWindowBudgets,
     resolveSensitivityWindowsBP,
@@ -515,6 +517,9 @@ def _build_chrom_cache(
             stepBP=int(reader.grid.binSizeBP),
         )
         _logLengthScaleSummary(lengthScaleMeta, baselineWindowBP, peakCfg)
+        bypassBudgetCalibration = (peakCfg.selectionPenalty is not None) or (
+            str(peakCfg.budgetMode).lower() == "flat"
+        )
         sensitivityPlan = (
             resolveSensitivityWindowsBP(
                 baselineWindowBP,
@@ -522,39 +527,38 @@ def _build_chrom_cache(
                 scaleMultiplier=peakCfg.scaleMultiplier,
                 stepBP=int(reader.grid.binSizeBP),
             )
-            if config.outputParams.writeSensitivity
+            if (config.outputParams.writeSensitivity and not bypassBudgetCalibration)
             else None
         )
 
-        # floor control-free local baselines at genome-wide average coverage to prevent closed-chromatin zero collapse
-        needBlockMeanFloor = False
-        if inputCfg.hasControls:
-            baselineFloor: float | None = None
-            baselineFloorSource = "disabled_controls"
-        elif str(normMeta.get("method", "")).upper() == "RPGC":
-            baselineFloor = float(countingCfg.scaleFactor)
-            baselineFloorSource = "rpgc_scale_factor"
-        else:
-            baselineFloor = None
-            baselineFloorSource = "unavailable"
-            needBlockMeanFloor = True
+        # floor control-free local baselines post-GLS to prevent closed-chromatin desert bump leakage
+        def _iterCalibrationBlocks():
+            return sampleCalibrationBlocks(
+                reader,
+                normalization,
+                config,
+                baselineWindowBP,
+                chromSizes=genomeCfg.chromSizes,
+                blacklistRanges=genomeCfg.blacklistRanges,
+                scaleFactor=readScaleFactor,
+                nBlocks=_DEFAULT_PRIOR_BLOCK_COUNT,
+                lowMemory=lowMemory,
+            )
 
-        # build genome-wide 4w block prior across normalization chromosomes before per-chrom reads
+        baselineFloor, baselineFloorSource, cachedBlocks, nSampledBlocks = (
+            computeAutoBaselineFloor(
+                hasControls=inputCfg.hasControls,
+                normMethod=normMeta.get("method"),
+                scaleFactor=float(countingCfg.scaleFactor),
+                iterBlocksFn=(
+                    _iterCalibrationBlocks if len(inputCfg.samples) >= 3 else None
+                ),
+                cacheBlocks=(not lowMemory) and (not bypassBudgetCalibration),
+            )
+        )
+
         blockSummaries: list[dict[str, Any]] = []
-        if len(inputCfg.samples) >= 3:
-            def _iterCalibrationBlocks():
-                return sampleCalibrationBlocks(
-                    reader,
-                    normalization,
-                    config,
-                    baselineWindowBP,
-                    chromSizes=genomeCfg.chromSizes,
-                    blacklistRanges=genomeCfg.blacklistRanges,
-                    scaleFactor=readScaleFactor,
-                    nBlocks=_DEFAULT_PRIOR_BLOCK_COUNT,
-                    lowMemory=lowMemory,
-                )
-
+        if len(inputCfg.samples) >= 3 and not bypassBudgetCalibration:
             def _summarizeCalBlock(
                 calBlock: Mapping[str, Any],
                 floorVal: float | None,
@@ -573,51 +577,25 @@ def _build_chrom_cache(
                     applyLog2p1=not blockControlsApplied,
                     baselineFloor=None if blockControlsApplied else floorVal,
                     scoreMode=peakCfg.scoreMode,
+                    sampleMultipliers=(
+                        None
+                        if blockControlsApplied
+                        else calBlock.get("sampleMultipliers")
+                    ),
                 )
 
-            if needBlockMeanFloor:
-                blockRawSum = 0.0
-                blockRawCount = 0
-                nSampledBlocks = 0
-                cachedBlocks: list[dict[str, Any] | None] = []
-                for calBlock in _iterCalibrationBlocks():
-                    nSampledBlocks += 1
-                    if not bool(calBlock.get("controlsApplied", False)):
-                        blkStart = int(calBlock["interiorStart"])
-                        blkEnd = int(calBlock["interiorEnd"])
-                        blkValidMask = np.asarray(
-                            calBlock["validMask"], dtype=bool
-                        )[blkStart:blkEnd]
-                        if np.any(blkValidMask):
-                            blkSliceMat = calBlock["normMatrix"][:, blkStart:blkEnd][
-                                :, blkValidMask
-                            ]
-                            blockRawSum += float(np.sum(blkSliceMat, dtype=np.float64))
-                            blockRawCount += int(blkSliceMat.size)
-                    if not lowMemory:
-                        cachedBlocks.append(calBlock)
-                if blockRawCount > 0:
-                    meanRawVal = blockRawSum / float(blockRawCount)
-                    if math.isfinite(meanRawVal) and meanRawVal > 0.0:
-                        baselineFloor = float(meanRawVal)
-                        baselineFloorSource = "calibration_blocks_mean"
-                if lowMemory:
-                    if nSampledBlocks > 0:
-                        # re-stream deterministic blocks under lowMemory so peak RAM stays O(1 block)
-                        for calBlock in _iterCalibrationBlocks():
-                            blockSummaries.append(
-                                _summarizeCalBlock(calBlock, baselineFloor)
-                            )
-                else:
-                    for blkIdx in range(len(cachedBlocks)):
-                        calBlock = cachedBlocks[blkIdx]
-                        cachedBlocks[blkIdx] = None
-                        if calBlock is not None:
-                            blockSummaries.append(
-                                _summarizeCalBlock(calBlock, baselineFloor)
-                            )
-                    cachedBlocks.clear()
-            else:
+            if cachedBlocks:
+                for blkIdx in range(len(cachedBlocks)):
+                    calBlock = cachedBlocks[blkIdx]
+                    cachedBlocks[blkIdx] = None
+                    blockSummaries.append(
+                        _summarizeCalBlock(calBlock, baselineFloor)
+                    )
+                cachedBlocks.clear()
+            elif (
+                baselineFloorSource in ("disabled_controls", "rpgc_scale_factor")
+                or (lowMemory and nSampledBlocks > 0)
+            ):
                 for calBlock in _iterCalibrationBlocks():
                     blockSummaries.append(_summarizeCalBlock(calBlock, baselineFloor))
 
@@ -628,7 +606,20 @@ def _build_chrom_cache(
                 baselineFloorSource,
                 math.log2(max(baselineFloor, 0.0) + 1.0),
             )
-        blockPrior = aggregateBlockPrior(blockSummaries)
+        if bypassBudgetCalibration:
+            blockPrior = {
+                "valid": False,
+                "numBlocks": 0,
+                "numValidBlocks": 0,
+                "gwLogSigVec": None,
+                "gwNullSds": [],
+                "blockDispersion": 0.0,
+                "sharedBackgroundIcc": None,
+                "sharedBackgroundSdMedian": 0.0,
+                "baselineWindowBP": None,
+            }
+        else:
+            blockPrior = aggregateBlockPrior(blockSummaries)
         if blockPrior["valid"]:
             logger.info(
                 "Genome-wide 4w block prior (w=%d bp, %d/%d valid blocks): blockDisp=%.4f, rhoBg=%.4f, gwNullSds=%s",
@@ -641,6 +632,7 @@ def _build_chrom_cache(
             )
 
         budgetSummaries: dict[str, dict[str, Any]] = {}
+        nActiveBudgetChroms = 0
         budgetMaxSubsample = _DEFAULT_BUDGET_SUBSAMPLE
         if lowMemory:
             # cap cached subsampled tracks near 128 MB across chromosomes while keeping 200k for small cohorts
@@ -715,33 +707,47 @@ def _build_chrom_cache(
                 applyLog2p1=applyLog2p1,
                 baselineFloor=chromBaselineFloor,
                 scoreMode=peakCfg.scoreMode,
+                sampleMultipliers=(
+                    track.get("sampleMultipliers") if applyLog2p1 else None
+                ),
             )
             checkArrayFinite(chromScores, f"{chrom}.scores")
             scoreDetails.pop("centered_matrix", None)
-            budgetSummaries[chrom] = summarizeChromosomeNullScale(
-                signalMat,
-                stepBP=intervalBP,
-                scaleBP=float(lengthScaleMeta["scaleBP"]),
-                scaleMultiplier=peakCfg.scaleMultiplier,
-                baselineWindowBP=baselineWindowBP,
-                validMask=mappableMask,
-                applyLog2p1=applyLog2p1,
-                priorVariance=scoreDetails["prior_variance"],
-                sampleScales=scoreDetails["sample_scales"],
-                deadReplicates=scoreDetails["dead_replicates"],
-                bgReplicateVar=scoreDetails["bgReplicateVarVec"],
-                bgResidualAutocorr=scoreDetails["bgResidualAutocorrVec"],
-                glsMean=scoreDetails["mean"],
-                glsStandardError=scoreDetails["standard_error"],
-                maxSubsample=budgetMaxSubsample,
-                probeWindowsBP=(
-                    sensitivityPlan["allProbeWindowsBP"]
-                    if sensitivityPlan is not None
-                    else None
-                ),
-                probeMaxSubsample=min(_DEFAULT_PROBE_MAX_SUBSAMPLE, budgetMaxSubsample),
-                baselineFloor=chromBaselineFloor,
-            )
+            if not bypassBudgetCalibration:
+                chromSumm = summarizeChromosomeNullScale(
+                    signalMat,
+                    stepBP=intervalBP,
+                    scaleBP=float(lengthScaleMeta["scaleBP"]),
+                    scaleMultiplier=peakCfg.scaleMultiplier,
+                    baselineWindowBP=baselineWindowBP,
+                    validMask=mappableMask,
+                    applyLog2p1=applyLog2p1,
+                    sampleScales=scoreDetails["sample_scales"],
+                    deadReplicates=scoreDetails["dead_replicates"],
+                    bgReplicateVar=scoreDetails["bgReplicateVarVec"],
+                    bgSharedVar=scoreDetails["bgSharedVar"],
+                    glsMean=scoreDetails["mean_unfloored"],
+                    glsStandardError=scoreDetails["standard_error"],
+                    nSpatialBlocks=(
+                        0 if nActiveBudgetChroms >= 4 else _DEFAULT_SPATIAL_BLOCKS
+                    ),
+                    maxSubsample=budgetMaxSubsample,
+                    probeWindowsBP=(
+                        sensitivityPlan["allProbeWindowsBP"]
+                        if sensitivityPlan is not None
+                        else None
+                    ),
+                    probeMaxSubsample=min(
+                        _DEFAULT_PROBE_MAX_SUBSAMPLE, budgetMaxSubsample
+                    ),
+                    baselineFloor=chromBaselineFloor,
+                )
+                budgetSummaries[chrom] = chromSumm
+                if (
+                    int(chromSumm["numValidLoci"]) >= 16
+                    and int(chromSumm["hasVariation"]) != 0
+                ):
+                    nActiveBudgetChroms += 1
             signalMat = None
             prepMeta = {
                 "signalPreparation": (
@@ -752,6 +758,10 @@ def _build_chrom_cache(
                 "scoringMethod": "GLS",
                 "scoreMode": str(peakCfg.scoreMode),
                 "bgSharedVar": float(scoreDetails["bgSharedVar"]),
+                "bgScoreAutocorrVec": np.asarray(
+                    scoreDetails["bgScoreAutocorrVec"], dtype=np.float64
+                ),
+                "bgScoreAnchorCount": int(scoreDetails["bgScoreAnchorCount"]),
                 "centeringMethod": scoreDetails["centeringMethod"],
                 "centeringWindowBP": int(scoreDetails["centeringWindowBP"]),
                 "centeringWindowBins": int(scoreDetails["centeringWindowBins"]),
@@ -774,6 +784,26 @@ def _build_chrom_cache(
                 ),
                 **prepMeta,
             }
+            if bypassBudgetCalibration:
+                nMapLoci = int(np.count_nonzero(mappableMask))
+                mappableFrac = (
+                    float(nMapLoci / mappableMask.size) if mappableMask.size > 0 else 1.0
+                )
+                cacheEntry["budgetMetadata"] = {
+                    "budgetMethod": (
+                        "manual_selection_penalty"
+                        if peakCfg.selectionPenalty is not None
+                        else "explicit_flat"
+                    ),
+                    "budgetFraction": 0.0,
+                    "pooledBudgetFraction": 0.0,
+                    "unmoderatedBudgetFraction": 0.0,
+                    "validFraction": mappableFrac,
+                    "numLoci": int(chromScores.shape[0]),
+                    "numValidLoci": nMapLoci,
+                    "baselineWindowBP": int(baselineWindowBP),
+                    "bypassed": True,
+                }
 
             if retainGlsForPeaks:
                 effectMeanVec = np.asarray(
@@ -823,16 +853,13 @@ def _build_chrom_cache(
                 )
             budgetSummaries.clear()
 
-    workingSpan = int(lengthScaleMeta["workingSpanIntervals"])
-    if workingSpan <= 0:
-        raise ValueError("Length-scale working span must be positive")
-
     for chrom, data in chrom_cache.items():
         data["lengthScale"] = lengthScaleMeta
         data["blockPrior"] = blockPrior
         data["sensitivityPlan"] = sensitivityPlan
         data["probeBudgetsByWindow"] = probeBudgetsByWindow
-        logger.debug("%s Dawid-Skene budget estimate: %s", chrom, data["budgetMetadata"])
+        if not bypassBudgetCalibration:
+            logger.debug("%s Dawid-Skene budget estimate: %s", chrom, data["budgetMetadata"])
 
     totalBins = sum(int(data["intervals"].size) for data in chrom_cache.values())
     stepBP = int(next(iter(chrom_cache.values()))["intervalBP"])
@@ -842,7 +869,7 @@ def _build_chrom_cache(
         if isinstance(data.get("budgetMetadata"), Mapping)
         and "budgetFraction" in data["budgetMetadata"]
     ]
-    if chromBudFracs:
+    if chromBudFracs and not bypassBudgetCalibration:
         logger.info(
             "Scored %d chromosomes (%s bins, %d bp): Dawid-Skene budget range %.2f%%..%.2f%%",
             len(chrom_cache),
@@ -991,7 +1018,15 @@ def _resolve_budgets(
     else:
         resolvedWeightedMean = 0.0
     resolution_metadata = {
-        "budgetMethod": "dawid_skene_binomial",
+        "budgetMethod": (
+            "manual_selection_penalty"
+            if manual_selection_penalty
+            else (
+                "explicit_flat"
+                if (budgetMode == "flat" and useUniformExplicit)
+                else "dawid_skene_binomial"
+            )
+        ),
         "budgetMode": str(budgetMode),
         "uniformExplicitBudget": bool(useUniformExplicit),
         "manualSelectionPenalty": bool(manual_selection_penalty),
@@ -1086,7 +1121,6 @@ def _solve_cached_chromosomes(
                 chrom_cache[chrom_].get("dpGamma", chrom_cache[chrom_]["gamma"])
             ),
             "budgetMode": str(chrom_meta["budget_mode"]),
-            "softBudgetPenalty": float(chrom_meta["soft_budget_penalty"]),
             "budgetFraction": _effectiveSolveBudget(
                 chrom_budgets[chrom_],
                 explicitBudget=peakCfg.budget,
@@ -1245,7 +1279,6 @@ def _build_broad_parent_records(
         chrom_data["broadSolution"] = weak_solution.astype(np.uint8, copy=False)
         chrom_data["broadSolveMetadata"] = {
             "budgetMode": str(weak_meta["budget_mode"]),
-            "softBudgetPenalty": float(weak_meta["soft_budget_penalty"]),
             "selectionPenalty": float(weak_meta.get("selection_penalty", weakPenalty)),
             "selectedCount": int(weak_meta["selected_count"]),
             "budgetFraction": _budget_value(chrom_budgets[chrom_]),
@@ -1292,14 +1325,11 @@ def _build_broad_parent_records(
             shouldMerge = False
             if len(merged) > 0 and int(run_start) - int(merged[-1][1]) <= max_gap_bp:
                 prevStopIdx = int(merged[-1][2])
-                if int(run_start_idx) <= prevStopIdx:
-                    shouldMerge = True
-                else:
-                    # merge across gap only when intervening scores stay at least half the broad penalty
-                    gapSliceVec = weak_scores[prevStopIdx : int(run_start_idx)]
-                    shouldMerge = (
-                        gapSliceVec.size == 0 or float(np.mean(gapSliceVec)) >= gapCutoff
-                    )
+                # merge across gap only when intervening scores stay at least half the broad penalty
+                gapSliceVec = weak_scores[prevStopIdx : int(run_start_idx)]
+                shouldMerge = (
+                    gapSliceVec.size == 0 or float(np.mean(gapSliceVec)) >= gapCutoff
+                )
             if shouldMerge:
                 merged[-1][1] = max(int(merged[-1][1]), int(run_end))
                 merged[-1][2] = max(int(merged[-1][2]), int(run_stop_idx))
@@ -1588,21 +1618,26 @@ def _write_sensitivity_tsv(
     )
     sensitivityPath = f"{outputRoot}.sensitivity.tsv"
 
+    manualPen = peakCfg.selectionPenalty is not None
+    skipInvariantAxes = manualPen or (str(peakCfg.budgetMode).lower() == "flat")
+
     chromKeys = list(chrom_cache.keys())
     firstEntry = chrom_cache[chromKeys[0]]
     sensitivityPlan = firstEntry.get("sensitivityPlan")
     probeBudgetsByWindow = firstEntry.get("probeBudgetsByWindow") or {}
-    if sensitivityPlan is None:
-        chosenBP = int(chrom_budgets[chromKeys[0]].get("baselineWindowBP", 30_000))
-        sensitivityPlan = resolveSensitivityWindowsBP(
-            chosenBP,
-            lengthScaleMeta=firstEntry.get("lengthScale"),
-            scaleMultiplier=peakCfg.scaleMultiplier,
-            stepBP=int(firstEntry.get("intervalBP", 100)),
-        )
-    chosenWindowBP = int(sensitivityPlan["chosenWindowBP"])
+    if skipInvariantAxes:
+        chosenWindowBP = int(chrom_budgets[chromKeys[0]].get("baselineWindowBP", 30_000))
+    else:
+        if sensitivityPlan is None:
+            chosenBP = int(chrom_budgets[chromKeys[0]].get("baselineWindowBP", 30_000))
+            sensitivityPlan = resolveSensitivityWindowsBP(
+                chosenBP,
+                lengthScaleMeta=firstEntry.get("lengthScale"),
+                scaleMultiplier=peakCfg.scaleMultiplier,
+                stepBP=int(firstEntry.get("intervalBP", 100)),
+            )
+        chosenWindowBP = int(sensitivityPlan["chosenWindowBP"])
 
-    manualPen = peakCfg.selectionPenalty is not None
     uniformExplicit = bool(resolution_meta.get("uniformExplicitBudget", False))
     rescale = float(resolution_meta.get("budgetRescale", 1.0))
     scaleChrom = float(resolution_meta.get("scaleChromBudgets", peakCfg.scaleChromBudgets))
@@ -1836,17 +1871,19 @@ def _write_sensitivity_tsv(
         for chrom in chromKeys:
             perChromRowsByChrom[chrom].append(chromRows[chrom])
 
-    # axis 1: baselineWindowBP ladder deduplicated with chosen window
-    for wBP in sensitivityPlan["baselineWindowsBP"]:
-        wInt = int(wBP)
-        isDef = wInt == chosenWindowBP
-        _recordSetting(
-            "baselineWindowBP",
-            _formatWindowLabel(wInt),
-            wInt,
-            isDef,
-            _windowSettingMeta(wInt, isDef),
-        )
+    if not skipInvariantAxes:
+        assert sensitivityPlan is not None
+        # axis 1: baselineWindowBP ladder deduplicated with chosen window
+        for wBP in sensitivityPlan["baselineWindowsBP"]:
+            wInt = int(wBP)
+            isDef = wInt == chosenWindowBP
+            _recordSetting(
+                "baselineWindowBP",
+                _formatWindowLabel(wInt),
+                wInt,
+                isDef,
+                _windowSettingMeta(wInt, isDef),
+            )
 
     # axis 2: gamma transition penalty across configured multipliers
     defaultWindowMeta = _windowSettingMeta(chosenWindowBP, True)
@@ -1871,48 +1908,50 @@ def _write_sensitivity_tsv(
             gammaMeta,
         )
 
-    # axis 3: Dawid-Skene z-threshold sweep
-    zThresholds = tuple(chrom_budgets[chromKeys[0]].get("zThresholds") or ())
-    defaultZIdx = len(zThresholds) // 2
-    for zIdx, zVal in enumerate(zThresholds):
-        isDef = zIdx == defaultZIdx
-        zMeta: dict[str, tuple[float, float, float, float | None, float]] = {}
-        for chrom in chromKeys:
-            bm = chrom_budgets[chrom]
-            gammaVal = dpGammaByChrom[chrom]
-            if isDef:
-                zMeta[chrom] = defaultWindowMeta[chrom]
-            else:
-                tBuds = bm.get("thresholdBudgets") or ()
-                pBuds = bm.get("pooledThresholdBudgets") or tBuds
-                rawZBud = float(tBuds[zIdx]) if zIdx < len(tBuds) else 0.0
-                rawZPooled = float(pBuds[zIdx]) if zIdx < len(pBuds) else rawZBud
-                zeroSignalZ = peakCfg.budget is None and rawZBud <= 0.0
-                # mirror pass-2 floor/cap behavior on non-degenerate chromosomes
-                if float(bm.get("budgetFraction", 0.0)) > 0.0:
-                    rawZBud = min(max(rawZBud, _DEFAULT_MIN_BUDGET), _DEFAULT_MAX_BUDGET)
-                    rawZPooled = min(max(rawZPooled, _DEFAULT_MIN_BUDGET), _DEFAULT_MAX_BUDGET)
+    if not skipInvariantAxes:
+        # axis 3: Dawid-Skene z-threshold sweep
+        zThresholds = tuple(chrom_budgets[chromKeys[0]].get("zThresholds") or ())
+        defaultZIdx = len(zThresholds) // 2
+        for zIdx, zVal in enumerate(zThresholds):
+            isDef = zIdx == defaultZIdx
+            zMeta: dict[str, tuple[float, float, float, float | None, float]] = {}
+            for chrom in chromKeys:
+                bm = chrom_budgets[chrom]
+                gammaVal = dpGammaByChrom[chrom]
+                if isDef:
+                    zMeta[chrom] = defaultWindowMeta[chrom]
                 else:
-                    rawZBud = 0.0
-                    rawZPooled = 0.0
-                resMap, dpBud = _mapToDPBudget(rawZBud, chrom)
-                if zeroSignalZ:
-                    dpBud = 0.0
-                resPooled, _ = _mapToDPBudget(rawZPooled, chrom)
-                zMeta[chrom] = (resMap, resPooled, _shBgToNullRatio(bm), dpBud, gammaVal)
-        _recordSetting("budgetThreshold", f"z={float(zVal):g}", float(zVal), isDef, zMeta)
+                    tBuds = bm.get("thresholdBudgets") or ()
+                    pBuds = bm.get("pooledThresholdBudgets") or tBuds
+                    rawZBud = float(tBuds[zIdx]) if zIdx < len(tBuds) else 0.0
+                    rawZPooled = float(pBuds[zIdx]) if zIdx < len(pBuds) else rawZBud
+                    zeroSignalZ = peakCfg.budget is None and rawZBud <= 0.0
+                    # mirror pass-2 floor/cap behavior on non-degenerate chromosomes
+                    if float(bm.get("budgetFraction", 0.0)) > 0.0:
+                        rawZBud = min(max(rawZBud, _DEFAULT_MIN_BUDGET), _DEFAULT_MAX_BUDGET)
+                        rawZPooled = min(max(rawZPooled, _DEFAULT_MIN_BUDGET), _DEFAULT_MAX_BUDGET)
+                    else:
+                        rawZBud = 0.0
+                        rawZPooled = 0.0
+                    resMap, dpBud = _mapToDPBudget(rawZBud, chrom)
+                    if zeroSignalZ:
+                        dpBud = 0.0
+                    resPooled, _ = _mapToDPBudget(rawZPooled, chrom)
+                    zMeta[chrom] = (resMap, resPooled, _shBgToNullRatio(bm), dpBud, gammaVal)
+            _recordSetting("budgetThreshold", f"z={float(zVal):g}", float(zVal), isDef, zMeta)
 
-    # axis 4: lengthScaleCI mapped through _resolveBaselineWindowBP
-    for ciEntry in sensitivityPlan["lengthScaleCI"]:
-        ciWinBP = int(ciEntry["windowBP"])
-        isDef = bool(ciEntry["isDefault"])
-        _recordSetting(
-            "lengthScaleCI",
-            str(ciEntry["setting"]),
-            round(float(ciEntry["scaleBP"]), 2),
-            isDef,
-            _windowSettingMeta(ciWinBP, isDef),
-        )
+        # axis 4: lengthScaleCI mapped through _resolveBaselineWindowBP
+        assert sensitivityPlan is not None
+        for ciEntry in sensitivityPlan["lengthScaleCI"]:
+            ciWinBP = int(ciEntry["windowBP"])
+            isDef = bool(ciEntry["isDefault"])
+            _recordSetting(
+                "lengthScaleCI",
+                str(ciEntry["setting"]),
+                round(float(ciEntry["scaleBP"]), 2),
+                isDef,
+                _windowSettingMeta(ciWinBP, isDef),
+            )
 
     def _formatRow(row: Mapping[str, Any]) -> str:
         valRaw = row["value"]

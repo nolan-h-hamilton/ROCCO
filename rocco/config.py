@@ -1550,6 +1550,20 @@ def _parsePeakConfig(
             minVal=0.0,
         )
     )
+    if selectionPenalty is not None and (
+        budget is not None
+        or budgetMode != "proportional"
+        or abs(scaleChromBudgets - 1.0) > 1.0e-12
+    ):
+        logger.warning(
+            "`peakParams.selectionPenalty` is set and overrides `peakParams.budget`, "
+            "`peakParams.budgetMode`, and `peakParams.scaleChromBudgets` during DP segmentation"
+        )
+    elif budget is not None and abs(scaleChromBudgets - 1.0) > 1.0e-12:
+        logger.warning(
+            "`peakParams.budget` and non-default `peakParams.scaleChromBudgets` are collinear "
+            "and act through their product `budget * scaleChromBudgets`"
+        )
     rawScoreMode = _cfgGet(configMap, "peakParams.scoreMode", None)
     scoreMode = (
         _DEFAULT_SCORE_MODE

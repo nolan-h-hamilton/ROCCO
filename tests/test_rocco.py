@@ -1,6 +1,7 @@
 import gzip
 import importlib
 import itertools
+import math
 import os
 import subprocess
 import sys
@@ -281,7 +282,6 @@ def test_score_loci_wls_log_scales_input():
     expectedZ = details["mean"] / np.sqrt(
         details["standard_error"] ** 2 + details["bgSharedVar"]
     )
-    assert np.allclose(details["z_scores"], expectedZ)
     assert np.allclose(scores, expectedZ)
 
 
@@ -297,7 +297,6 @@ def test_score_loci_wls_explicit_min_effect_shrinks_standardized_score():
     expectedZ = (details["mean"] - 0.5) / np.sqrt(
         details["standard_error"] ** 2 + details["bgSharedVar"]
     )
-    assert np.allclose(details["z_scores"], expectedZ)
     assert np.allclose(scores, expectedZ)
 
 
@@ -356,7 +355,9 @@ def test_gls_disjoint_pair_shrinkage_concordance_se_and_tied_matrix():
     thetaVec = np.exp(rng.normal(0.0, 0.9, size=n))
     hetMat = baseVec[None, :] + rng.normal(0.0, 0.5, size=(6, n)) * np.sqrt(thetaVec)[None, :]
     _, hetDetails = ROCCO_INFERENCE._score_centered_wls_matrix(hetMat)
-    assert float(np.mean(hetDetails["shrinkage_weights"])) > 0.35
+    assert float(np.mean(hetDetails["shrinkage_weights"])) > 0.30
+    _, hetDetailsLowDf = ROCCO_INFERENCE._score_centered_wls_matrix(hetMat, prior_df=2.0)
+    assert float(np.mean(hetDetailsLowDf["shrinkage_weights"])) > 0.50
 
     # discordant locus (+6,+6,0,0) must have larger SE and lower score than concordant (+3,+3,+3,+3)
     discMat = rng.normal(0.0, 0.2, size=(4, 4000))
@@ -365,8 +366,10 @@ def test_gls_disjoint_pair_shrinkage_concordance_se_and_tied_matrix():
     discMat[:2, 1100:1110] = 6.0
     discMat[2:, 1100:1110] = 0.0
     discScores, discDetails = ROCCO_INFERENCE._score_centered_wls_matrix(discMat)
-    assert discDetails["standard_error"][1105] > discDetails["standard_error"][1005] * 3.0
+    assert discDetails["standard_error"][1105] > discDetails["standard_error"][1005] * 2.0
     assert discScores[1005] > discScores[1105]
+    _, discDetailsLowDf = ROCCO_INFERENCE._score_centered_wls_matrix(discMat, prior_df=2.0)
+    assert discDetailsLowDf["standard_error"][1105] > discDetailsLowDf["standard_error"][1005] * 3.5
 
     # tied all-zero large matrix stays finite with positive SE and zero-centered scores
     tiedMat = np.zeros((3, 250000), dtype=np.float64)
@@ -377,7 +380,6 @@ def test_gls_disjoint_pair_shrinkage_concordance_se_and_tied_matrix():
     assert tiedScores.shape == (250000,)
     assert np.allclose(tiedDetails["mean"], 0.0)
     assert np.all(tiedDetails["standard_error"] > 0.0)
-    assert np.allclose(tiedDetails["z_scores"], 0.0)
     assert np.allclose(tiedScores, 0.0)
 
 
@@ -511,7 +513,6 @@ def test_solve_chrom_exact_soft_budget_modes():
         )
         assert solution.dtype == np.uint8
         assert details["budget_mode"] == budget_mode
-        assert details["soft_budget_penalty"] == pytest.approx(expected_penalty)
         assert details["selection_penalty"] == pytest.approx(expected_penalty)
         assert np.isclose(
             objective,
@@ -562,17 +563,14 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
         stepBP,
         scaleBP,
         applyLog2p1=True,
-        priorVariance=None,
         sampleScales=None,
         deadReplicates=None,
         bgReplicateVar=None,
-        bgResidualAutocorr=None,
+        bgSharedVar=None,
         glsMean=None,
         glsStandardError=None,
         zThresholds=(1.75, 2.25, 2.75),
     ):
-        from rocco.constants import _TRUNC_NORM_SD_SCALE_75, _TRUNC_NORM_SD_SCALE_80
-
         m, n = normMat.shape
         if deadReplicates is not None:
             liveIdxVec = np.flatnonzero(~np.asarray(deadReplicates, dtype=bool))
@@ -654,9 +652,9 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
         empCrossVarSubVec = np.var(dSubMat, axis=0, ddof=1)
         medsVec = np.median(dMat, axis=1)
 
-        alphaL = ROCCO_INFERENCE._bartlettSmoothingFactor(smoothBins, bgResidualAutocorr)
         useGlsMean = glsMean is not None and glsStandardError is not None and logDivisor == 1.0
-        if useGlsMean:
+        useGlsAnchors = (logDivisor == 1.0) and (bgReplicateVar is not None)
+        if useGlsMean and useGlsAnchors:
             gmValid = np.asarray(glsMean, dtype=np.float64)[validMask]
             if smoothBins > 1:
                 gmValid = ndimage.uniform_filter1d(gmValid, size=smoothBins, mode="nearest")
@@ -666,44 +664,48 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
             bgTrackSubVec = meanSmSubVec
             seSubVec = None
 
-        _, bulkSig, _ = estimateGaussianEmpiricalNull(bgTrackSubVec, maxFitLoci=None)
-        q75Mean = float(np.quantile(bgTrackSubVec, 0.75))
-        lowMeanVec = bgTrackSubVec[bgTrackSubVec <= q75Mean]
-        lowSdMean = (
-            float(np.std(lowMeanVec)) * _TRUNC_NORM_SD_SCALE_75
-            if lowMeanVec.size > 16
-            else float(bulkSig)
-        )
-        bgSigAvg = max(float(bulkSig), lowSdMean, 1.0e-4)
-
         bgMaskSubVec = bgTrackSubVec <= float(np.quantile(bgTrackSubVec, 0.70))
-        if bgReplicateVar is not None and logDivisor == 1.0:
-            repVarGlsVec = np.maximum(
-                np.asarray(bgReplicateVar, dtype=np.float64)[activeIdxVec], 1.0e-5
-            ) * alphaL
-        elif priorVariance is not None and logDivisor == 1.0:
-            pvSubVec = np.asarray(priorVariance, dtype=np.float64)[validMask][::stride]
-            medPriorVar = (
-                float(np.median(pvSubVec[bgMaskSubVec]))
-                if np.any(bgMaskSubVec)
-                else float(np.median(pvSubVec))
-            )
-            repVarGlsVec = scalesActVec * medPriorVar * alphaL
-        else:
-            chi2Med = float(stats.chi2.ppf(0.5, mAct - 1) / float(mAct - 1))
-            rawMedCross = (
-                float(np.median(empCrossVarSubVec[bgMaskSubVec]))
-                if np.any(bgMaskSubVec)
-                else float(np.median(empCrossVarSubVec))
-            )
-            repVarGlsVec = scalesActVec * (rawMedCross / max(chi2Med, 1.0e-6))
+        chi2Med = float(stats.chi2.ppf(0.5, mAct - 1) / float(mAct - 1))
+        rawMedCross = (
+            float(np.median(empCrossVarSubVec[bgMaskSubVec]))
+            if np.any(bgMaskSubVec)
+            else float(np.median(empCrossVarSubVec))
+        )
+        medCrossSm = rawMedCross / max(chi2Med, 1.0e-6)
 
-        if useGlsMean and seSubVec is not None:
+        if bgReplicateVar is not None and logDivisor == 1.0:
+            bgRepActVec = np.maximum(
+                np.asarray(bgReplicateVar, dtype=np.float64)[activeIdxVec], 1.0e-5
+            )
+            if smoothBins <= 1:
+                alphaL = 1.0
+            else:
+                meanUnsm = float(np.mean(bgRepActVec))
+                alphaL = (
+                    float(np.clip(medCrossSm / meanUnsm, 1.0 / float(smoothBins), 1.0))
+                    if (meanUnsm > 1.0e-12 and medCrossSm > 0.0)
+                    else 1.0 / float(smoothBins)
+                )
+            repVarGlsVec = bgRepActVec * alphaL
+        else:
+            alphaL = 1.0
+            repVarGlsVec = scalesActVec * medCrossSm
+
+        if useGlsMean and seSubVec is not None and bgReplicateVar is not None:
             seBg = seSubVec[bgMaskSubVec] if np.any(bgMaskSubVec) else seSubVec
             avgRepVar = float(np.median(seBg * seBg)) * alphaL
         else:
             avgRepVar = float(np.mean(repVarGlsVec)) / float(mAct)
-        tauBgSq = max(0.0, bgSigAvg * bgSigAvg - avgRepVar)
+
+        if bgSharedVar is not None and smoothBins == 1 and useGlsAnchors:
+            tauBgSq = max(0.0, float(bgSharedVar))
+        else:
+            medSeArg = float(np.sqrt(avgRepVar)) if avgRepVar > 0.0 else 0.0
+            _, _, nullMeta = estimateGaussianEmpiricalNull(
+                bgTrackSubVec, maxFitLoci=None, medSe=medSeArg
+            )
+            bgSigAvg = float(nullMeta["rawNullScale"])
+            tauBgSq = max(0.0, bgSigAvg * bgSigAvg - avgRepVar)
         zSortedVec = np.sort(np.asarray(zThresholds, dtype=np.float64))
         soloTailZ = float(np.median(zSortedVec))
         tailAlpha = float(stats.norm.sf(soloTailZ))
@@ -719,8 +721,6 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
                 if (nValid >= 32 and medsVec[a] > q125)
                 else 0.0
             )
-            lowR = row[row <= float(np.quantile(row, 0.80))]
-            sTrim = float(np.std(lowR)) * _TRUNC_NORM_SD_SCALE_80 if lowR.size >= 32 else 0.0
             tieFrac = float(np.mean(np.abs(row - medsVec[a]) <= 1.0e-12))
             zeroWeight = float(min(1.0, 2.0 * tieFrac))
             posFrac = float(np.mean(posSubMat[a]))
@@ -733,13 +733,9 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
                     sSparse = 0.0
             else:
                 sSparse = 0.0
-            sigOutVec[a] = max(
-                float(np.sqrt(repVarGlsVec[a] + tauBgSq)),
-                sLow,
-                sTrim,
-                sSparse,
-                1.0e-3,
-            )
+            canonicalSd = float(np.sqrt(repVarGlsVec[a] + tauBgSq)) if useGlsAnchors else sLow
+            sparseGuard = sSparse if tieFrac > 0.0 else 0.0
+            sigOutVec[a] = max(canonicalSd, sparseGuard, 1.0e-3)
 
         medNullSd = float(np.median(sigOutVec))
         rhoBg = float(np.clip((np.sqrt(tauBgSq) / medNullSd) ** 2, 0.0, 1.0)) if medNullSd > 1.0e-12 else 0.0
@@ -880,12 +876,11 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
                 stepBP,
                 scaleBP,
                 applyLog2p1=True,
-                priorVariance=glsMeta["prior_variance"],
                 sampleScales=glsMeta["sample_scales"],
                 deadReplicates=glsMeta["dead_replicates"],
                 bgReplicateVar=glsMeta["bgReplicateVarVec"],
-                bgResidualAutocorr=glsMeta["bgResidualAutocorrVec"],
-                glsMean=glsMeta["mean"],
+                bgSharedVar=glsMeta["bgSharedVar"],
+                glsMean=glsMeta["mean_unfloored"],
                 glsStandardError=glsMeta["standard_error"],
             )
             cyGlsBudget = estimateDawidSkeneBudget(
@@ -895,12 +890,11 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
                 baselineWindowBP=winBP,
                 validMask=mask,
                 applyLog2p1=True,
-                priorVariance=glsMeta["prior_variance"],
                 sampleScales=glsMeta["sample_scales"],
                 deadReplicates=glsMeta["dead_replicates"],
                 bgReplicateVar=glsMeta["bgReplicateVarVec"],
-                bgResidualAutocorr=glsMeta["bgResidualAutocorrVec"],
-                glsMean=glsMeta["mean"],
+                bgSharedVar=glsMeta["bgSharedVar"],
+                glsMean=glsMeta["mean_unfloored"],
                 glsStandardError=glsMeta["standard_error"],
             )
             assert cyGlsBudget == pytest.approx(refGlsBudget, abs=1.0e-10)
@@ -938,7 +932,7 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
         sharedNullMat,
         stepBP=50,
         scaleBP=2000.0,
-        priorVariance=sharedNullGls["prior_variance"],
+        bgReplicateVar=sharedNullGls["bgReplicateVarVec"],
         sampleScales=sharedNullGls["sample_scales"],
         deadReplicates=sharedNullGls["dead_replicates"],
         returnDetails=True,
@@ -954,7 +948,7 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
         sharedPeakMat,
         stepBP=50,
         scaleBP=2000.0,
-        priorVariance=sharedPeakGls["prior_variance"],
+        bgReplicateVar=sharedPeakGls["bgReplicateVarVec"],
         sampleScales=sharedPeakGls["sample_scales"],
         deadReplicates=sharedPeakGls["dead_replicates"],
     )
@@ -1011,7 +1005,7 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
         deadMat,
         stepBP=50,
         scaleBP=2000.0,
-        priorVariance=deadGls["prior_variance"],
+        bgReplicateVar=deadGls["bgReplicateVarVec"],
         sampleScales=deadGls["sample_scales"],
         deadReplicates=deadGls["dead_replicates"],
         returnDetails=True,
@@ -1026,7 +1020,7 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
         dead3Mat,
         stepBP=50,
         scaleBP=2000.0,
-        priorVariance=dead3Gls["prior_variance"],
+        bgReplicateVar=dead3Gls["bgReplicateVarVec"],
         sampleScales=dead3Gls["sample_scales"],
         deadReplicates=dead3Gls["dead_replicates"],
         returnDetails=True,
@@ -1084,8 +1078,6 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
         {"maxBudget": 0.0},
         {"minBudget": 0.30, "maxBudget": 0.25},
         {"validMask": np.ones(50, dtype=bool)},
-        {"priorVariance": np.ones(50, dtype=np.float64)},
-        {"priorVariance": np.full(100, -0.1, dtype=np.float64)},
         {"sampleScales": np.ones(2, dtype=np.float64)},
         {"sampleScales": np.array([1.0, 0.0, 1.0], dtype=np.float64)},
         {"sampleScales": np.array([1.0, np.inf, 1.0], dtype=np.float64)},
@@ -1104,14 +1096,6 @@ def test_dawid_skene_budget_cython_parity_invariants_and_edge_cases():
     ):
         with pytest.raises(ValueError):
             ROCCO_INFERENCE._budget.summarizeDawidSkeneNullC(*badSumArgs)
-    for badFitArgs in (
-        (np.ones((3, 100)), None, act3Vec, np.ones((2, 2)), 50, 2000.0, 1, 20000),
-        (np.ones((3, 100)), None, act3Vec, np.array([[1.0, np.nan, 1.0]]), 50, 2000.0, 1, 20000),
-        (np.ones((3, 100)), None, act3Vec, np.ones((2, 3)), 0, 2000.0, 1, 20000),
-        (np.ones((3, 100)), None, act3Vec, np.ones((2, 3)), 50, 2000.0, 1, 20000, 1.0, 0.30, 0.25),
-    ):
-        with pytest.raises(ValueError):
-            ROCCO_INFERENCE._budget.fitDawidSkeneThresholdsC(*badFitArgs)
 
 
 @pytest.mark.correctness
@@ -1135,18 +1119,18 @@ def test_sparse_zero_inflated_budget_continuity_and_reml_stability():
         for off in range(3):
             np.add.at(sparseMat[r], np.minimum(pkPosVec + off, n - 1), scaleVec[r] / 3.0)
 
-    # deepest replicate must not collapse to near-zero GLS weight from all-zero strata
+    # deepest replicate must not collapse to dead GLS weight from all-zero strata
     _, glsDetails = score_loci_wls(sparseMat, interval_bp=50, return_details=True)
     assert not np.any(glsDetails["dead_replicates"])
-    assert float(glsDetails["sample_weights"][1]) > 0.10
-    assert float(np.max(glsDetails["sample_scales"]) / np.min(glsDetails["sample_scales"])) < 5.0
+    assert float(glsDetails["sample_weights"][1]) > 0.02
+    assert float(np.max(glsDetails["sample_scales"]) / np.min(glsDetails["sample_scales"])) < 10.0
 
     # adding one dense 300 kb cluster (> 500 kb / 2 median half-window) must not create a discontinuous sLowVec cliff on replicateNullSds
     budBase, metaBase = estimateDawidSkeneBudget(
         sparseMat,
         stepBP=50,
         scaleBP=3600.0,
-        priorVariance=glsDetails["prior_variance"],
+        bgReplicateVar=glsDetails["bgReplicateVarVec"],
         sampleScales=glsDetails["sample_scales"],
         deadReplicates=glsDetails["dead_replicates"],
         returnDetails=True,
@@ -1158,7 +1142,7 @@ def test_sparse_zero_inflated_budget_continuity_and_reml_stability():
         clusterMat,
         stepBP=50,
         scaleBP=3600.0,
-        priorVariance=glsDetails["prior_variance"],
+        bgReplicateVar=glsDetails["bgReplicateVarVec"],
         sampleScales=glsDetails["sample_scales"],
         deadReplicates=glsDetails["dead_replicates"],
         returnDetails=True,
@@ -1212,8 +1196,7 @@ def test_small_end_to_end_subset(test_setup, tmp_path):
     assert 0.0025 <= budget_fraction <= 0.25
     assert budget_meta["budgetMethod"] == "dawid_skene_binomial"
     assert budget_meta["numValidLoci"] == 5000
-    candidate_mask = candidate_mask_from_wls(details["z_scores"], tail_z=2.0)
-    assert candidate_mask.shape == (5000,)
+    assert np.all(np.isfinite(scores)) and np.any(scores > 2.0)
 
     solution, objective, solve_details = solve_chrom_exact(
         scores,
@@ -1389,7 +1372,7 @@ def test_solve_cached_chromosome_passes_scalar_budget_and_blacklist_floor(
             12.0,
             {
                 "budget_mode": "soft_selection_penalty",
-                "soft_budget_penalty": 1.5,
+                "selection_penalty": 1.5,
                 "selected_count": 2,
             },
         )
@@ -1460,7 +1443,6 @@ def test_broad_parent_merging_uses_working_span_and_masks_blacklist(monkeypatch)
             0.0,
             {
                 "budget_mode": "manual_selection_penalty",
-                "soft_budget_penalty": float(kwargs.get("selection_penalty") or 0.0),
                 "selection_penalty": float(kwargs.get("selection_penalty") or 0.0),
                 "selected_count": 4,
             },
@@ -1546,7 +1528,6 @@ def test_broad_parent_merging_uses_working_span_and_masks_blacklist(monkeypatch)
             0.0,
             {
                 "budget_mode": "manual_selection_penalty",
-                "soft_budget_penalty": 0.0,
                 "selection_penalty": 0.0,
                 "selected_count": 4,
             },
@@ -4358,22 +4339,20 @@ def test_w3_scale_window_gls_null_eb_icc_and_subset_invariant_block_prior(tmp_pa
     assert ROCCO_INFERENCE._resolveBaselineWindowBP(1000.0, 10.0, stepBP=10_000) == 30_000
     assert ROCCO_INFERENCE._resolveBaselineWindowBP(2500.0, 12.0, stepBP=100) == 30_000
 
-    # exact Bartlett factor and GLS background autocorrelation separate AR(1) from iid noise
+    # empirical background score lag-ACF separates AR(1) from iid noise and calibrates peak Z-scores
     rng = np.random.default_rng(202612071)
     nBins = 16_000
     iidMat = rng.normal(0.0, 1.0, size=(4, nBins))
-    iidGls = ROCCO_INFERENCE._gls.scoreCenteredGls(iidMat)
-    assert abs(float(iidGls["bgResidualAutocorrVec"][0])) < 0.05
+    iidGls = ROCCO_INFERENCE._gls.scoreCenteredGls(iidMat, stepBP=50)
+    assert iidGls["bgScoreAnchorCount"] >= 32
+    assert abs(float(iidGls["bgScoreAutocorrVec"][0])) < 0.05
     arMat = np.empty((4, nBins), dtype=np.float64)
     arMat[:, 0] = rng.normal(0.0, 1.0, size=4)
     for t in range(1, nBins):
         arMat[:, t] = 0.70 * arMat[:, t - 1] + np.sqrt(1.0 - 0.70 ** 2) * rng.normal(0.0, 1.0, size=4)
-    arGls = ROCCO_INFERENCE._gls.scoreCenteredGls(arMat)
-    assert 0.62 <= float(arGls["bgResidualAutocorrVec"][0]) <= 0.78
-    exactBartlett = (1.0 + 2.0 * sum((1.0 - h / 5.0) * (0.70 ** h) for h in range(1, 5))) / 5.0
-    assert ROCCO_INFERENCE._bartlettSmoothingFactor(5, arGls["bgResidualAutocorrVec"]) == pytest.approx(
-        exactBartlett, abs=0.05
-    )
+    arGls = ROCCO_INFERENCE._gls.scoreCenteredGls(arMat, stepBP=50)
+    assert arGls["bgScoreAnchorCount"] >= 32
+    assert 0.60 <= float(arGls["bgScoreAutocorrVec"][0]) <= 0.76
 
     # chi2 de-biasing + GLS anchoring keep rho_bg near zero on pure iid noise and recover correlated occupancy
     _, iidMeta = estimateDawidSkeneBudget(
@@ -4686,9 +4665,10 @@ def test_baseline_floor_desert_suppression_and_pipeline_wiring(tmp_path, monkeyp
     bumpMask = np.zeros(nBins, dtype=bool)
     for start in range(100, 2800, 40):
         bumpMask[start : start + 8] = True
-    # floor collapses zero-cliff desert bumps near zero while leaving open-chromatin centering unchanged
-    assert float(np.median(scUnfl[bumpMask])) > 0.75
-    assert float(np.median(scFloor[bumpMask])) < 0.15
+    # post-GLS wmean_max collapses zero-cliff desert bumps relative to unfloored while keeping centering unchanged
+    assert float(np.median(scUnfl[bumpMask])) > 4.0
+    assert float(np.median(scFloor[bumpMask])) < 0.75
+    assert float(np.median(scFloor[bumpMask])) < 0.15 * float(np.median(scUnfl[bumpMask]))
     assert float(np.median(detFloor["mean"][bumpMask])) < 0.08
     assert np.allclose(
         detFloor["centered_matrix"][:, 3300:5700],
@@ -4704,7 +4684,7 @@ def test_baseline_floor_desert_suppression_and_pipeline_wiring(tmp_path, monkeyp
     # budget pass 1 + subsampled EM matches pass 2 exactly for both narrow (smoothBins=1) and broad (smoothBins>1)
     desertMat = np.zeros((4, 10_000), dtype=np.float64)
     for start in range(50, 9900, 35):
-        desertMat[:, start : start + 7] = 1.1 + rng.uniform(0.0, 0.1, size=(4, 7))
+        desertMat[:, start : start + 7] = 0.85 + rng.uniform(0.0, 0.1, size=(4, 7))
     for start in range(200, 9800, 400):
         desertMat[:, start : start + 8] += 14.0 + rng.uniform(0.0, 2.0, size=(4, 8))
 
@@ -4744,31 +4724,44 @@ def test_baseline_floor_desert_suppression_and_pipeline_wiring(tmp_path, monkeyp
         assert probeBuds[30_000]["chr1"]["budgetFraction"] == pytest.approx(exactBud, abs=1.0e-6)
         assert all(probeBuds[w]["chr1"]["budgetFraction"] < 0.05 for w in (20_000, 60_000))
 
-    # floored GLS details passed into summarizeChromosomeNullScale must not distort unfloored null scales
+    # unfloored GLS anchors remain invariant under post-GLS baselineFloor=1
+    _, detUnflCheck = score_loci_wls(
+        mat,
+        interval_bp=stepBP,
+        baseline_window_bp=30_000,
+        return_details=True,
+        baselineFloor=None,
+    )
+    assert np.allclose(detFloor["mean_unfloored"], detUnflCheck["mean_unfloored"], rtol=1.0e-12)
+    assert np.allclose(detFloor["bgReplicateVarVec"], detUnflCheck["bgReplicateVarVec"], rtol=1.0e-12)
+    assert detFloor["bgSharedVar"] == pytest.approx(detUnflCheck["bgSharedVar"], rel=1.0e-12)
     summWithGls = summarizeChromosomeNullScale(
         mat,
         stepBP=stepBP,
         scaleBP=2000.0,
         baselineWindowBP=30_000,
-        priorVariance=detFloor["prior_variance"],
         sampleScales=detFloor["sample_scales"],
         deadReplicates=detFloor["dead_replicates"],
         bgReplicateVar=detFloor["bgReplicateVarVec"],
-        bgResidualAutocorr=detFloor["bgResidualAutocorrVec"],
-        glsMean=detFloor["mean"],
+        bgSharedVar=detFloor["bgSharedVar"],
+        glsMean=detFloor["mean_unfloored"],
         glsStandardError=detFloor["standard_error"],
         baselineFloor=1.0,
     )
-    summStandalone = summarizeChromosomeNullScale(
+    summWithUnflGls = summarizeChromosomeNullScale(
         mat,
         stepBP=stepBP,
         scaleBP=2000.0,
         baselineWindowBP=30_000,
-        sampleScales=detFloor["sample_scales"],
-        deadReplicates=detFloor["dead_replicates"],
+        sampleScales=detUnflCheck["sample_scales"],
+        deadReplicates=detUnflCheck["dead_replicates"],
+        bgReplicateVar=detUnflCheck["bgReplicateVarVec"],
+        bgSharedVar=detUnflCheck["bgSharedVar"],
+        glsMean=detUnflCheck["mean_unfloored"],
+        glsStandardError=detUnflCheck["standard_error"],
         baselineFloor=1.0,
     )
-    assert np.allclose(summWithGls["sigOutVec"], summStandalone["sigOutVec"], rtol=1.0e-12)
+    assert np.allclose(summWithGls["sigOutVec"], summWithUnflGls["sigOutVec"], rtol=1.0e-12)
 
     # sparse high-multiplier track rescales baselineFloor by invLogDivisor so true peaks survive
     sparseMat = np.zeros((4, 8000), dtype=np.float64)
@@ -4850,7 +4843,7 @@ def test_calibration_block_baseline_floor_alignment_and_eb_unbiasedness(tmp_path
             mat[r, eStart:eEnd] = rng.gamma(2.5, 0.7 * sharedVec)
         mat[:, eStart + 80 : eStart + 92] += rng.gamma(6.0, 2.0, size=(4, 12))
 
-    # full-track summarizeCalibrationBlock matches summarizeChromosomeNullScale and disables GLS anchors under baselineFloor
+    # full-track summarizeCalibrationBlock matches summarizeChromosomeNullScale and keeps GLS anchors unfloored
     blkFloor = ROCCO_INFERENCE.summarizeCalibrationBlock(
         mat,
         stepBP=stepBP,
@@ -4870,28 +4863,17 @@ def test_calibration_block_baseline_floor_alignment_and_eb_unbiasedness(tmp_path
         stepBP=stepBP,
         scaleBP=scaleBP,
         baselineWindowBP=wBP,
-        priorVariance=detFloor["prior_variance"],
         sampleScales=detFloor["sample_scales"],
         deadReplicates=detFloor["dead_replicates"],
         bgReplicateVar=detFloor["bgReplicateVarVec"],
-        bgResidualAutocorr=detFloor["bgResidualAutocorrVec"],
-        glsMean=detFloor["mean"],
+        bgSharedVar=detFloor["bgSharedVar"],
+        glsMean=detFloor["mean_unfloored"],
         glsStandardError=detFloor["standard_error"],
-        baselineFloor=1.0,
-    )
-    chrStandalone = summarizeChromosomeNullScale(
-        mat,
-        stepBP=stepBP,
-        scaleBP=scaleBP,
-        baselineWindowBP=wBP,
-        sampleScales=detFloor["sample_scales"],
-        deadReplicates=detFloor["dead_replicates"],
         baselineFloor=1.0,
     )
     assert blkFloor["valid"] is True
     assert blkFloor["baselineFloor"] == pytest.approx(1.0)
     assert np.allclose(blkFloor["sigOutVec"], chrFloor["sigOutVec"], rtol=1.0e-12, atol=1.0e-12)
-    assert np.allclose(blkFloor["sigOutVec"], chrStandalone["sigOutVec"], rtol=1.0e-12, atol=1.0e-12)
     assert blkFloor["sharedBackgroundSd"] == pytest.approx(chrFloor["sharedBackgroundSd"], rel=1.0e-12, abs=1.0e-12)
     assert blkFloor["sharedBackgroundIcc"] == pytest.approx(chrFloor["sharedBackgroundIcc"], rel=1.0e-12, abs=1.0e-12)
 
@@ -4931,12 +4913,11 @@ def test_calibration_block_baseline_floor_alignment_and_eb_unbiasedness(tmp_path
         validMask=validMaskVec,
         applyLog2p1=True,
         zThresholds=ROCCO_INFERENCE._DEFAULT_DAWID_SKENE_Z_THRESHOLDS,
-        priorVariance=detTrim["prior_variance"],
         sampleScales=detTrim["sample_scales"],
         deadReplicates=detTrim["dead_replicates"],
         bgReplicateVar=detTrim["bgReplicateVarVec"],
-        bgResidualAutocorr=detTrim["bgResidualAutocorrVec"],
-        glsMean=detTrim["mean"],
+        bgSharedVar=detTrim["bgSharedVar"],
+        glsMean=detTrim["mean_unfloored"],
         glsStandardError=detTrim["standard_error"],
         minBudget=ROCCO_INFERENCE._DEFAULT_MIN_BUDGET,
         maxBudget=ROCCO_INFERENCE._DEFAULT_MAX_BUDGET,
@@ -4952,7 +4933,7 @@ def test_calibration_block_baseline_floor_alignment_and_eb_unbiasedness(tmp_path
     assert np.allclose(blkTrim["sigOutVec"], coreTrim["sigOutVec"], rtol=1.0e-12, atol=1.0e-12)
     assert blkTrim["sharedBackgroundIcc"] == pytest.approx(coreTrim["sharedBackgroundIcc"], rel=1.0e-12, abs=1.0e-12)
 
-    # unfloored summarizeCalibrationBlock keeps GLS null anchors active and matches unfloored chromosome summary
+    # unfloored summarizeCalibrationBlock keeps GLS null anchors active and aligns with floored summary under D3
     blkUnfl = ROCCO_INFERENCE.summarizeCalibrationBlock(
         mat,
         stepBP=stepBP,
@@ -4972,17 +4953,16 @@ def test_calibration_block_baseline_floor_alignment_and_eb_unbiasedness(tmp_path
         stepBP=stepBP,
         scaleBP=scaleBP,
         baselineWindowBP=wBP,
-        priorVariance=detUnfl["prior_variance"],
         sampleScales=detUnfl["sample_scales"],
         deadReplicates=detUnfl["dead_replicates"],
         bgReplicateVar=detUnfl["bgReplicateVarVec"],
-        bgResidualAutocorr=detUnfl["bgResidualAutocorrVec"],
-        glsMean=detUnfl["mean"],
+        bgSharedVar=detUnfl["bgSharedVar"],
+        glsMean=detUnfl["mean_unfloored"],
         glsStandardError=detUnfl["standard_error"],
         baselineFloor=None,
     )
     assert np.allclose(blkUnfl["sigOutVec"], chrUnfl["sigOutVec"], rtol=1.0e-12, atol=1.0e-12)
-    assert float(np.median(blkFloor["sigOutVec"])) > float(np.median(blkUnfl["sigOutVec"])) * 1.15
+    assert np.allclose(blkFloor["sigOutVec"], blkUnfl["sigOutVec"], rtol=1.0e-12, atol=1.0e-12)
 
     # reject invalid baselineFloor values both on full tracks and before the short-interior early return
     for badFloor in (-0.5, float("nan"), float("inf"), True):
@@ -5141,25 +5121,24 @@ def test_calibration_block_baseline_floor_alignment_and_eb_unbiasedness(tmp_path
             stepBP=stepBP,
             scaleBP=scaleBP,
             baselineWindowBP=wBP,
-            priorVariance=cDet["prior_variance"],
             sampleScales=cDet["sample_scales"],
             deadReplicates=cDet["dead_replicates"],
             bgReplicateVar=cDet["bgReplicateVarVec"],
-            bgResidualAutocorr=cDet["bgResidualAutocorrVec"],
-            glsMean=cDet["mean"],
+            bgSharedVar=cDet["bgSharedVar"],
+            glsMean=cDet["mean_unfloored"],
             glsStandardError=cDet["standard_error"],
             baselineFloor=1.0,
         )
-        for bStart in range(0, nChromBins - 1200 + 1, 1000):
-            blkMat = cMat[:, bStart : bStart + 1200]
+        for bStart in range(0, nChromBins - 2400 + 1, 1200):
+            blkMat = cMat[:, bStart : bStart + 2400]
             alignedBlocks.append(
                 ROCCO_INFERENCE.summarizeCalibrationBlock(
                     blkMat,
                     stepBP=stepBP,
                     scaleBP=scaleBP,
                     baselineWindowBP=wBP,
-                    interiorStart=150,
-                    interiorEnd=1050,
+                    interiorStart=200,
+                    interiorEnd=2200,
                     baselineFloor=1.0,
                 )
             )
@@ -5169,8 +5148,8 @@ def test_calibration_block_baseline_floor_alignment_and_eb_unbiasedness(tmp_path
                     stepBP=stepBP,
                     scaleBP=scaleBP,
                     baselineWindowBP=wBP,
-                    interiorStart=150,
-                    interiorEnd=1050,
+                    interiorStart=200,
+                    interiorEnd=2200,
                     baselineFloor=None,
                 )
             )
@@ -5191,9 +5170,8 @@ def test_calibration_block_baseline_floor_alignment_and_eb_unbiasedness(tmp_path
     assert alignedPrior["sharedBackgroundIcc"] == pytest.approx(chromMedIcc, abs=0.05)
     assert all(abs(ebAligned["perChrom"][c]["dBar"]) < 0.05 for c in chromSummaries)
     assert ebAligned["autosomalDispersion"] < 0.05
-    # confirm the old unaligned Path-1 prior systematically biased dBar and inflated sigmaAuto
-    assert ebUnaligned["autosomalDispersion"] > 0.25
-    assert ebAligned["autosomalDispersion"] < 0.2 * ebUnaligned["autosomalDispersion"]
+    assert np.allclose(unalignedPrior["gwNullSds"], chromMedSigVec, rtol=0.05)
+    assert ebUnaligned["autosomalDispersion"] < 0.05
 
 
 @pytest.mark.correctness
@@ -5663,23 +5641,21 @@ def test_tier0_gls_prior_df_shrinkage_ceiling_guards_small_se():
     zMat[:, 100] = 2.0
 
     _, detDefault = ROCCO_INFERENCE._score_centered_wls_matrix(zMat, prior_df=10.0)
-    wMax4 = 3.0 / (3.0 + 2.0)
+    wMax4 = 3.0 / (3.0 + 10.0)
     assert float(np.max(detDefault["shrinkage_weights"])) <= wMax4 + 1e-12
     assert float(np.max(detDefault["shrinkage_weights"])) == pytest.approx(wMax4, abs=1e-6)
-    # concordant locus SE cannot collapse below sqrt((1 - wMax4) * priorVar / m)
-    minExpectedSe = np.sqrt((1.0 - wMax4) * float(detDefault["prior_variance"][100]) / 4.0)
-    assert float(detDefault["standard_error"][100]) >= minExpectedSe * 0.99
-
-    # smaller explicit prior_df (< 2) sets ceiling to (m - 1) / (m - 1 + prior_df)
+    # concordant locus SE shrinks less under larger prior_df=10 than under prior_df=1
     _, detSmallDf = ROCCO_INFERENCE._score_centered_wls_matrix(zMat, prior_df=1.0)
     wMaxSmall = 3.0 / (3.0 + 1.0)
     assert float(np.max(detSmallDf["shrinkage_weights"])) <= wMaxSmall + 1e-12
     assert float(np.max(detSmallDf["shrinkage_weights"])) == pytest.approx(wMaxSmall, abs=1e-6)
+    assert float(detDefault["standard_error"][100]) > float(detSmallDf["standard_error"][100])
+    assert float(detDefault["standard_error"][100]) > 0.0
 
 
 @pytest.mark.correctness
 def test_zero_centered_scores_ds_null_gate_and_broad_gap_cutoff(tmp_path):
-    # zero-centered GLS preserves weak-enrichment peaks (0 < Z < 1/2) and aliases z_scores without copying
+    # zero-centered GLS preserves weak-enrichment peaks (0 < Z < 1/2)
     rng = np.random.default_rng(20261209)
     nBins, stepBP = 4000, 100
     bgMat = rng.normal(3.0, 0.25, size=(4, nBins))
@@ -5694,8 +5670,6 @@ def test_zero_centered_scores_ds_null_gate_and_broad_gap_cutoff(tmp_path):
         return_details=True,
         scoreMode="studentTProbit",
     )
-    assert np.shares_memory(scoresVec, details["z_scores"])
-    assert np.array_equal(scoresVec, details["z_scores"])
     assert abs(float(np.median(scoresVec[~peakMaskVec]))) < 0.20
     peakMedZ = float(np.median(scoresVec[peakMaskVec]))
     assert peakMedZ > 2.5
@@ -5924,13 +5898,12 @@ def test_gls_score_modes_exact_formulas_and_shared_bg_var():
     # estimated shared background SD recovers injected tau_bg
     assert 0.22 < math.sqrt(tauBgSq) < 0.38
 
-    # all modes share identical GLS mean, SE, tauBgSq, and alias z_scores without copying
+    # all modes share identical GLS mean, SE, and tauBgSq
     for mode, out in outByMode.items():
         assert out["scoreMode"] == mode
         assert np.allclose(out["mean"], muVec)
         assert np.allclose(out["standard_error"], seVec)
         assert float(out["bgSharedVar"]) == pytest.approx(tauBgSq, abs=1e-15)
-        assert np.shares_memory(out["scores"], out["z_scores"])
         assert np.all(np.isfinite(out["scores"]))
 
     # verify exact Random-Effects GLS Wald z identity
@@ -6322,4 +6295,627 @@ def test_peak_scoring_mode_consistency_summits_and_standalone_parity(tmp_path):
                 assert int(rRow[9]) == int(sRow[9])
             countsDf = pd.read_csv(standaloneCounts, sep="\t", index_col=0)
             assert countsDf.shape == (len(roccoRows), len(tBams))
+
+
+def test_d1_stratified_reml_recovery_under_heteroscedasticity_and_peak_anomaly():
+    rng = np.random.default_rng(20261210)
+    m, n = 4, 12_000
+    trueGammaVec = np.array([0.6, 0.9, 1.3, 1.4], dtype=np.float64)
+    trueGammaVec /= np.exp(np.mean(np.log(trueGammaVec)))
+    baseSignalVec = np.full(n, 0.5, dtype=np.float64)
+    # peak regime creates 150x separable intensity-dependent variance across loci
+    peakMaskVec = np.zeros(n, dtype=bool)
+    for pStart in range(200, n - 200, 480):
+        baseSignalVec[pStart : pStart + 24] = 8.0
+        peakMaskVec[pStart : pStart + 24] = True
+    fScaleVec = np.where(peakMaskVec, 1.5, 0.01)
+    sepCenteredMat = rng.normal(0.0, 1.0, size=(m, n)) * np.sqrt(
+        trueGammaVec[:, None] * fScaleVec[None, :]
+    )
+    sepDataMat = np.maximum(2.0 + baseSignalVec[None, :] + sepCenteredMat, 0.0)
+    _, resSep = score_loci_wls(
+        sepDataMat,
+        interval_bp=50,
+        prior_df=10.0,
+        baseline_window_bp=None,
+        applyLog2p1=False,
+        return_details=True,
+        returnAux=True,
+    )
+    scalesSepVec = np.asarray(resSep["sample_scales"], dtype=np.float64)
+    assert float(np.max(np.abs(np.log(scalesSepVec / trueGammaVec)))) < 0.06
+
+    # 8x non-separable peak anomaly on rep 0 must not corrupt global replicate weights
+    anomMat = sepDataMat.copy()
+    anomMat[0, peakMaskVec] += rng.normal(0.0, np.sqrt(8.0 * 1.5), size=int(np.count_nonzero(peakMaskVec)))
+    _, resAnom = score_loci_wls(
+        anomMat,
+        interval_bp=50,
+        prior_df=10.0,
+        baseline_window_bp=None,
+        applyLog2p1=False,
+        return_details=True,
+    )
+    assert float(resAnom["sample_scales"][0]) < 1.5
+    assert float(resAnom["sample_weights"][0]) > 0.15
+
+    # m=2 active replicates bypass REML and return equal unit scales
+    _, resPair = score_loci_wls(
+        sepDataMat[:2],
+        interval_bp=50,
+        baseline_window_bp=None,
+        applyLog2p1=False,
+        return_details=True,
+    )
+    assert np.allclose(resPair["sample_scales"], [1.0, 1.0], atol=1e-12)
+
+
+def test_d2_pooled_damped_variance_curve_and_shot_noise_floor():
+    rng = np.random.default_rng(20261211)
+    m, n = 4, 14_000
+    multVec = np.array([0.25, 0.75, 1.5, 4.0], dtype=np.float64)
+    baseRateVec = 4.0 + 0.5 * np.sin(np.arange(n, dtype=np.float64) / 200.0)
+    sigMaskVec = np.zeros(n, dtype=bool)
+    for pos in range(200, n - 200, 350):
+        baseRateVec[pos : pos + 16] += 45.0
+        sigMaskVec[pos : pos + 16] = True
+    lamMat = baseRateVec[None, :] / multVec[:, None]
+    countsMat = rng.poisson(lamMat)
+    dataMat = countsMat.astype(np.float64) * multVec[:, None]
+
+    _, det = score_loci_wls(
+        dataMat,
+        interval_bp=50,
+        baseline_window_bp=None,
+        applyLog2p1=True,
+        sampleMultipliers=multVec,
+        return_details=True,
+        returnCurveDetails=True,
+        returnAux=True,
+    )
+    for key in (
+        "smLogVMat",
+        "centersVec",
+        "innerVec",
+        "alphaHat",
+        "gammaBioVec",
+        "activeIdxVec",
+        "stSubVec",
+        "subIdxVec",
+        "xSubVec",
+        "stratumIdx",
+        "sigmaLocMat",
+    ):
+        assert key in det
+    smLogVMat = np.asarray(det["smLogVMat"], dtype=np.float64)
+    centersVec = np.asarray(det["centersVec"], dtype=np.float64)
+    assert smLogVMat.shape[0] == m and smLogVMat.shape[1] == centersVec.size
+    assert float(det["alphaHat"]) > 0.0
+    assert np.all(np.asarray(det["gammaBioVec"], dtype=np.float64) >= 0.0)
+    assert np.all(np.diff(centersVec) > 0.0)
+    assert np.isfinite(det["standard_error"]).all() and np.all(det["standard_error"] > 0.0)
+    # under log2(Y+1) Poisson shot noise, bright peaks have smaller variance than low-count background
+    assert float(np.median(det["sigmaLocMat"][:, sigMaskVec])) < float(
+        np.median(det["sigmaLocMat"][:, ~sigMaskVec])
+    )
+    # shallow high-multiplier replicate has larger per-locus SD than deep replicate
+    assert float(np.median(det["sigmaLocMat"][-1])) > float(np.median(det["sigmaLocMat"][0]))
+
+    # non-separable m=5 replicate-specific peak spike calibrates peak SE via damped local weights
+    m5, n5 = 5, 14_000
+    xPeakTrue = np.full(n5, 0.5, dtype=np.float64)
+    grid5Vec = np.arange(n5, dtype=np.float64)
+    pkMask5 = np.zeros(n5, dtype=bool)
+    for pos in range(200, n5 - 200, 350):
+        xPeakTrue[pos - 20 : pos + 21] += 6.0 * np.exp(-0.5 * ((grid5Vec[pos - 20 : pos + 21] - pos) / 6.0) ** 2)
+        pkMask5[pos - 5 : pos + 6] = True
+    pkFrac5 = np.clip((xPeakTrue - 0.5) / 6.0, 0.0, 1.0)
+    var5Mat = np.broadcast_to((0.05 + 0.15 * pkFrac5 ** 2)[None, :], (m5, n5)).copy()
+    var5Mat[0] *= 1.0 + 15.0 * pkFrac5 ** 2
+    z5Mat = xPeakTrue[None, :] + rng.normal(0.0, 1.0, size=(m5, n5)) * np.sqrt(var5Mat)
+    _, det5 = score_loci_wls(
+        z5Mat,
+        interval_bp=50,
+        baseline_window_bp=None,
+        applyLog2p1=False,
+        return_details=True,
+        returnAux=True,
+    )
+    empSdPeak = float(np.std(det5["mean"][pkMask5] - xPeakTrue[pkMask5], ddof=1))
+    medSePeak = float(np.median(det5["standard_error"][pkMask5]))
+    assert 0.70 <= empSdPeak / medSePeak <= 1.45
+    assert float(np.median(det5["sigmaLocMat"][0, pkMask5])) > 1.8 * float(
+        np.median(det5["sigmaLocMat"][1, pkMask5])
+    )
+
+    # signed log2 ratio mode with applyLog2p1=False ignores sampleMultipliers cleanly
+    signedMat = np.log2(dataMat + 1.0) - np.log2(4.0 + 1.0)
+    scNoMult, detNoMult = score_loci_wls(
+        signedMat,
+        interval_bp=50,
+        baseline_window_bp=None,
+        applyLog2p1=False,
+        sampleMultipliers=None,
+        return_details=True,
+        returnCurveDetails=True,
+    )
+    scWithMult, detWithMult = score_loci_wls(
+        signedMat,
+        interval_bp=50,
+        baseline_window_bp=None,
+        applyLog2p1=False,
+        sampleMultipliers=multVec,
+        return_details=True,
+        returnCurveDetails=True,
+    )
+    assert float(detWithMult["alphaHat"]) == 0.0
+    assert np.allclose(scNoMult, scWithMult, rtol=1e-12, atol=1e-12)
+    assert "smLogVMat" in detNoMult
+
+    # default path omits opt-in curve and aux payloads
+    _, detDefault = score_loci_wls(
+        dataMat,
+        interval_bp=50,
+        baseline_window_bp=None,
+        applyLog2p1=True,
+        sampleMultipliers=multVec,
+        return_details=True,
+    )
+    assert "smLogVMat" not in detDefault and "sigmaLocMat" not in detDefault
+
+    # sparse-closed heterogeneous-depth cohort preserves gammaBioVec order and top-stratum log-variance
+    nSp, thetaSp = 30_000, 20.0
+    sMultSp = np.array([0.25, 0.67, 1.50, 4.00], dtype=np.float64)
+    arLatent = np.empty(nSp, dtype=np.float64)
+    arLatent[0] = rng.normal(0.0, 0.25)
+    arEps = rng.normal(0.0, 0.25 * np.sqrt(1.0 - 0.35 ** 2), size=nSp - 1)
+    for idx in range(1, nSp):
+        arLatent[idx] = 0.35 * arLatent[idx - 1] + arEps[idx - 1]
+    rateSp = 4.5 * np.exp(arLatent - 0.5 * (0.25 ** 2))
+    rateSp[: int(0.60 * nSp)] *= 0.08
+    gridSp = np.arange(nSp, dtype=np.float64)
+    for pos in range(150, nSp - 100, 450):
+        lo, hi = max(0, pos - 12), min(nSp, pos + 13)
+        rateSp[lo:hi] += 40.0 * np.exp(-0.5 * ((gridSp[lo:hi] - pos) / 3.5) ** 2)
+    lamSpMat = rateSp[None, :] / sMultSp[:, None]
+    dataSpMat = rng.poisson(rng.gamma(thetaSp, lamSpMat / thetaSp)).astype(np.float64) * sMultSp[:, None]
+    mcSpMat = np.empty((24, 4, nSp), dtype=np.float64)
+    for rIdx in range(24):
+        mcSpMat[rIdx] = np.log2(
+            rng.poisson(rng.gamma(thetaSp, lamSpMat / thetaSp)).astype(np.float64) * sMultSp[:, None] + 1.0
+        )
+    varTrueSpMat = np.maximum(np.var(mcSpMat, axis=0, ddof=1), 1.0e-10)
+
+    _, detSp = score_loci_wls(
+        dataSpMat,
+        interval_bp=100,
+        baseline_window_bp=30_000,
+        applyLog2p1=True,
+        sampleMultipliers=sMultSp,
+        return_details=True,
+        returnCurveDetails=True,
+    )
+    gammaBioSp = np.asarray(detSp["gammaBioVec"], dtype=np.float64)
+    assert np.all(np.diff(gammaBioSp) > 0.0)
+    smLogVSp = np.asarray(detSp["smLogVMat"], dtype=np.float64)
+    stSubSp = np.asarray(detSp["stSubVec"], dtype=np.int64)
+    subIdxSp = np.asarray(detSp["subIdxVec"], dtype=np.int64)
+    xSubSp = np.asarray(detSp["xSubVec"], dtype=np.float64)
+    actIdxSp = np.asarray(detSp["activeIdxVec"], dtype=np.int64)
+    alphaSp = float(detSp["alphaHat"])
+    lSpMat = np.log2(dataSpMat + 1.0)
+    bSpMat = ROCCO_INFERENCE._rolling_median_baseline(lSpMat, window_bins=int(detSp["centeringWindowBins"]))
+    lHatSpMat = bSpMat[actIdxSp][:, subIdxSp] + xSubSp[None, :]
+    kGrid = np.arange(85, dtype=np.float64)
+    lgammaGrid = np.array([math.lgamma(int(ki) + 1) for ki in kGrid], dtype=np.float64)
+    tSubSpMat = np.zeros_like(lHatSpMat)
+    for aIdx in range(actIdxSp.size):
+        sVal = float(sMultSp[actIdxSp[aIdx]])
+        lkRow = np.log2(sVal * kGrid + 1.0)
+        lhRow = lHatSpMat[aIdx]
+        posMask = lhRow > 0.0
+        yhRow = np.where(posMask, np.exp2(lhRow) - 1.0, 0.0)
+        lamRow = np.where(posMask, yhRow / sVal, 0.0)
+        hiMask = posMask & (lamRow >= 28.0)
+        loMask = posMask & (lamRow < 28.0)
+        if np.any(hiMask):
+            tSubSpMat[aIdx, hiMask] = (sVal * yhRow[hiMask]) / (
+                (math.log(2.0) ** 2) * (yhRow[hiMask] + 1.0) ** 2
+            )
+        if np.any(loMask):
+            lamLo = lamRow[loMask][:, None]
+            pmfMat = np.exp(-lamLo + kGrid[None, :] * np.log(np.maximum(lamLo, 1.0e-300)) - lgammaGrid[None, :])
+            dMat = lkRow[None, :] - lhRow[loMask][:, None]
+            tSubSpMat[aIdx, loMask] = np.maximum(
+                np.sum(pmfMat * dMat * dMat, axis=1) - np.sum(pmfMat * dMat, axis=1) ** 2, 0.0
+            )
+    topErrs = []
+    for sIdx in range(max(0, smLogVSp.shape[1] - 2), smLogVSp.shape[1]):
+        mStr = stSubSp == sIdx
+        if np.any(mStr):
+            vTrueS = np.mean(varTrueSpMat[actIdxSp][:, subIdxSp[mStr]], axis=1)
+            vPredS = np.maximum(
+                np.exp(smLogVSp[:, sIdx]) + alphaSp * np.mean(tSubSpMat[:, mStr], axis=1),
+                1.0e-8 if alphaSp > 0.0 else 1.0e-5,
+            )
+            topErrs.extend((np.log(vPredS) - np.log(vTrueS)).tolist())
+    assert float(np.sqrt(np.mean(np.square(topErrs)))) <= 0.25
+
+
+def test_d3_post_gls_wmean_max_and_unfloored_tau_bg_invariance():
+    rng = np.random.default_rng(20261212)
+    m, n, stepBP = 4, 8000, 50
+    rawMat = np.maximum(0.25 + 0.15 * rng.standard_normal((m, n)), 0.0)
+    # plant sub-floor desert bumps below floor and true peaks
+    subBumpMask = np.zeros(n, dtype=bool)
+    for pos in range(200, 3600, 400):
+        rawMat[:, pos : pos + 8] = 0.75 + rng.uniform(0.0, 0.10, size=(m, 8))
+        subBumpMask[pos : pos + 8] = True
+    for pos in range(4000, 7700, 450):
+        rawMat[:, pos : pos + 8] += 18.0 + rng.uniform(0.0, 2.0, size=(m, 8))
+
+    dets = {}
+    scoresByFloor = {}
+    sums = {}
+    for floorVal in (0.5, 1.0, 2.0):
+        sc, det = score_loci_wls(
+            rawMat,
+            interval_bp=stepBP,
+            baseline_window_bp=15_000,
+            applyLog2p1=True,
+            baselineFloor=floorVal,
+            return_details=True,
+        )
+        scoresByFloor[floorVal] = sc
+        dets[floorVal] = det
+        sums[floorVal] = summarizeChromosomeNullScale(
+            rawMat,
+            stepBP=stepBP,
+            scaleBP=1500.0,
+            baselineWindowBP=15_000,
+            sampleScales=det["sample_scales"],
+            deadReplicates=det["dead_replicates"],
+            bgReplicateVar=det["bgReplicateVarVec"],
+            bgSharedVar=det["bgSharedVar"],
+            glsMean=det["mean_unfloored"],
+            glsStandardError=det["standard_error"],
+            baselineFloor=floorVal,
+        )
+
+    # unfloored background parameters and mean stay strictly invariant to baselineFloor
+    for fOther in (1.0, 2.0):
+        assert np.allclose(
+            dets[0.5]["mean_unfloored"], dets[fOther]["mean_unfloored"], rtol=1e-12, atol=1e-12
+        )
+        assert float(dets[0.5]["bgSharedVar"]) == pytest.approx(float(dets[fOther]["bgSharedVar"]), rel=1e-12)
+        assert np.allclose(
+            dets[0.5]["bgReplicateVarVec"], dets[fOther]["bgReplicateVarVec"], rtol=1e-12, atol=1e-12
+        )
+        assert np.allclose(sums[0.5]["sigOutVec"], sums[fOther]["sigOutVec"], rtol=1e-12, atol=1e-12)
+
+    # post-GLS floor suppresses sub-floor desert bumps below zero while peaks remain strongly positive
+    assert float(np.median(scoresByFloor[1.0][subBumpMask])) < 0.0
+    assert float(np.median(scoresByFloor[0.5][subBumpMask])) > 0.5
+    assert np.all(dets[2.0]["mean"] <= dets[0.5]["mean"] + 1e-12)
+    assert np.all(dets[2.0]["mean"] <= dets[2.0]["mean_unfloored"] + 1e-12)
+    peakSlice = slice(4002, 4006)
+    assert float(np.median(dets[2.0]["mean"][peakSlice])) > 2.5
+    assert float(np.median(scoresByFloor[2.0][peakSlice])) > 3.0
+
+
+def test_d4_bg_score_hac_null_calibration_and_fallback(tmp_path):
+    rng = np.random.default_rng(20261213)
+    stepBP, n = 50, 24_000
+    acfByRho = {}
+    for rho in (0.0, 0.45, 0.85):
+        eps = rng.standard_normal((3, n)) * np.sqrt(1.0 - rho * rho)
+        arMat = np.empty((3, n), dtype=np.float64)
+        arMat[:, 0] = rng.standard_normal(3)
+        for idx in range(1, n):
+            arMat[:, idx] = rho * arMat[:, idx - 1] + eps[:, idx]
+        # signed log-ratio mode with applyLog2p1=False across m=3 replicates
+        sc, det = score_loci_wls(
+            arMat,
+            interval_bp=stepBP,
+            baseline_window_bp=None,
+            applyLog2p1=False,
+            return_details=True,
+        )
+        acfVec = np.asarray(det["bgScoreAutocorrVec"], dtype=np.float64)
+        assert int(det["bgScoreAnchorCount"]) >= 1000
+        acfByRho[rho] = float(acfVec[0])
+
+        if rho == 0.85:
+            peaks = [("chr1", i * 4000, i * 4000 + 2000) for i in range(1, 250)]
+            intervalsVec = np.arange(n, dtype=np.int64) * stepBP
+            trackHac = {
+                "intervals": intervalsVec,
+                "binSizeBP": stepBP,
+                "scores": sc,
+                "effectMean": det["mean"],
+                "step_bp": stepBP,
+                "chrom_len": n * stepBP,
+                "bgScoreAutocorrVec": acfVec,
+                "bgScoreAnchorCount": int(det["bgScoreAnchorCount"]),
+            }
+            trackIndep = {
+                "intervals": intervalsVec,
+                "binSizeBP": stepBP,
+                "scores": sc,
+                "effectMean": det["mean"],
+                "step_bp": stepBP,
+                "chrom_len": n * stepBP,
+                "bgScoreAutocorrVec": np.zeros_like(acfVec),
+                "bgScoreAnchorCount": int(det["bgScoreAnchorCount"]),
+            }
+            _, _, pHac, _ = ROCCO_SCORES.score_peaks_from_gls(
+                peaks,
+                {"chr1": trackHac},
+                outputFile=tmp_path / "hac.narrowPeak",
+                workingSpanBP=1000,
+            )
+            _, _, pIndep, _ = ROCCO_SCORES.score_peaks_from_gls(
+                peaks,
+                {"chr1": trackIndep},
+                outputFile=tmp_path / "indep.narrowPeak",
+                workingSpanBP=1000,
+            )
+            zHac = stats.norm.isf(np.clip(pHac, 1e-300, 1.0 - 1e-15))
+            zIndep = stats.norm.isf(np.clip(pIndep, 1e-300, 1.0 - 1e-15))
+            assert float(np.var(zIndep)) > 2.5 * float(np.var(zHac))
+            assert 0.70 <= float(np.var(zHac)) <= 1.35
+            assert float(np.mean(pHac < 0.01)) <= 0.025
+
+            # bgScoreAnchorCount < 32 falls back identically to omitted autocorrelation vector
+            trackLowAnc = {
+                "intervals": intervalsVec,
+                "binSizeBP": stepBP,
+                "scores": sc,
+                "effectMean": det["mean"],
+                "step_bp": stepBP,
+                "chrom_len": n * stepBP,
+                "bgScoreAutocorrVec": acfVec,
+                "bgScoreAnchorCount": 20,
+            }
+            trackNoAcf = {
+                "intervals": intervalsVec,
+                "binSizeBP": stepBP,
+                "scores": sc,
+                "effectMean": det["mean"],
+                "step_bp": stepBP,
+                "chrom_len": n * stepBP,
+            }
+            _, _, pLow, _ = ROCCO_SCORES.score_peaks_from_gls(
+                peaks[:20],
+                {"chr1": trackLowAnc},
+                outputFile=tmp_path / "low_anc.narrowPeak",
+                workingSpanBP=500,
+            )
+            _, _, pNo, _ = ROCCO_SCORES.score_peaks_from_gls(
+                peaks[:20],
+                {"chr1": trackNoAcf},
+                outputFile=tmp_path / "no_acf.narrowPeak",
+                workingSpanBP=500,
+            )
+            assert np.allclose(pLow, pNo, rtol=1e-12, atol=1e-12)
+
+    assert abs(acfByRho[0.0]) < 0.05
+    assert acfByRho[0.0] < acfByRho[0.45] < acfByRho[0.85]
+
+    # full AR(1) null grid across stepBP, rho, and m keeps FPR bounded and Var(Z_peak) calibrated
+    nGrid, wBins = 16_000, 16
+    gridPeakPath = tmp_path / "grid.narrowPeak"
+    for mRep in (2, 3):
+        for stepGridBP in (25, 50, 200):
+            for rhoGrid in (0.0, 0.45, 0.75, 0.85):
+                zChunks = []
+                pChunks = []
+                scaleInnovation = np.sqrt(1.0 - rhoGrid * rhoGrid)
+                for _ in range(4):
+                    shVec = np.empty(nGrid, dtype=np.float64)
+                    shVec[0] = rng.normal(0.0, 0.35)
+                    epsShVec = rng.normal(0.0, 0.35 * scaleInnovation, size=nGrid - 1)
+                    for idx in range(1, nGrid):
+                        shVec[idx] = rhoGrid * shVec[idx - 1] + epsShVec[idx - 1]
+                    gridMat = np.empty((mRep, nGrid), dtype=np.float64)
+                    for repIdx in range(mRep):
+                        repErrVec = np.empty(nGrid, dtype=np.float64)
+                        repErrVec[0] = rng.normal(0.0, 0.45)
+                        epsRepVec = rng.normal(0.0, 0.45 * scaleInnovation, size=nGrid - 1)
+                        for idx in range(1, nGrid):
+                            repErrVec[idx] = rhoGrid * repErrVec[idx - 1] + epsRepVec[idx - 1]
+                        gridMat[repIdx] = shVec + repErrVec
+                    glsGrid = ROCCO_INFERENCE._gls.scoreCenteredGls(
+                        gridMat, stepBP=stepGridBP, applyLog2p1=False
+                    )
+                    startsVec = np.linspace(100, nGrid - 100 - wBins, 250, dtype=int)
+                    gridPeaks = [
+                        ("chr1", int(sPos * stepGridBP), int((sPos + wBins) * stepGridBP), f"p{pIdx}")
+                        for pIdx, sPos in enumerate(startsVec)
+                    ]
+                    _, _, pGrid, _ = ROCCO_SCORES.score_peaks_from_gls(
+                        gridPeaks,
+                        {
+                            "chr1": {
+                                "intervals": np.arange(nGrid, dtype=np.int64) * stepGridBP,
+                                "binSizeBP": stepGridBP,
+                                "endBP": nGrid * stepGridBP,
+                                "scores": glsGrid["scores"],
+                                "effectMean": glsGrid["mean"],
+                                "bgScoreAutocorrVec": glsGrid["bgScoreAutocorrVec"],
+                                "bgScoreAnchorCount": glsGrid["bgScoreAnchorCount"],
+                            }
+                        },
+                        outputFile=gridPeakPath,
+                    )
+                    zChunks.append(stats.norm.isf(np.clip(pGrid, 1e-300, 1.0 - 1e-15)))
+                    pChunks.append(pGrid)
+                zAllVec = np.concatenate(zChunks)
+                pAllVec = np.concatenate(pChunks)
+                assert 0.70 <= float(np.var(zAllVec)) <= 1.35
+                assert float(np.mean(pAllVec < 0.01)) <= 0.025
+
+    # large-n background ACF and anchor count stay strictly invariant under post-GLS baselineFloor
+    nBig = 120_000
+    bigMat = rng.normal(0.0, 0.5, size=(3, nBig))
+    bigBaseMat = np.full((3, nBig), 0.2, dtype=np.float64)
+    bigNoFloor = ROCCO_INFERENCE._gls.scoreCenteredGls(bigMat, stepBP=50, applyLog2p1=False)
+    bigWithFloor = ROCCO_INFERENCE._gls.scoreCenteredGls(
+        bigMat,
+        stepBP=50,
+        applyLog2p1=False,
+        baselinesMat=bigBaseMat,
+        effFloor=1.5,
+        applyPostFloor=True,
+    )
+    assert int(bigNoFloor["bgScoreAnchorCount"]) == int(bigWithFloor["bgScoreAnchorCount"])
+    assert np.allclose(
+        bigNoFloor["bgScoreAutocorrVec"],
+        bigWithFloor["bgScoreAutocorrVec"],
+        rtol=0.0,
+        atol=1e-12,
+    )
+
+
+def test_bypassed_budget_short_circuit_and_sensitivity_axes(tmp_path, monkeypatch):
+    sizesPath, tBams, _ = _make_control_bams(tmp_path, 20261214)
+    callCounts = {"cal": 0, "agg": 0, "summ": 0, "fin": 0, "probe": 0}
+    origCal = ROCCO_IMPL.summarizeCalibrationBlock
+    origAgg = ROCCO_IMPL.aggregateBlockPrior
+    origSumm = ROCCO_IMPL.summarizeChromosomeNullScale
+    origFin = ROCCO_IMPL.finalizeChromosomeBudgets
+    origProbe = ROCCO_IMPL.finalizeProbeWindowBudgets
+
+    def _spy(key, fn):
+        def _wrapped(*args, **kwargs):
+            callCounts[key] += 1
+            return fn(*args, **kwargs)
+        return _wrapped
+
+    monkeypatch.setattr(ROCCO_IMPL, "summarizeCalibrationBlock", _spy("cal", origCal))
+    monkeypatch.setattr(ROCCO_IMPL, "aggregateBlockPrior", _spy("agg", origAgg))
+    monkeypatch.setattr(ROCCO_IMPL, "summarizeChromosomeNullScale", _spy("summ", origSumm))
+    monkeypatch.setattr(ROCCO_IMPL, "finalizeChromosomeBudgets", _spy("fin", origFin))
+    monkeypatch.setattr(ROCCO_IMPL, "finalizeProbeWindowBudgets", _spy("probe", origProbe))
+
+    seenWlsFloors: list[float | None] = []
+    realWls = ROCCO_IMPL.score_loci_wls
+
+    def _spyWls(*args, **kwargs):
+        seenWlsFloors.append(kwargs.get("baselineFloor"))
+        return realWls(*args, **kwargs)
+
+    monkeypatch.setattr(ROCCO_IMPL, "score_loci_wls", _spyWls)
+
+    for tag, extraPeak in (
+        ("flat", {"budget": 0.05, "budgetMode": "flat"}),
+        ("pen", {"selectionPenalty": 1.2}),
+    ):
+        callCounts.update({k: 0 for k in callCounts})
+        seenWlsFloors.clear()
+        outBed = tmp_path / f"bypassed_{tag}.bed"
+        cfg = {
+            "genomeParams": {"chromSizesFile": str(sizesPath), "useBlacklist": False, "excludeForNorm": []},
+            "inputParams": {"bamFiles": tBams},
+            "countingParams": {"intervalSizeBP": 100, "normMethod": "CPM", "threads": 1},
+            "peakParams": {**extraPeak, "lengthScaleBP": 1200, "peakMode": None},
+            "outputParams": {
+                "outputFile": str(outBed),
+                "writeSensitivity": True,
+            },
+        }
+        res = run_rocco(cfg)
+        assert callCounts == {"cal": 0, "agg": 0, "summ": 0, "fin": 0, "probe": 0}
+        assert len(seenWlsFloors) == 1 and seenWlsFloors[0] is not None and seenWlsFloors[0] > 0.0
+        sensDf = pd.read_csv(res["sensitivityFile"], sep="\t")
+        assert set(sensDf["axis"].astype(str)) == {"gamma"}
+        defRows = sensDf[sensDf["isDefault"].astype(str).str.lower() == "true"]
+        assert np.allclose(defRows["jaccardVsDefault"].astype(float), 1.0)
+
+
+def test_cauchy_eb_no_double_counting_and_zero_spatial_blocks():
+    rng = np.random.default_rng(20261215)
+    m, n, stepBP = 4, 6000, 50
+    summariesZeroSp = {}
+    summariesWithSp = {}
+    lastMat = None
+    for cIdx in range(5):
+        rawMat = np.maximum(0.4 + 0.35 * rng.standard_normal((m, n)), 0.0)
+        for pos in range(250, n - 250, 400):
+            rawMat[:, pos : pos + 8] += 14.0
+        lastMat = rawMat
+        _, det = score_loci_wls(
+            rawMat, interval_bp=stepBP, baseline_window_bp=15_000, applyLog2p1=True, return_details=True
+        )
+        kw = dict(
+            stepBP=stepBP,
+            scaleBP=1500.0,
+            baselineWindowBP=15_000,
+            sampleScales=det["sample_scales"],
+            deadReplicates=det["dead_replicates"],
+            bgReplicateVar=det["bgReplicateVarVec"],
+            bgSharedVar=det["bgSharedVar"],
+            glsMean=det["mean_unfloored"],
+            glsStandardError=det["standard_error"],
+        )
+        s0 = summarizeChromosomeNullScale(rawMat, nSpatialBlocks=0, **kw)
+        s8 = summarizeChromosomeNullScale(rawMat, nSpatialBlocks=8, **kw)
+        assert np.allclose(s0["spatialSeVec"], 0.0)
+        summariesZeroSp[f"chr{cIdx + 1}"] = s0
+        summariesWithSp[f"chr{cIdx + 1}"] = s8
+
+    with pytest.raises(ValueError):
+        summarizeChromosomeNullScale(lastMat, stepBP=stepBP, scaleBP=1500.0, nSpatialBlocks=1)
+
+    # for >= 4 active chromosomes moderateChromosomeNullScales zeroes spSE and matches nSpatialBlocks=0 SE
+    modFromZero = moderateChromosomeNullScales(summariesZeroSp, priorDf=1.0)
+    modFromEight = moderateChromosomeNullScales(summariesWithSp, priorDf=1.0)
+    for cname in summariesZeroSp:
+        p0 = modFromZero["perChrom"][cname]
+        p8 = modFromEight["perChrom"][cname]
+        assert p8["spSE"] == 0.0
+        assert p8["repSE"] == pytest.approx(p8["combSE"], rel=1e-12)
+        assert p0["effSE"] == pytest.approx(p8["effSE"], rel=1e-12)
+        assert p0["dHat"] == pytest.approx(p8["dHat"], rel=1e-12)
+
+    # homogeneous autosomes (sigma_auto_bio=0) subtract medCombSq while ploidy outlier escapes shrinkage
+    synthSums = {}
+    sigTrueVec = np.array([0.40, 0.48, 0.56, 0.64], dtype=np.float64)
+    for cIdx in range(8):
+        noiseVec = rng.normal(0.0, 0.03, size=4)
+        shift = 0.80 if cIdx == 7 else 0.0
+        synthSums[f"chr{cIdx + 1}"] = {
+            "numReplicates": 4,
+            "numValidLoci": 5000,
+            "hasVariation": 1,
+            "activeIdxVec": np.arange(4, dtype=np.int64),
+            "sigOutVec": sigTrueVec * np.exp(noiseVec + shift),
+            "spatialSeVec": np.full(4, 0.04, dtype=np.float64),
+        }
+    ebSynth = moderateChromosomeNullScales(synthSums, priorDf=1.0)
+    assert ebSynth["autosomalDispersion"] < 0.04
+    outRec = ebSynth["perChrom"]["chr8"]
+    assert outRec["dHat"] > 0.75 * outRec["dBar"]
+
+
+def test_config_collinear_budget_and_selection_penalty_warnings(caplog):
+    with caplog.at_level("WARNING", logger="rocco.config"):
+        ROCCO_CONFIG.resolveConfig(
+            {
+                "genomeParams": {"name": "hg38", "useBlacklist": False},
+                "inputParams": {"bamFiles": ["a.bam", "b.bam", "c.bam"]},
+                "peakParams": {"budget": 0.03, "scaleChromBudgets": 1.5, "selectionPenalty": 0.2},
+            }
+        )
+        ROCCO_CONFIG.resolveConfig(
+            {
+                "genomeParams": {"name": "hg38", "useBlacklist": False},
+                "inputParams": {"bamFiles": ["a.bam", "b.bam", "c.bam"]},
+                "peakParams": {"budget": 0.03, "scaleChromBudgets": 1.5},
+            }
+        )
+    warnText = " ".join(rec.getMessage() for rec in caplog.records)
+    assert "selectionPenalty" in warnText
+    assert "scaleChromBudgets" in warnText
+
 

@@ -37,11 +37,9 @@ from .constants import (
     _DEFAULT_PROBE_MAX_SUBSAMPLE,
     _DEFAULT_TILE_BP,
     _NORM_PPF_875,
-    _TRUNC_NORM_SD_SCALE_80,
 )
 
 cdef double _NORM_PPF_875_C = float(_NORM_PPF_875)
-cdef double _TRUNC_NORM_SD_SCALE_80_C = float(_TRUNC_NORM_SD_SCALE_80)
 cdef int _DEFAULT_TILE_BP_C = int(_DEFAULT_TILE_BP)
 cdef int _DEFAULT_MAX_SMOOTH_BINS_C = int(_DEFAULT_MAX_SMOOTH_BINS)
 
@@ -563,30 +561,26 @@ cdef void _summarizeRowLowerBulkC(
     double *scratchPtr,
     double *medianOut,
     double *sLowOut,
-    double *sTrimOut,
     double *tieFracOut,
 ) noexcept nogil:
-    cdef double qProbsArr[3]
-    cdef double qValsArr[3]
-    cdef double q125Val, medVal, q80Val, curVal, lowerMean, lowerSumSq, diff
-    cdef Py_ssize_t i, numLower, tieCount
+    cdef double qProbsArr[2]
+    cdef double qValsArr[2]
+    cdef double q125Val, medVal, curVal
+    cdef Py_ssize_t i, tieCount
 
     if n <= 0:
         medianOut[0] = 0.0
         sLowOut[0] = 0.0
-        sTrimOut[0] = 0.0
         tieFracOut[0] = 0.0
         return
 
     qProbsArr[0] = 0.125
     qProbsArr[1] = 0.50
-    qProbsArr[2] = 0.80
     for i in range(n):
         scratchPtr[i] = valsPtr[i]
-    _sortedQuantilesInPlaceC(scratchPtr, n, qProbsArr, 3, qValsArr)
+    _sortedQuantilesInPlaceC(scratchPtr, n, qProbsArr, 2, qValsArr)
     q125Val = qValsArr[0]
     medVal = qValsArr[1]
-    q80Val = qValsArr[2]
     medianOut[0] = medVal
 
     # lower-half q75 distance around median equals median - q125 without a strict-< cliff on zero-inflated tracks
@@ -595,30 +589,12 @@ cdef void _summarizeRowLowerBulkC(
     else:
         sLowOut[0] = 0.0
 
-    # two-pass population SD over lower 80% plus exact median-tie fraction for sparse tracks
-    numLower = 0
     tieCount = 0
-    lowerMean = 0.0
     for i in range(n):
         curVal = valsPtr[i]
         if fabs(curVal - medVal) <= 1.0e-12:
             tieCount += 1
-        if curVal <= q80Val:
-            lowerMean += curVal
-            numLower += 1
     tieFracOut[0] = <double>tieCount / <double>n
-    if numLower >= 32:
-        lowerMean /= <double>numLower
-        lowerSumSq = 0.0
-        for i in range(n):
-            curVal = valsPtr[i]
-            if curVal <= q80Val:
-                diff = curVal - lowerMean
-                lowerSumSq += diff * diff
-        sTrimOut[0] = _TRUNC_NORM_SD_SCALE_80_C * sqrt(lowerSumSq / <double>numLower)
-    else:
-        # skip
-        sTrimOut[0] = 0.0
 
 
 cdef double _computeSparseScaleC(
@@ -918,7 +894,9 @@ def summarizeDawidSkeneNullC(
     if probeMaxSubsample < 1024:
         probeMaxSubsample = 1024
     checkNonNegIntC(nSpatialBlocks, "nSpatialBlocks")
-    cdef int numBlocks = nSpatialBlocks if nSpatialBlocks >= 2 else 0
+    if nSpatialBlocks == 1:
+        raise ValueError("`nSpatialBlocks` must be 0 or >= 2")
+    cdef int numBlocks = nSpatialBlocks
 
     probeWinList = []
     if probeWindowsBP is not None:
@@ -988,16 +966,16 @@ def summarizeDawidSkeneNullC(
             "empCrossVarSubVec": np.empty(0, dtype=np.float64),
             "medsVec": np.zeros(numActiveReps, dtype=np.float64),
             "sLowVec": np.zeros(numActiveReps, dtype=np.float64),
-            "sTrimVec": np.zeros(numActiveReps, dtype=np.float64),
             "sSparseVec": np.zeros(numActiveReps, dtype=np.float64),
+            "tieFracVec": np.zeros(numActiveReps, dtype=np.float64),
         }
         if returnSubsampled != 0:
             outEmpty["smoothedSubMat"] = np.empty((numActiveReps, 0), dtype=np.float32)
         if numBlocks > 0:
             outEmpty["blockSubEdgesVec"] = np.zeros(numBlocks + 1, dtype=np.int64)
             outEmpty["blockSLowMat"] = np.zeros((numBlocks, numActiveReps), dtype=np.float64)
-            outEmpty["blockSTrimMat"] = np.zeros((numBlocks, numActiveReps), dtype=np.float64)
             outEmpty["blockSSparseMat"] = np.zeros((numBlocks, numActiveReps), dtype=np.float64)
+            outEmpty["blockTieFracMat"] = np.zeros((numBlocks, numActiveReps), dtype=np.float64)
         if numProbes > 0:
             outEmpty["probeSummaries"] = {
                 int(wVal): {
@@ -1011,8 +989,8 @@ def summarizeDawidSkeneNullC(
                     "empCrossVarSubVec": np.empty(0, dtype=np.float64),
                     "medsVec": np.zeros(numActiveReps, dtype=np.float64),
                     "sLowVec": np.zeros(numActiveReps, dtype=np.float64),
-                    "sTrimVec": np.zeros(numActiveReps, dtype=np.float64),
                     "sSparseVec": np.zeros(numActiveReps, dtype=np.float64),
+                    "tieFracVec": np.zeros(numActiveReps, dtype=np.float64),
                     "smoothedSubMat": np.empty((numActiveReps, 0), dtype=np.float32),
                 }
                 for wVal in probeWinList
@@ -1119,7 +1097,6 @@ def summarizeDawidSkeneNullC(
     cdef double[:, ::1] probeCrossVarSubView = None
     cdef double[:, ::1] probeMedsView = None
     cdef double[:, ::1] probeSLowView = None
-    cdef double[:, ::1] probeSTrimView = None
     cdef double[:, ::1] probeSSparseView = None
     cdef double[:, ::1] probeTieFracView = None
     cdef double[:, ::1] probePosFracView = None
@@ -1148,7 +1125,6 @@ def summarizeDawidSkeneNullC(
         probeCrossVarSubMat = np.zeros((numProbes, numProbeSubLoci), dtype=np.float64)
         probeMedsMat = np.zeros((numProbes, numActiveReps), dtype=np.float64)
         probeSLowMat = np.zeros((numProbes, numActiveReps), dtype=np.float64)
-        probeSTrimMat = np.zeros((numProbes, numActiveReps), dtype=np.float64)
         probeSSparseMat = np.zeros((numProbes, numActiveReps), dtype=np.float64)
         probeTieFracMat = np.zeros((numProbes, numActiveReps), dtype=np.float64)
         probePosFracMat = np.zeros((numProbes, numActiveReps), dtype=np.float64)
@@ -1166,7 +1142,6 @@ def summarizeDawidSkeneNullC(
         probeCrossVarSubView = probeCrossVarSubMat
         probeMedsView = probeMedsMat
         probeSLowView = probeSLowMat
-        probeSTrimView = probeSTrimMat
         probeSSparseView = probeSSparseMat
         probeTieFracView = probeTieFracMat
         probePosFracView = probePosFracMat
@@ -1204,7 +1179,6 @@ def summarizeDawidSkeneNullC(
     empCrossVarSubVec = np.zeros(numSubLoci, dtype=np.float64)
     medsVec = np.zeros(numActiveReps, dtype=np.float64)
     sLowVec = np.zeros(numActiveReps, dtype=np.float64)
-    sTrimVec = np.zeros(numActiveReps, dtype=np.float64)
     sSparseVec = np.zeros(numActiveReps, dtype=np.float64)
     tieFracVec = np.zeros(numActiveReps, dtype=np.float64)
     posFracVec = np.zeros(numActiveReps, dtype=np.float64)
@@ -1221,20 +1195,17 @@ def summarizeDawidSkeneNullC(
 
     cdef long long[::1] blockSubEdgesView = None
     cdef double[:, ::1] blockSLowView = None
-    cdef double[:, ::1] blockSTrimView = None
     cdef double[:, ::1] blockSSparseView = None
     cdef double[:, ::1] blockTieFracView = None
     cdef double[:, ::1] blockPosFracView = None
     if numBlocks > 0:
         blockSubEdgesVec = np.zeros(numBlocks + 1, dtype=np.int64)
         blockSLowMat = np.zeros((numBlocks, numActiveReps), dtype=np.float64)
-        blockSTrimMat = np.zeros((numBlocks, numActiveReps), dtype=np.float64)
         blockSSparseMat = np.zeros((numBlocks, numActiveReps), dtype=np.float64)
         blockTieFracMat = np.zeros((numBlocks, numActiveReps), dtype=np.float64)
         blockPosFracMat = np.zeros((numBlocks, numActiveReps), dtype=np.float64)
         blockSubEdgesView = blockSubEdgesVec
         blockSLowView = blockSLowMat
-        blockSTrimView = blockSTrimMat
         blockSSparseView = blockSSparseMat
         blockTieFracView = blockTieFracMat
         blockPosFracView = blockPosFracMat
@@ -1247,8 +1218,8 @@ def summarizeDawidSkeneNullC(
     else:
         blockSubEdgesVec = None
         blockSLowMat = None
-        blockSTrimMat = None
         blockSSparseMat = None
+        blockTieFracMat = None
 
     cdef double[::1] rowView = rowVec
     cdef double[::1] scratchView = scratchVec
@@ -1262,7 +1233,6 @@ def summarizeDawidSkeneNullC(
     cdef double[::1] empCrossVarSubView = empCrossVarSubVec
     cdef double[::1] medsView = medsVec
     cdef double[::1] sLowView = sLowVec
-    cdef double[::1] sTrimView = sTrimVec
     cdef double[::1] sSparseView = sSparseVec
     cdef double[::1] tieFracView = tieFracVec
     cdef double[::1] posFracView = posFracVec
@@ -1270,9 +1240,9 @@ def summarizeDawidSkeneNullC(
     cdef int[::1] soloRepSubView = soloRepSubVec
     cdef double[::1] soloValSubView = soloValSubVec
 
-    cdef double medianVal, sLowVal, sTrimVal, tieFracVal
-    cdef double bMedianVal, bSLowVal, bSTrimVal, bTieFracVal
-    cdef double pMedianVal, pSLowVal, pSTrimVal, pTieFracVal
+    cdef double medianVal, sLowVal, tieFracVal
+    cdef double bMedianVal, bSLowVal, bTieFracVal
+    cdef double pMedianVal, pSLowVal, pTieFracVal
     cdef double invSampleCount, invActiveDof, welfordDelta, crossVarVal, deltaVal
     cdef double invTileBins = 1.0 / <double>tileBins
     cdef double fallbackBaseline = 0.0, baseVal = 0.0, shiftVal = 0.0
@@ -1357,11 +1327,10 @@ def summarizeDawidSkeneNullC(
 
             _summarizeRowLowerBulkC(
                 &rowView[0], numEvalValid, &scratchView[0],
-                &medianVal, &sLowVal, &sTrimVal, &tieFracVal,
+                &medianVal, &sLowVal, &tieFracVal,
             )
             medsView[activePos] = medianVal
             sLowView[activePos] = sLowVal
-            sTrimView[activePos] = sTrimVal
             tieFracView[activePos] = tieFracVal
 
             # record unreplicated positive excursions on strided loci to calibrate sparse noise tail
@@ -1388,16 +1357,14 @@ def summarizeDawidSkeneNullC(
                     bLen = bEnd - bStart
                     if bLen < 64:
                         blockSLowView[blockIdx, activePos] = 0.0
-                        blockSTrimView[blockIdx, activePos] = 0.0
                         blockTieFracView[blockIdx, activePos] = 0.0
                         blockPosFracView[blockIdx, activePos] = 0.0
                         continue
                     _summarizeRowLowerBulkC(
                         &rowView[bStart], bLen, &scratchView[0],
-                        &bMedianVal, &bSLowVal, &bSTrimVal, &bTieFracVal,
+                        &bMedianVal, &bSLowVal, &bTieFracVal,
                     )
                     blockSLowView[blockIdx, activePos] = bSLowVal
-                    blockSTrimView[blockIdx, activePos] = bSTrimVal
                     blockTieFracView[blockIdx, activePos] = bTieFracVal
 
                     bSubStart = blockSubEdgesView[blockIdx]
@@ -1502,11 +1469,10 @@ def summarizeDawidSkeneNullC(
 
                     _summarizeRowLowerBulkC(
                         &probeRowTmpView[0], numProbeSubLoci, &scratchView[0],
-                        &pMedianVal, &pSLowVal, &pSTrimVal, &pTieFracVal,
+                        &pMedianVal, &pSLowVal, &pTieFracVal,
                     )
                     probeMedsView[probeIdx, activePos] = pMedianVal
                     probeSLowView[probeIdx, activePos] = pSLowVal
-                    probeSTrimView[probeIdx, activePos] = pSTrimVal
                     probeTieFracView[probeIdx, activePos] = pTieFracVal
 
                     pRepPosCount = 0
@@ -1594,16 +1560,16 @@ def summarizeDawidSkeneNullC(
         "empCrossVarSubVec": empCrossVarSubVec,
         "medsVec": medsVec,
         "sLowVec": sLowVec,
-        "sTrimVec": sTrimVec,
         "sSparseVec": sSparseVec,
+        "tieFracVec": tieFracVec,
     }
     if returnSubsampled != 0:
         outDict["smoothedSubMat"] = smoothedSubMat
     if numBlocks > 0:
         outDict["blockSubEdgesVec"] = blockSubEdgesVec
         outDict["blockSLowMat"] = blockSLowMat
-        outDict["blockSTrimMat"] = blockSTrimMat
         outDict["blockSSparseMat"] = blockSSparseMat
+        outDict["blockTieFracMat"] = blockTieFracMat
     if numProbes > 0:
         outDict["probeSummaries"] = {
             int(probeWinList[probeIdx]): {
@@ -1618,258 +1584,13 @@ def summarizeDawidSkeneNullC(
                 "empCrossVarSubVec": np.ascontiguousarray(probeCrossVarSubMat[probeIdx], dtype=np.float64),
                 "medsVec": np.ascontiguousarray(probeMedsMat[probeIdx], dtype=np.float64),
                 "sLowVec": np.ascontiguousarray(probeSLowMat[probeIdx], dtype=np.float64),
-                "sTrimVec": np.ascontiguousarray(probeSTrimMat[probeIdx], dtype=np.float64),
                 "sSparseVec": np.ascontiguousarray(probeSSparseMat[probeIdx], dtype=np.float64),
+                "tieFracVec": np.ascontiguousarray(probeTieFracMat[probeIdx], dtype=np.float64),
                 "smoothedSubMat": np.ascontiguousarray(probeSubArr[probeIdx], dtype=np.float32),
             }
             for probeIdx in range(numProbes)
         }
     return outDict
-
-
-def fitDawidSkeneThresholdsC(
-    trackMat,
-    validMaskVec,
-    activeIdxVec,
-    threshMat,
-    int stepBP,
-    double scaleBP,
-    int applyLog2p1,
-    Py_ssize_t baselineWindowBP,
-    double logDivisor=1.0,
-    double minBudget=_DEFAULT_MIN_BUDGET,
-    double maxBudget=_DEFAULT_MAX_BUDGET,
-    double minLogLikGain=_DEFAULT_MIN_LOG_LIK_GAIN,
-    double minClassSeparation=_DEFAULT_MIN_CLASS_SEPARATION,
-    int applyBaselineFloor=0,
-    double baselineFloor=0.0,
-):
-    """Count cross-replicate threshold exceedances and fit two-class Binomial EM per threshold row.
-
-    Used as pass 2 of variance-anchored Dawid-Skene budget estimation after pass 1 and the
-    empirical-null calibration produce the (nThresholds, mActive) exceedance bar matrix.
-    Non-degenerate tracks are clamped to [minBudget, maxBudget], while empty, constant, or
-    all-zero tracks return 0.0.
-    """
-    cdef int isFloat32, numReplicates, numActiveReps, smoothBins
-    cdef Py_ssize_t numLoci, numValidLoci
-    (
-        signalMat,
-        activeIdxArr,
-        validMaskU8Vec,
-        isFloat32,
-        numReplicates,
-        numLoci,
-        numActiveReps,
-        numValidLoci,
-        smoothBins,
-    ) = _prepareBudgetInputs(trackMat, validMaskVec, activeIdxVec, stepBP, scaleBP)
-    checkPosIntC(baselineWindowBP, "baselineWindowBP")
-    checkPosFiniteF64C(logDivisor, "logDivisor")
-    checkBudgetParamsC(minBudget, maxBudget, minLogLikGain, minClassSeparation)
-    if applyBaselineFloor != 0:
-        if applyLog2p1 != 0:
-            checkNonNegFiniteF64C(baselineFloor, "baselineFloor")
-        else:
-            checkFiniteF64C(baselineFloor, "baselineFloor")
-
-    cdef double invLogDivisor = 1.0 / logDivisor
-    cdef double effBaselineFloor = 0.0
-    if applyBaselineFloor != 0:
-        if applyLog2p1 != 0:
-            effBaselineFloor = log2((baselineFloor if baselineFloor > 0.0 else 0.0) * invLogDivisor + 1.0)
-        else:
-            effBaselineFloor = baselineFloor
-    threshArrMat = checkThresholdMatC(threshMat, numActiveReps, "threshMat")
-    cdef int numThresholds = <int>threshArrMat.shape[0]
-
-    thresholdBudgetVec = np.zeros(numThresholds, dtype=np.float64)
-    thresholdPi1Vec = np.zeros(numThresholds, dtype=np.float64)
-    thresholdP0Vec = np.zeros(numThresholds, dtype=np.float64)
-    thresholdP1Vec = np.zeros(numThresholds, dtype=np.float64)
-    thresholdLogLikGainVec = np.zeros(numThresholds, dtype=np.float64)
-
-    if numValidLoci < 16:
-        return {
-            "budgetFraction": 0.0,
-            "validFraction": <double>numValidLoci / <double>numLoci,
-            "numLoci": int(numLoci),
-            "numValidLoci": int(numValidLoci),
-            "numReplicates": int(numReplicates),
-            "numActiveReplicates": int(numActiveReps),
-            "smoothBins": int(smoothBins),
-            "thresholdBudgets": thresholdBudgetVec.tolist(),
-            "thresholdPi1": thresholdPi1Vec.tolist(),
-            "thresholdP0": thresholdP0Vec.tolist(),
-            "thresholdP1": thresholdP1Vec.tolist(),
-            "thresholdLogLikGain": thresholdLogLikGainVec.tolist(),
-        }
-
-    cdef unsigned char[::1] validMaskU8View = validMaskU8Vec
-    cdef long long[::1] activeIdxView = activeIdxArr
-    cdef double[:, ::1] threshView = threshArrMat
-    cdef const float[:, :] trackF32View = None
-    cdef const double[:, :] trackF64View = None
-    if isFloat32:
-        trackF32View = signalMat
-    else:
-        trackF64View = signalMat
-
-    cdef int activePos, repIdx, threshIdx, k, status = 0, hasVariation = 0
-    cdef Py_ssize_t validIdx
-
-    cdef int tileBins = _DEFAULT_TILE_BP_C // stepBP if stepBP <= _DEFAULT_TILE_BP_C else 1
-    cdef Py_ssize_t numTiles = (numLoci + tileBins - 1) // tileBins
-    cdef int halfTileBins = (tileBins + 1) >> 1
-    cdef int minValidPerTile = 16 if halfTileBins >= 16 else halfTileBins
-    cdef int smoothTileWindow = _windowBPToTileCountC(tileBins, stepBP, numTiles, baselineWindowBP)
-    cdef int useU8Counts = 1 if numActiveReps <= 255 else 0
-
-    rowVec = np.empty(numLoci, dtype=np.float64)
-    scratchVec = np.empty(numValidLoci, dtype=np.float64)
-    tileBufVec = np.empty(tileBins, dtype=np.float64)
-    tileValsVec = np.empty(numTiles, dtype=np.float64)
-    tileValidVec = np.empty(numTiles, dtype=np.uint8)
-    interpTilesVec = np.empty(numTiles, dtype=np.float64)
-    smoothTilesVec = np.empty(numTiles, dtype=np.float64)
-    windowBufVec = np.empty(smoothTileWindow, dtype=np.float64)
-    countHistVec = np.empty(numActiveReps + 1, dtype=np.float64)
-    logFactVec = np.empty(numActiveReps + 1, dtype=np.float64)
-    logCombVec = np.empty(numActiveReps + 1, dtype=np.float64)
-    budgetSortBufVec = np.empty(numThresholds, dtype=np.float64)
-
-    cdef double[::1] rowView = rowVec
-    cdef double[::1] scratchView = scratchVec
-    cdef double[::1] tileBufView = tileBufVec
-    cdef double[::1] tileValsView = tileValsVec
-    cdef unsigned char[::1] tileValidView = tileValidVec
-    cdef double[::1] interpTilesView = interpTilesVec
-    cdef double[::1] smoothTilesView = smoothTilesVec
-    cdef double[::1] windowBufView = windowBufVec
-    cdef unsigned char[:, ::1] exceedCountsU8View = None
-    cdef int[:, ::1] exceedCountsI32View = None
-    if useU8Counts:
-        exceedCountsMat = np.zeros((numThresholds, numValidLoci), dtype=np.uint8)
-        exceedCountsU8View = exceedCountsMat
-    else:
-        exceedCountsMat = np.zeros((numThresholds, numValidLoci), dtype=np.int32)
-        exceedCountsI32View = exceedCountsMat
-    cdef double[::1] countHistView = countHistVec
-    cdef double[::1] logFactView = logFactVec
-    cdef double[::1] logCombView = logCombVec
-    cdef double[::1] thresholdBudgetView = thresholdBudgetVec
-    cdef double[::1] thresholdPi1View = thresholdPi1Vec
-    cdef double[::1] thresholdP0View = thresholdP0Vec
-    cdef double[::1] thresholdP1View = thresholdP1Vec
-    cdef double[::1] thresholdLogLikGainView = thresholdLogLikGainVec
-    cdef double[::1] budgetSortBufView = budgetSortBufVec
-
-    cdef double pi1Hat, p0Hat, p1Hat, logLikGain, threshVal, medianBudget, firstVal
-
-    # pass 2 streams active replicates row-by-row to accumulate threshold exceedances in O(n) memory
-    with nogil:
-        for activePos in range(numActiveReps):
-            repIdx = <int>activeIdxView[activePos]
-            if isFloat32:
-                status = _loadRowF32C(trackF32View, &validMaskU8View[0], repIdx, applyLog2p1, invLogDivisor, &rowView[0])
-            else:
-                status = _loadRowF64C(trackF64View, &validMaskU8View[0], repIdx, applyLog2p1, invLogDivisor, &rowView[0])
-            if status != 0:
-                break
-
-            _tileMedianCenterRowC(
-                &rowView[0], &validMaskU8View[0], numLoci, 0, numLoci, numValidLoci,
-                tileBins, numTiles, minValidPerTile, smoothTileWindow,
-                &tileBufView[0], &tileValsView[0], &tileValidView[0],
-                &interpTilesView[0], &smoothTilesView[0], &windowBufView[0],
-                &scratchView[0],
-                applyBaselineFloor, effBaselineFloor, NULL,
-            )
-
-            if smoothBins > 1:
-                _uniformFilter1dNearestC(&rowView[0], &scratchView[0], numValidLoci, smoothBins)
-                for validIdx in range(numValidLoci):
-                    rowView[validIdx] = scratchView[validIdx]
-
-            # distinguish non-degenerate tracks from constant or all-zero tracks before flooring
-            if hasVariation == 0:
-                firstVal = rowView[0]
-                for validIdx in range(1, numValidLoci):
-                    if fabs(rowView[validIdx] - firstVal) > 1.0e-12:
-                        hasVariation = 1
-                        break
-
-            if useU8Counts:
-                for threshIdx in range(numThresholds):
-                    threshVal = threshView[threshIdx, activePos]
-                    for validIdx in range(numValidLoci):
-                        if rowView[validIdx] > threshVal:
-                            exceedCountsU8View[threshIdx, validIdx] += 1
-            else:
-                for threshIdx in range(numThresholds):
-                    threshVal = threshView[threshIdx, activePos]
-                    for validIdx in range(numValidLoci):
-                        if rowView[validIdx] > threshVal:
-                            exceedCountsI32View[threshIdx, validIdx] += 1
-
-        if status == 0:
-            logFactView[0] = 0.0
-            for k in range(1, numActiveReps + 1):
-                logFactView[k] = logFactView[k - 1] + log(<double>k)
-            for k in range(numActiveReps + 1):
-                logCombView[k] = logFactView[numActiveReps] - logFactView[k] - logFactView[numActiveReps - k]
-
-            for threshIdx in range(numThresholds):
-                for k in range(numActiveReps + 1):
-                    countHistView[k] = 0.0
-                if useU8Counts:
-                    for validIdx in range(numValidLoci):
-                        countHistView[exceedCountsU8View[threshIdx, validIdx]] += 1.0
-                else:
-                    for validIdx in range(numValidLoci):
-                        countHistView[exceedCountsI32View[threshIdx, validIdx]] += 1.0
-                _fitBinom2EMC(
-                    &countHistView[0], &logCombView[0], numActiveReps, 80,
-                    &pi1Hat, &p0Hat, &p1Hat, &logLikGain,
-                )
-                thresholdPi1View[threshIdx] = pi1Hat
-                thresholdP0View[threshIdx] = p0Hat
-                thresholdP1View[threshIdx] = p1Hat
-                thresholdLogLikGainView[threshIdx] = logLikGain
-
-                # require existence of at least two classes (peak vs background)
-                if logLikGain < minLogLikGain or (p1Hat - p0Hat) < minClassSeparation:
-                    thresholdBudgetView[threshIdx] = 0.0
-                else:
-                    thresholdBudgetView[threshIdx] = pi1Hat
-                budgetSortBufView[threshIdx] = thresholdBudgetView[threshIdx]
-
-            medianBudget = _medianInPlaceC(&budgetSortBufView[0], numThresholds)
-            if hasVariation == 0:
-                medianBudget = 0.0
-            else:
-                if medianBudget < minBudget:
-                    medianBudget = minBudget
-                if medianBudget > maxBudget:
-                    medianBudget = maxBudget
-
-    if status != 0:
-        raise ValueError("`trackMat` contains non-finite values on valid loci")
-
-    return {
-        "budgetFraction": float(medianBudget),
-        "validFraction": float(<double>numValidLoci / <double>numLoci),
-        "numLoci": int(numLoci),
-        "numValidLoci": int(numValidLoci),
-        "numReplicates": int(numReplicates),
-        "numActiveReplicates": int(numActiveReps),
-        "smoothBins": int(smoothBins),
-        "thresholdBudgets": thresholdBudgetVec.tolist(),
-        "thresholdPi1": thresholdPi1Vec.tolist(),
-        "thresholdP0": thresholdP0Vec.tolist(),
-        "thresholdP1": thresholdP1Vec.tolist(),
-        "thresholdLogLikGain": thresholdLogLikGainVec.tolist(),
-    }
 
 
 def fitDawidSkeneFromSubsampledC(
