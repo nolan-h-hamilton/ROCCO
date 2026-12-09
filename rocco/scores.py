@@ -421,7 +421,7 @@ def score_peaks_from_gls(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Score peak intervals directly from per-bin unit-calibrated GLS locus scores.
 
-    Aggregates per-bin GLS scores (``studentTProbit`` or ``wald``) across mappable bins in
+    Aggregates per-bin GLS scores (``student`` or ``wald``) across mappable bins in
     each peak using:
     1. Bartlett/Newey-West HAC effective sample size ``N / tau_eff(N)`` from the
        chromosome background score lag-ACF ``bgScoreAutocorrVec`` when
@@ -474,11 +474,11 @@ def score_peaks_from_gls(
                 dtype=np.float64,
                 expectedLen=nBins,
             )
-        # use calibrated Z-scores for HAC p-values and tie-free probability summits
+        # use calibrated Z-scores for HAC p-values and tie-free prob summits
         zScoresVec = statScoresVec if statScoresVec is not None else scoresVec
         summitSourceVec = (
             statScoresVec
-            if (statScoresVec is not None and str(track.get("scoreMode", "")) == "probability")
+            if (statScoresVec is not None and str(track.get("scoreMode", "")) == "prob")
             else scoresVec
         )
         effectMeanVec = _loadGlsTrackArray(track, "effectMean", "effectMeanSpoolPath")

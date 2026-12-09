@@ -339,7 +339,7 @@ def score_loci_wls(
        ``useShotNoise=True``).
     3. Forwards ``baselines`` and ``effFloor`` so ``scoreCenteredGls`` applies the
        post-GLS ``wmean_max`` offset onto ``mean`` and emits locus scores under
-       ``scoreMode`` (``studentTProbit``, ``wald``, ``glsComposite``, or ``probability``).
+       ``scoreMode`` (``student``, ``wald``, ``composite``, or ``prob``).
     """
     matrix = check2dMatrix(
         chrom_matrix,

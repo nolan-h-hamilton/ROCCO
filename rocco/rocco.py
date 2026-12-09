@@ -426,15 +426,15 @@ def _solveChromWithMode(
 ) -> tuple[np.ndarray, float, dict[str, Any]]:
     """Solve one chromosome DP, matching transition scale and guards to ``scoreMode``.
 
-    1. For unit-calibrated Z-score modes (``studentTProbit``, ``wald``), delegates
+    1. For unit-calibrated Z-score modes (``student``, ``wald``), delegates
        directly to ``solve_chrom_exact`` with unchanged parameters.
-    2. For ``probability`` scores in ``[0, 1]``, guards ceiling saturation under
-       budget quantiles and scales ``gamma`` analytically by ``(1 - lambda) / 2``.
-    3. For ``glsComposite`` scores on the ``log2`` scale, guards zero-gap bridging
+    2. For ``prob`` scores in ``[0, 1]``, guards ceiling saturation under
+       budget quantiles and scales ``gamma`` analytically by ``min(1 - lambda, 2 * lambda) / 2``.
+    3. For ``composite`` scores on the ``log2`` scale, guards zero-gap bridging
        and scales ``gamma`` structurally by ``0.33 * max(c1, c3)``.
     """
-    scoreMode = str(chromData.get("scoreMode", "studentTProbit"))
-    if scoreMode not in ("probability", "glsComposite") or solveScores.size == 0:
+    scoreMode = str(chromData.get("scoreMode", "student"))
+    if scoreMode not in ("prob", "composite") or solveScores.size == 0:
         return solve_chrom_exact(
             solveScores,
             budget=budget,
@@ -458,16 +458,16 @@ def _solveChromWithMode(
         targetCount = int(np.floor(solveScores.size * budgetVal))
         budgetModeLabel = "soft_selection_penalty"
         if budgetVal <= 0.0:
-            lam = 1.0 + 1.0e-6 if scoreMode == "probability" else float(np.max(solveScores)) + 1.0
+            lam = 1.0 + 1.0e-6 if scoreMode == "prob" else float(np.max(solveScores)) + 1.0
         elif budgetVal >= 1.0:
             lam = 0.0
         else:
             qVal = float(np.clip(1.0 - budgetVal, 0.0, 1.0))
             lam = float(max(0.0, np.quantile(solveScores, qVal)))
-            if scoreMode == "probability" and lam >= 1.0 - 1.0e-6:
+            if scoreMode == "prob" and lam >= 1.0 - 1.0e-6:
                 # cap saturated [0, 1] ceiling quantiles so peaks retain positive headroom
                 lam = 0.95
-            elif scoreMode == "glsComposite" and lam <= 0.0:
+            elif scoreMode == "composite" and lam <= 0.0:
                 # enforce a small positive penalty so zero-floored gaps are not bridged
                 mMask = chromData.get("mappableMask")
                 posMask = (
@@ -485,8 +485,9 @@ def _solveChromWithMode(
         lam = 0.0
         budgetModeLabel = "unpenalized"
 
-    if scoreMode == "probability":
-        headroom = max(1.0 - lam, 1.0e-6)
+    if scoreMode == "prob":
+        # cap transition cost against both upper headroom (1 - lam) and zero-gap deficit (lam)
+        headroom = min(max(1.0 - lam, 1.0e-6), max(2.0 * lam, 1.0e-6))
         effGamma = float(gamma) * (headroom / _PROB_DP_EXCESS_REF)
     else:
         compWeights = chromData.get(

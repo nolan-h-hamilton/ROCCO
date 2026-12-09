@@ -29,9 +29,9 @@ from .constants import (
 )
 
 cdef int _SCORE_MODE_WALD = 0
-cdef int _SCORE_MODE_STUDENT_T_PROBIT = 1
-cdef int _SCORE_MODE_GLS_COMPOSITE = 2
-cdef int _SCORE_MODE_PROBABILITY = 3
+cdef int _SCORE_MODE_STUDENT = 1
+cdef int _SCORE_MODE_COMPOSITE = 2
+cdef int _SCORE_MODE_PROB = 3
 
 cdef double _LOG_2 = 0.6931471805599453
 cdef double _LOG_SQRT_PI = 0.5723649429247001
@@ -1721,11 +1721,11 @@ def _resolveScoreModeCode(scoreMode) -> tuple[str, int]:
         )
     if scoreMode == "wald":
         return scoreMode, _SCORE_MODE_WALD
-    if scoreMode == "glsComposite":
-        return scoreMode, _SCORE_MODE_GLS_COMPOSITE
-    if scoreMode == "probability":
-        return scoreMode, _SCORE_MODE_PROBABILITY
-    return scoreMode, _SCORE_MODE_STUDENT_T_PROBIT
+    if scoreMode == "composite":
+        return scoreMode, _SCORE_MODE_COMPOSITE
+    if scoreMode == "prob":
+        return scoreMode, _SCORE_MODE_PROB
+    return scoreMode, _SCORE_MODE_STUDENT
 
 
 def _resolveCompositeWeights(compositeWeights) -> tuple[float, float, float]:
@@ -1781,7 +1781,7 @@ def scoreCenteredGls(
       stratum degrees of freedom :math:`\nu_s = (m_{\text{act}} - 1) / w_s`
     * **GLS locus scoring:** run GLS and :math:`\hat{\tau}_{\text{bg}}^2` strictly
       unfloored, apply optional post-GLS ``wmean_max`` offset, emit locus scores under
-      ``scoreMode`` (``studentTProbit``, ``wald``, ``glsComposite``, or ``probability``),
+      ``scoreMode`` (``student``, ``wald``, ``composite``, or ``prob``),
       and estimate empirical background score lag-ACF :math:`\hat{\rho}_s(d)` on
       unfloored calibrated Z-scores
     """
@@ -1810,11 +1810,11 @@ def scoreCenteredGls(
     scoreModeName, scoreModeCodeVal = _resolveScoreModeCode(scoreMode)
     cdef int scoreModeCode = <int>scoreModeCodeVal
     cdef bint isNonZMode = (
-        scoreModeCode == _SCORE_MODE_GLS_COMPOSITE
-        or scoreModeCode == _SCORE_MODE_PROBABILITY
+        scoreModeCode == _SCORE_MODE_COMPOSITE
+        or scoreModeCode == _SCORE_MODE_PROB
     )
     cdef int statModeCode = (
-        _SCORE_MODE_STUDENT_T_PROBIT if isNonZMode else scoreModeCode
+        _SCORE_MODE_STUDENT if isNonZMode else scoreModeCode
     )
 
     cdef int dMax = 4000 // stepBP
@@ -1826,8 +1826,8 @@ def scoreCenteredGls(
     cdef double minEff = minEffect if minEffect > 0.0 else 0.0
     cdef double statMinEff = (
         probThresh
-        if scoreModeCode == _SCORE_MODE_PROBABILITY
-        else (0.0 if scoreModeCode == _SCORE_MODE_GLS_COMPOSITE else minEff)
+        if scoreModeCode == _SCORE_MODE_PROB
+        else (0.0 if scoreModeCode == _SCORE_MODE_COMPOSITE else minEff)
     )
     cdef double acMinEff = 0.0 if isNonZMode else minEff
     cdef Py_ssize_t nMaskValid
@@ -1944,7 +1944,7 @@ def scoreCenteredGls(
     cdef long long[::1] acCutIdxView = acCutIdxVec
     cdef double[::1] acScoreSubView
     cdef bint acRecompute = hasPostFloor or (
-        scoreModeCode == _SCORE_MODE_PROBABILITY and statMinEff > 0.0
+        scoreModeCode == _SCORE_MODE_PROB and statMinEff > 0.0
     )
 
     # single-replicate fallback skips cross-replicate variance modeling
@@ -1968,7 +1968,7 @@ def scoreCenteredGls(
                 statModeCode,
                 statScoresView,
             )
-            if scoreModeCode == _SCORE_MODE_GLS_COMPOSITE:
+            if scoreModeCode == _SCORE_MODE_COMPOSITE:
                 _applyGlsCompositeScoreC(
                     meanPostView,
                     seView,
@@ -1979,7 +1979,7 @@ def scoreCenteredGls(
                     compTau,
                     scoresView,
                 )
-            elif scoreModeCode == _SCORE_MODE_PROBABILITY:
+            elif scoreModeCode == _SCORE_MODE_PROB:
                 _applyGlsProbabilityScoreC(
                     meanPostView,
                     seView,
@@ -2223,7 +2223,7 @@ def scoreCenteredGls(
             else np.inf
         )
 
-    needStratumIdx = (statModeCode == _SCORE_MODE_STUDENT_T_PROBIT) or returnAux
+    needStratumIdx = (statModeCode == _SCORE_MODE_STUDENT) or returnAux
     if needStratumIdx:
         stratumIdxVec = np.empty(n, dtype=np.int32)
         stratumIdxView = stratumIdxVec
@@ -2262,7 +2262,7 @@ def scoreCenteredGls(
             statModeCode,
             statScoresView,
         )
-        if scoreModeCode == _SCORE_MODE_GLS_COMPOSITE:
+        if scoreModeCode == _SCORE_MODE_COMPOSITE:
             _applyGlsCompositeScoreC(
                 meanPostView,
                 seView,
@@ -2273,7 +2273,7 @@ def scoreCenteredGls(
                 compTau,
                 scoresView,
             )
-        elif scoreModeCode == _SCORE_MODE_PROBABILITY:
+        elif scoreModeCode == _SCORE_MODE_PROB:
             _applyGlsProbabilityScoreC(
                 meanPostView,
                 seView,

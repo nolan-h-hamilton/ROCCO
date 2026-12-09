@@ -1670,18 +1670,18 @@ def _parsePeakConfig(
             minVal=0.0,
         )
     )
-    if (hasCompWeights or hasCompThresh) and scoreMode != "glsComposite":
+    if (hasCompWeights or hasCompThresh) and scoreMode != "composite":
         logger.warning(
             "`peakParams.scoreCompositeWeights` / `peakParams.scoreCompositeThreshold` "
-            "are ignored unless `peakParams.scoreMode='glsComposite'`"
+            "are ignored unless `peakParams.scoreMode='composite'`"
         )
-    if hasProbThresh and scoreMode != "probability":
+    if hasProbThresh and scoreMode != "prob":
         logger.warning(
-            "`peakParams.scoreProbThreshold` is ignored unless `peakParams.scoreMode='probability'`"
+            "`peakParams.scoreProbThreshold` is ignored unless `peakParams.scoreMode='prob'`"
         )
-    if scoreMinEffect is not None and scoreMode in {"glsComposite", "probability"}:
+    if scoreMinEffect is not None and scoreMode in {"composite", "prob"}:
         logger.warning(
-            "`peakParams.scoreMinEffect` applies to `studentTProbit` / `wald` modes; "
+            "`peakParams.scoreMinEffect` applies to `student` / `wald` modes; "
             "use `peakParams.scoreCompositeThreshold` or `peakParams.scoreProbThreshold` for `%s`",
             scoreMode,
         )
