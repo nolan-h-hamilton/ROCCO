@@ -30,7 +30,8 @@ But this *post hoc* collapsing / merging, can be problematic for downstream anal
 
 Likewise, without a model, users are forced into discretionary thresholding on the number of supporting samples, interval overlap, and merge distance.
 
-ROCCO aims to side-step *post hoc* peak merging and promote robust consensus peak calling by first quantifying enrichment signal and variance across replicates and then selecting an optimal set of peaks that balances enrichment, biological plausibility, and reproducibility.
+ROCCO aims to side-step *post hoc*  merging and focus on multi-sample consensus peak calling. ROCCO first quantifies enrichment and dispersion/spread across replicates.
+Using these quantities to define scores/weights on each locus, ROCCO then selects an optimal set of peaks according to an objective that balances enrichment, biological plausibility, and reproducibility.
 
 ROCCO peak outputs can be used directly as robust genomic annotations or for downstream analyses like motif discovery and differential analysis.
 
@@ -157,8 +158,6 @@ Run ROCCO
 ```shell
 rocco --config demoAtac.yaml
 ```
-
-
 
 ## Paper/Citation
 
