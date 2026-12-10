@@ -103,7 +103,7 @@ values typically increase peak resolution, and larger values can reduce noisy ca
 
   * `'student'`: df-adjusted Wald statistic from $\hat{\mu}_i$, $\mathrm{SE}_i$, and $\hat{\tau}_{\mathrm{bg}}^2$, converted to an equivalent $z$-score (optional minimum effect via `peakParams.scoreMinEffect`, default `0`).
   * `'wald'`: unadjusted Wald $z$-statistic
-  * `'prob'`: Student-$t$ probability in $[0, 1]$ that the local $\log_2$ mean ($\mu_i$) exceeds `peakParams.scoreProbThreshold` (default `0.5`).
+  * `'prob'`: Student-$t$ probability in $[0, 1]$ that the local mean ($\mu_i$) exceeds `peakParams.scoreProbThreshold` (default threshold is `0.0`).
   * `'composite'`: combines estimated mean, uncertainty penalty, and local contrast with adjacent bins, weighted by `peakParams.scoreCompositeWeights` (default `[1.0, 1.0, 1.0]`).
 
 Note, when troubleshooting or tuning, it may be useful to limit analysis to a subset of chromosomes for speed.

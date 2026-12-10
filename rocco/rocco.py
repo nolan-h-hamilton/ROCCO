@@ -23,6 +23,7 @@ from typing import Any
 import uuid
 
 import numpy as np
+from scipy import stats
 
 from rocco._checking import (
     check2dMatrix,
@@ -428,8 +429,9 @@ def _solveChromWithMode(
 
     1. For unit-calibrated Z-score modes (``student``, ``wald``), delegates
        directly to ``solve_chrom_exact`` with unchanged parameters.
-    2. For ``prob`` scores in ``[0, 1]``, guards ceiling saturation under
-       budget quantiles and scales ``gamma`` analytically by ``min(1 - lambda, 2 * lambda) / 2``.
+    2. For ``prob`` scores in ``[0, 1]``, enforces the ``0.5`` null floor at zero
+       threshold, guards ceiling saturation and flat score ties under budget
+       quantiles, and scales ``gamma`` by ``min(1 - lambda, 2 * (lambda - pFloor)) / 2``.
     3. For ``composite`` scores on the ``log2`` scale, guards zero-gap bridging
        and scales ``gamma`` structurally by ``0.33 * max(c1, c3)``.
     """
@@ -445,6 +447,7 @@ def _solveChromWithMode(
 
     budgetVal: float | None = None
     targetCount: int | None = None
+    pFloor = 0.0
     if selectionPenalty is not None:
         lam = float(selectionPenalty)
         budgetModeLabel = "manual_selection_penalty"
@@ -464,9 +467,37 @@ def _solveChromWithMode(
         else:
             qVal = float(np.clip(1.0 - budgetVal, 0.0, 1.0))
             lam = float(max(0.0, np.quantile(solveScores, qVal)))
-            if scoreMode == "prob" and lam >= 1.0 - 1.0e-6:
-                # cap saturated [0, 1] ceiling quantiles so peaks retain positive headroom
-                lam = 0.95
+            if scoreMode == "prob":
+                rawProbThresh = chromData.get("scoreProbThreshold")
+                if rawProbThresh is not None and float(rawProbThresh) == 0.0:
+                    # keep penalty at or above the 0.5 null center under zero threshold
+                    lam = max(lam, 0.5)
+                if lam >= 1.0 - 1.0e-6:
+                    # cap saturated [0, 1] ceiling quantiles so peaks retain positive headroom
+                    lam = 0.95
+                else:
+                    # lift penalty above tied background scores so background gaps incur positive loss
+                    mMask = chromData.get("mappableMask")
+                    mapScoresVec = (
+                        solveScores[np.asarray(mMask, dtype=bool)]
+                        if mMask is not None
+                        else solveScores[solveScores >= 0.0]
+                    )
+                    if mapScoresVec.size > 0:
+                        tol = 1.0e-12 * lam if lam > 0.0 else 0.0
+                        tieFrac = float(
+                            np.count_nonzero(np.abs(mapScoresVec - lam) <= tol)
+                        ) / float(mapScoresVec.size)
+                        if tieFrac >= 0.01 or lam <= 0.0:
+                            aboveVec = mapScoresVec[mapScoresVec > lam + tol]
+                            if aboveVec.size > 0:
+                                pFloor = lam
+                                qLift = float(np.quantile(aboveVec, 0.05))
+                                if qLift <= pFloor + tol:
+                                    qLift = float(np.max(aboveVec))
+                                lam = 0.5 * (pFloor + qLift)
+                            else:
+                                lam = 1.0 + 1.0e-6
             elif scoreMode == "composite" and lam <= 0.0:
                 # enforce a small positive penalty so zero-floored gaps are not bridged
                 mMask = chromData.get("mappableMask")
@@ -486,8 +517,8 @@ def _solveChromWithMode(
         budgetModeLabel = "unpenalized"
 
     if scoreMode == "prob":
-        # cap transition cost against both upper headroom (1 - lam) and zero-gap deficit (lam)
-        headroom = min(max(1.0 - lam, 1.0e-6), max(2.0 * lam, 1.0e-6))
+        # bound transition cost by upper margin (1 - lam) and gap loss (2 * (lam - pFloor))
+        headroom = min(max(1.0 - lam, 0.0), max(2.0 * (lam - pFloor), 0.0))
         effGamma = float(gamma) * (headroom / _PROB_DP_EXCESS_REF)
     else:
         compWeights = chromData.get(
@@ -1392,12 +1423,26 @@ def _build_broad_parent_records(
             chrom_data,
         )
 
+        scoreMode = str(chrom_data.get("scoreMode", "student"))
         strongPen = float(
             chrom_data.get("solveMetadata", {}).get("selectionPenalty", 0.0)
         )
-        # keep broad penalty no stricter than strong penalty even under programmatic negative inputs
-        weakPenalty = 0.5 * strongPen if strongPen >= 0.0 else strongPen
-        gapCutoff = 0.5 * weakPenalty if weakPenalty > 0.0 else 0.0
+        if scoreMode == "prob":
+            if 0.5 < strongPen < 1.0:
+                # use half the normal quantile penalty so broad calls stay above 0.5
+                zStrong = float(stats.norm.ppf(min(strongPen, 1.0 - 1.0e-12)))
+                weakPenalty = float(stats.norm.cdf(0.5 * zStrong))
+                gapCutoff = float(stats.norm.cdf(0.25 * zStrong))
+            elif strongPen >= 1.0:
+                weakPenalty = strongPen
+                gapCutoff = strongPen
+            else:
+                weakPenalty = strongPen
+                gapCutoff = 0.5 if strongPen >= 0.0 else 0.0
+        else:
+            # keep broad penalty no stricter than strong penalty even under programmatic negative inputs
+            weakPenalty = 0.5 * strongPen if strongPen >= 0.0 else strongPen
+            gapCutoff = 0.5 * weakPenalty if weakPenalty > 0.0 else 0.0
         weak_solution, _, weak_meta = _solveChromWithMode(
             weak_scores,
             chrom_data,

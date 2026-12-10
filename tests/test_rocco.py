@@ -7204,6 +7204,134 @@ def test_prob_score_exact_student_t_cdf_tails_thresholds_and_dp_guards():
     assert int(np.count_nonzero(solLowLam[50:60])) == 10
     assert int(np.count_nonzero(solLowLam[120:130])) == 10
 
+    # very small and boundary penalties keep transition cost proportional with no wide zero gap span
+    nTiny = 20_000
+    tinyGapVec = np.zeros(nTiny, dtype=np.float64)
+    tinyGapVec[500:510] = 1.0e-5
+    tinyGapVec[15_000:15_010] = 1.0e-5
+    tinyMetaDict = {"scoreMode": "prob", "mappableMask": np.ones(nTiny, dtype=bool)}
+    solTiny, _, metaTiny = ROCCO_IMPL._solveChromWithMode(
+        tinyGapVec, tinyMetaDict, budget=None, gamma=1.0, selectionPenalty=1.0e-11,
+    )
+    assert metaTiny["effective_gamma"] == pytest.approx(1.0e-11, rel=1e-12, abs=0.0)
+    assert int(np.count_nonzero(solTiny[510:15_000])) == 0
+    assert int(np.count_nonzero(solTiny[500:510])) == 10
+    assert int(np.count_nonzero(solTiny[15_000:15_010])) == 10
+
+    solZeroPen, _, metaZeroPen = ROCCO_IMPL._solveChromWithMode(
+        tinyGapVec, tinyMetaDict, budget=None, gamma=1.0, selectionPenalty=0.0,
+    )
+    assert metaZeroPen["effective_gamma"] == 0.0
+    assert int(np.count_nonzero(solZeroPen[510:15_000])) == 0
+    assert int(np.count_nonzero(solZeroPen[500:510])) == 10
+    assert int(np.count_nonzero(solZeroPen[15_000:15_010])) == 10
+
+    unitPeakVec = np.zeros(400, dtype=np.float64)
+    unitPeakVec[50:60] = 1.0
+    unitMetaDict = {"scoreMode": "prob", "mappableMask": np.ones(400, dtype=bool)}
+    solAtOne, _, metaAtOne = ROCCO_IMPL._solveChromWithMode(
+        unitPeakVec, unitMetaDict, budget=None, gamma=1.0, selectionPenalty=1.0,
+    )
+    assert metaAtOne["effective_gamma"] == 0.0
+    assert int(np.count_nonzero(solAtOne)) == 0
+    solNearOne, _, metaNearOne = ROCCO_IMPL._solveChromWithMode(
+        unitPeakVec, unitMetaDict, budget=None, gamma=1.0, selectionPenalty=1.0 - 1.0e-9,
+    )
+    assert metaNearOne["effective_gamma"] == pytest.approx(0.5e-9, rel=1e-5)
+    assert int(np.count_nonzero(solNearOne[50:60])) == 10
+    assert int(np.count_nonzero(solNearOne)) == 10
+
+    # small amplitude tracks score cleanly at zero threshold and stay bounded under a large explicit threshold
+    cpmRng = np.random.default_rng(202612991)
+    nCpm = 10_000
+    countsMat = cpmRng.poisson(0.15, size=(4, nCpm)).astype(np.float64)
+    cpmTruthMask = np.zeros(nCpm, dtype=bool)
+    for k in range(25):
+        s = 200 + k * 390
+        cpmTruthMask[s : s + 8] = True
+        countsMat[:, s : s + 8] += cpmRng.poisson(10.0, size=(4, 8))
+    cpmMat = countsMat * 0.02
+    pCpmDefVec, cpmDefDet = score_loci_wls(
+        cpmMat, interval_bp=100, baseline_window_bp=15_000,
+        baselineFloor=0.02, scoreMode="prob", return_details=True,
+    )
+    assert np.allclose(pCpmDefVec, stats.norm.cdf(cpmDefDet["statScores"]), rtol=1e-10, atol=1e-12)
+    solCpmDef, _, _ = ROCCO_IMPL._solveChromWithMode(
+        pCpmDefVec, {"scoreMode": "prob", "mappableMask": np.ones(nCpm, dtype=bool)},
+        budget=0.025, gamma=1.0, selectionPenalty=None,
+    )
+    assert float(np.count_nonzero((solCpmDef > 0) & cpmTruthMask) / np.count_nonzero(cpmTruthMask)) >= 0.95
+    assert float(np.mean(solCpmDef > 0)) < 0.05
+
+    pCpmHighVec, _ = score_loci_wls(
+        cpmMat, interval_bp=100, baseline_window_bp=15_000,
+        baselineFloor=0.02, scoreMode="prob", probThreshold=0.5, return_details=True,
+    )
+    solCpmHigh, _, metaCpmHigh = ROCCO_IMPL._solveChromWithMode(
+        pCpmHighVec, {"scoreMode": "prob", "mappableMask": np.ones(nCpm, dtype=bool)},
+        budget=0.025, gamma=1.0, selectionPenalty=None,
+    )
+    assert metaCpmHigh["selection_penalty"] < 1.0e-6
+    assert metaCpmHigh["effective_gamma"] <= metaCpmHigh["selection_penalty"] + 1.0e-18
+    assert float(np.count_nonzero((solCpmHigh > 0) & cpmTruthMask) / np.count_nonzero(cpmTruthMask)) >= 0.95
+    assert float(np.mean(solCpmHigh > 0)) < 0.05
+
+    # tied background scores under large manual budgets stay separate across zero and positive thresholds
+    nFlat = 20_000
+    flatZVec = np.full(nFlat, -1.42, dtype=np.float64)
+    flatTruthMask = np.zeros(nFlat, dtype=bool)
+    for s in range(500, nFlat - 500, 1000):
+        flatZVec[s : s + 20] = 4.0
+        flatTruthMask[s : s + 20] = True
+    flatPVec = stats.norm.cdf(flatZVec)
+    flatMaskVec = np.ones(nFlat, dtype=bool)
+    solFlatTau0, _, metaFlatTau0 = ROCCO_IMPL._solveChromWithMode(
+        flatPVec,
+        {"scoreMode": "prob", "scoreProbThreshold": 0.0, "mappableMask": flatMaskVec},
+        budget=0.05, gamma=1.0, selectionPenalty=None,
+    )
+    assert metaFlatTau0["selection_penalty"] == pytest.approx(0.5)
+    assert np.array_equal(solFlatTau0 > 0, flatTruthMask)
+
+    solAllLow, _, _ = ROCCO_IMPL._solveChromWithMode(
+        np.full(2000, 0.08, dtype=np.float64),
+        {"scoreMode": "prob", "scoreProbThreshold": 0.0, "mappableMask": np.ones(2000, dtype=bool)},
+        budget=0.05, gamma=1.0, selectionPenalty=None,
+    )
+    assert int(np.count_nonzero(solAllLow)) == 0
+
+    flatPTau05Vec = stats.norm.cdf(flatZVec - 1.08)
+    solFlatTau05, _, metaFlatTau05 = ROCCO_IMPL._solveChromWithMode(
+        flatPTau05Vec,
+        {"scoreMode": "prob", "scoreProbThreshold": 0.5, "mappableMask": flatMaskVec},
+        budget=0.05, gamma=1.0, selectionPenalty=None,
+    )
+    assert metaFlatTau05["selection_penalty"] > float(flatPTau05Vec[0])
+    assert np.array_equal(solFlatTau05 > 0, flatTruthMask)
+
+    # sparse GLS track with very small tied background probability avoids whole-chromosome collapse
+    sparseRng = np.random.default_rng(202612992)
+    sparseMat = np.zeros((3, nFlat), dtype=np.float64)
+    sparseTruthMask = np.zeros(nFlat, dtype=bool)
+    for s in range(500, nFlat - 500, 1000):
+        sparseMat[:, s : s + 15] = np.maximum(0.0, sparseRng.normal(6.0, 2.5, size=(3, 15)))
+        sparseTruthMask[s : s + 15] = True
+    noiseIdxVec = sparseRng.choice(nFlat, size=200, replace=False)
+    sparseMat[:, noiseIdxVec] = np.maximum(0.0, sparseRng.normal(1.0, 0.8, size=(3, 200)))
+    pSparseVec, _ = score_loci_wls(
+        sparseMat, interval_bp=100, baseline_window_bp=15_000,
+        baselineFloor=1.0, scoreMode="prob", return_details=True,
+    )
+    for threshMeta in ({"scoreProbThreshold": 0.0}, {}):
+        solSparse, _, metaSparse = ROCCO_IMPL._solveChromWithMode(
+            pSparseVec,
+            {"scoreMode": "prob", "mappableMask": flatMaskVec, **threshMeta},
+            budget=0.05, gamma=1.0, selectionPenalty=None,
+        )
+        assert metaSparse["selection_penalty"] > float(np.median(pSparseVec))
+        assert float(np.mean(solSparse > 0)) < 0.05
+        assert float(np.count_nonzero((solSparse > 0) & sparseTruthMask) / np.count_nonzero(sparseTruthMask)) >= 0.90
+
     # pure-null shared-background plus single-replicate spikes calls zero bins under Bayes penalty
     nullBg = rng.normal(0.0, 0.35, size=15_000)
     nullMat = np.maximum(0.0, 1.5 + nullBg[None, :] + rng.normal(0.0, 0.25, size=(3, 15_000)))
@@ -7368,6 +7496,166 @@ def test_run_rocco_and_score_peaks_composite_and_prob_modes(tmp_path):
         assert np.all(sigVec > 0.5)
         assert np.all(pVec < 1.0e-3)
         assert np.all(qVec < 1.0e-3)
+
+
+@pytest.mark.correctness
+def test_low_amplitude_cpm_scale_prob_and_student_end_to_end(tmp_path):
+    chromSizes = {"chr1": 150_000}
+    sizesPath = tmp_path / "chrom.sizes"
+    sizesPath.write_text("chr1\t150000\n", encoding="utf-8")
+
+    bamPaths: list[str] = []
+    for rep in range(3):
+        repRng = np.random.default_rng(202612990 + rep)
+        reads: list[tuple[int, bool, int, str | None]] = [
+            (int(pos), bool(repRng.integers(0, 2)), 60, None)
+            for pos in repRng.integers(0, 149_900, size=1500)
+        ]
+        for pStart in range(10_000, 140_000, 15_000):
+            for _ in range(40):
+                reads.append((int(repRng.integers(pStart, pStart + 500)), bool(repRng.integers(0, 2)), 60, None))
+            for _ in range(40):
+                reads.append((int(repRng.integers(pStart + 800, pStart + 1300)), bool(repRng.integers(0, 2)), 60, None))
+            for _ in range(35):
+                reads.append((int(repRng.integers(pStart, pStart + 1300)), bool(repRng.integers(0, 2)), 60, None))
+        bamPath = tmp_path / f"lowamp_rep{rep}.bam"
+        _write_single_end_bam(bamPath, chromSizes, {"chr1": reads})
+        bamPaths.append(str(bamPath))
+
+    # low amplitude peaks are called and kept in narrow and broad outputs across score modes
+    for mode in ("prob", "student"):
+        cfg = resolveConfig(
+            {
+                "genomeParams": {
+                    "chromSizesFile": str(sizesPath),
+                    "useBlacklist": False,
+                    "excludeForNorm": [],
+                },
+                "inputParams": {"bamFiles": bamPaths},
+                "countingParams": {
+                    "intervalSizeBP": 100,
+                    "normMethod": "RPGC",
+                    "scaleFactor": 0.01,
+                    "threads": 1,
+                },
+                "peakParams": {
+                    "lengthScaleBP": 1200,
+                    "peakMode": "both",
+                    "gamma": 1.0,
+                    "scoreMode": mode,
+                },
+                "outputParams": {
+                    "outputPrefix": str(tmp_path / f"lowamp_{mode}"),
+                    "writeSensitivity": False,
+                },
+            }
+        )
+        res = run_rocco(cfg)
+        bedRows = [ln.split("\t") for ln in Path(res["outputFile"]).read_text(encoding="utf-8").splitlines() if ln.strip()]
+        npRows = [ln.split("\t") for ln in Path(res["narrowPeakFile"]).read_text(encoding="utf-8").splitlines() if ln.strip()]
+        gpRows = [ln.split("\t") for ln in Path(res["gappedPeakFile"]).read_text(encoding="utf-8").splitlines() if ln.strip()]
+        bedBp = sum(int(r[2]) - int(r[1]) for r in bedRows)
+        assert 5_000 <= bedBp <= 25_000
+        assert len(npRows) == len(bedRows) >= 9
+        assert len(gpRows) >= 8
+        npSigsVec = np.asarray([float(r[6]) for r in npRows], dtype=np.float64)
+        gpSigsVec = np.asarray([float(r[12]) for r in gpRows], dtype=np.float64)
+        assert np.all((npSigsVec > 0.01) & (npSigsVec < 0.1))
+        assert np.all((gpSigsVec > 0.01) & (gpSigsVec < 0.1))
+        for row in gpRows:
+            _assertValidBed12GappedPeakRow(row)
+
+
+@pytest.mark.correctness
+def test_prob_broad_parent_probit_penalty_and_gap_cutoff():
+    # paired-control and dense background tracks keep broad calls above the 0.5 null center
+    rng = np.random.default_rng(202612993)
+    nBins = 20_000
+    sharedVec = np.zeros(nBins, dtype=np.float64)
+    for i in range(1, nBins):
+        sharedVec[i] = 0.7 * sharedVec[i - 1] + math.sqrt(1.0 - 0.7**2) * float(rng.normal(0.0, 0.2))
+    ctrlMat = sharedVec[None, :] + rng.normal(0.0, 0.35, size=(4, nBins))
+    for s in range(500, nBins - 500, 1000):
+        ctrlMat[:, s : s + 6] += 2.5
+
+    gpCovByMode: dict[str, float] = {}
+    for mode in ("student", "prob"):
+        scVec, _ = score_loci_wls(
+            ctrlMat, interval_bp=100, baseline_window_bp=15_000,
+            applyLog2p1=False, baselineFloor=None, scoreMode=mode, return_details=True,
+        )
+        cd: dict[str, object] = {
+            "scores": scVec,
+            "intervals": np.arange(0, nBins * 100, 100, dtype=np.int64),
+            "endBP": nBins * 100,
+            "intervalBP": 100,
+            "gamma": 1.0,
+            "dpGamma": 1.0,
+            "scoreMode": mode,
+            "scoreProbThreshold": 0.0,
+            "mappableMask": np.ones(nBins, dtype=bool),
+            "lengthScale": {"scaleBP": 1500.0},
+        }
+        solVec, _, meta = ROCCO_IMPL._solveChromWithMode(scVec, cd, budget=0.03, gamma=1.0, selectionPenalty=None)
+        cd["solution"] = solVec
+        cd["solveMetadata"] = {"selectionPenalty": meta["selection_penalty"]}
+        recs, _ = ROCCO_IMPL._build_broad_parent_records(
+            {"chr1": cd},
+            {"chr1": {"resolvedBudgetFraction": 0.03}},
+            {"broadMaxGapBP": None, "broadMinPeakBP": 1000, "minLengthBP": None},
+        )
+        broadSolVec = np.asarray(cd["broadSolution"], dtype=np.uint8)
+        gpCovByMode[mode] = float(sum(e - s for _, s, e in recs)) / float(nBins * 100)
+        if mode == "prob":
+            strongPen = float(meta["selection_penalty"])
+            expectedWeak = float(stats.norm.cdf(0.5 * stats.norm.ppf(strongPen)))
+            assert cd["broadSolveMetadata"]["selectionPenalty"] == pytest.approx(expectedWeak, rel=1e-9)
+            assert expectedWeak > 0.5
+            assert float(np.mean(broadSolVec > 0)) < 0.15
+    assert gpCovByMode["prob"] <= gpCovByMode["student"] + 0.01
+
+    # broad gap join threshold uses normal quantile scaling in prob mode
+    intervalsVec = np.arange(0, 2000, 100, dtype=np.int64)
+    strongSolVec = np.zeros(20, dtype=np.uint8)
+    strongSolVec[2:5] = 1
+    strongSolVec[8:11] = 1
+    strongPen = float(stats.norm.cdf(2.0))
+    gapCut = float(stats.norm.cdf(0.5))
+    peakCfg = {"broadMaxGapBP": 1000, "broadMinPeakBP": 200}
+
+    def _runProbBroad(gapVal: float, penVal: float = strongPen):
+        scVec = np.full(20, 0.20, dtype=np.float64)
+        scVec[2:5] = 0.995
+        scVec[8:11] = 0.995
+        scVec[5:8] = gapVal
+        cache = {
+            "chr1": {
+                "scores": scVec,
+                "intervals": intervalsVec,
+                "endBP": 2000,
+                "intervalBP": 100,
+                "gamma": 0.2,
+                "scoreMode": "prob",
+                "scoreProbThreshold": 0.0,
+                "solution": strongSolVec.copy(),
+                "solveMetadata": {"selectionPenalty": penVal},
+            }
+        }
+        recs, blocks = ROCCO_IMPL._build_broad_parent_records(
+            cache, {"chr1": {"resolvedBudgetFraction": 0.05}}, peakCfg
+        )
+        return recs, blocks, cache["chr1"]["broadSolveMetadata"]
+
+    hiRecs, hiBlocks, _ = _runProbBroad(gapCut + 0.05)
+    loRecs, loBlocks, _ = _runProbBroad(gapCut - 0.05)
+    assert len(hiRecs) == 1 and len(hiBlocks[hiRecs[0]]) == 2
+    assert len(loRecs) == 2 and all(len(loBlocks[p]) == 1 for p in loRecs)
+
+    # penalties at or below 0.5 are not reduced further in prob broad mode
+    _, _, metaAtHalf = _runProbBroad(0.20, penVal=0.5)
+    _, _, metaBelowHalf = _runProbBroad(0.20, penVal=0.3)
+    assert metaAtHalf["selectionPenalty"] == pytest.approx(0.5)
+    assert metaBelowHalf["selectionPenalty"] == pytest.approx(0.3)
 
 
 def test_config_score_mode_option_mismatch_warnings_and_validation(caplog):

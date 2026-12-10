@@ -26,6 +26,7 @@ from ._checking import (
 )
 from .constants import (
     _DEFAULT_GAMMA,
+    _DEFAULT_MIN_PEAK_SCORE,
     _DEFAULT_SCALE_MULTIPLIER,
     _DEFAULT_SCORE_COMPOSITE_THRESHOLD,
     _DEFAULT_SCORE_COMPOSITE_WEIGHTS,
@@ -1708,7 +1709,7 @@ def _parsePeakConfig(
             raise ValueError("Broad peak mode requires z-score optimization (`scoreMinEffect: null`)")
 
     minPeakScore = checkFloat(
-        _cfgGet(configMap, "peakParams.minPeakScore", 0.1),
+        _cfgGet(configMap, "peakParams.minPeakScore", _DEFAULT_MIN_PEAK_SCORE),
         "peakParams.minPeakScore",
         minVal=0.0,
     )
