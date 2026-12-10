@@ -119,7 +119,6 @@ See `<outputPrefix>.sensitivity.tsv` to check how results may depend on selected
 
 * `chrom`: `GENOME_WIDE` aggregate or chromosome name
 * `budgetPct`, `pooledBudgetPct`: resolved active vs. pooled mappable coverage budget (%)
-* `shBgToNull`: ratio of shared chromatin background SD to median replicate null SD
 * `selectedPct`, `peakCount`, `medianWidthBP`: resulting mappable coverage (%), peak count, and median peak width (bp)
 * `jaccardVsDefault`: bin-level Jaccard overlap of selected loci against the active run
 

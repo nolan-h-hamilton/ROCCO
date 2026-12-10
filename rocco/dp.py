@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Dict, Optional, Tuple
 
 import numpy as np
@@ -18,6 +19,8 @@ try:
     from . import _chain_dp
 except ImportError:
     _chain_dp = None
+
+logger = logging.getLogger(__name__)
 
 
 def objective_value(
@@ -55,7 +58,15 @@ def resolveDpGamma(
     """Scale reference 100 bp transition penalty inversely with bin width."""
     gammaVal = checkFloat(gamma, "gamma", minVal=0.0)
     stepBP = checkInt(intervalBP, "intervalBP", minVal=1)
-    return float(gammaVal * (float(_GAMMA_REFERENCE_BIN_BP) / float(stepBP)))
+    dpGamma = float(gammaVal * (float(_GAMMA_REFERENCE_BIN_BP) / float(stepBP)))
+    logger.debug(
+        "Resolved DP gamma=%.4g from gamma=%.4g for %d bp bins (reference=%d bp)",
+        dpGamma,
+        gammaVal,
+        stepBP,
+        _GAMMA_REFERENCE_BIN_BP,
+    )
+    return dpGamma
 
 
 def build_switch_costs(
@@ -76,8 +87,8 @@ def solve_penalized_chain(
 ) -> Tuple[np.ndarray, float, int]:
     r"""Solve the penalized binary chain problem for one chromosome.
 
-    This dynamic program solves the penalized binary chain problem in linear time
-    and returns integral solutions.
+    A solution to the following is used to select and merge
+    loci into peaks:
 
     .. math::
 
@@ -89,7 +100,12 @@ def solve_penalized_chain(
     where :math:`s_j` are locus scores, :math:`c_j` are boundary penalties,
     and :math:`\lambda` is the direct penalty on selecting a locus.
 
-    Similar problems are treated in  Johnson (2013, JCGS, doi:10.1080/10618600.2012.681238) and
+    This problem (with a hard budget :math:`\sum_j z_j \le B`) was previously
+    solved as an ILP with a convex relaxation :math:`\{0,1\}^n \mapsto [0,1]^n`
+    and a heuristic rounding step to get the final binary solution. As a DP, we
+    give up an *exact* budget and some flexibility to model richer constraints
+    but obtain a deterministic, exact integral solution in linear time without an LP
+    solver or rounding error. See related problems treated in  Johnson (2013, JCGS, doi:10.1080/10618600.2012.681238) and
     Madrid Padilla et al. (2017, JMLR 18). For the broader chain-DP context,
     see Forney (1973, Proc. IEEE, doi:10.1109/PROC.1973.9030).
     """
