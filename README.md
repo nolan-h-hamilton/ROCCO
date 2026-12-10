@@ -84,7 +84,7 @@ If using ROCCO with an assembly not listed above, please provide
 ### Key parameters
 
 Many parameters are data-derived in ROCCO so that
-tuning is optional for typical use cases. But users can
+tuning burden is low for typical use cases. But users can
 choose to override these if needed for problem-specific tuning. Some
 key parameters include:
 

@@ -3323,26 +3323,28 @@ def test_prob_broad_parent_probit_penalty_and_gap_cutoff():
         recs, _ = ROCCO_IMPL._build_broad_parent_records(
             {"chr1": cd},
             {"chr1": {"resolvedBudgetFraction": 0.03}},
-            {"broadMaxGapBP": None, "broadMinPeakBP": 1000, "minLengthBP": None},
+            {"broadMaxGapBP": None, "minLengthBP": None},
         )
         broadSolVec = np.asarray(cd["broadSolution"], dtype=np.uint8)
         gpCovByMode[mode] = float(sum(e - s for _, s, e in recs)) / float(nBins * 100)
         if mode == "prob":
             strongPen = float(meta["selection_penalty"])
-            expectedWeak = float(stats.norm.cdf(0.5 * stats.norm.ppf(strongPen)))
+            zStrong = float(stats.norm.ppf(min(strongPen, 1.0 - 1.0e-12)))
+            zWeakDef = ROCCO_IMPL._DEFAULT_BROAD_WEAK_Z
+            expectedWeak = float(stats.norm.cdf(min(zStrong, max(0.5 * zStrong, 0.5 * zWeakDef), zWeakDef)))
             assert cd["broadSolveMetadata"]["selectionPenalty"] == pytest.approx(expectedWeak, rel=1e-9)
             assert expectedWeak > 0.5
             assert float(np.mean(broadSolVec > 0)) < 0.15
     assert gpCovByMode["prob"] <= gpCovByMode["student"] + 0.01
 
-    # broad gap join threshold uses normal quantile scaling in prob mode
+    # broad gap join threshold uses probit objective-gain scaling in prob mode
     intervalsVec = np.arange(0, 2000, 100, dtype=np.int64)
     strongSolVec = np.zeros(20, dtype=np.uint8)
     strongSolVec[2:5] = 1
     strongSolVec[8:11] = 1
     strongPen = float(stats.norm.cdf(2.0))
-    gapCut = float(stats.norm.cdf(0.5))
-    peakCfg = {"broadMaxGapBP": 1000, "broadMinPeakBP": 200}
+    gapCut = float(stats.norm.cdf(1.0 - (4.0 * 0.2) / 1.5))
+    peakCfg = {"broadMaxGapBP": 1000}
 
     def _runProbBroad(gapVal: float, penVal: float = strongPen):
         scVec = np.full(20, 0.20, dtype=np.float64)
@@ -3410,7 +3412,7 @@ def test_experiment_name_output_filenames_and_precedence(tmp_path, monkeypatch):
                 },
                 "inputParams": {"bamFiles": bamNames},
                 "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC", "threads": 1},
-                "peakParams": {"lengthScaleBP": 1200, "budget": 0.08, "broadMinPeakBP": 300},
+                "peakParams": {"lengthScaleBP": 1200, "budget": 0.08},
             }
         ),
         encoding="utf-8",

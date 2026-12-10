@@ -45,6 +45,10 @@ from rocco.config import (
 )
 from rocco.constants import (
     _COMPOSITE_DP_GAMMA_SCALE,
+    _DEFAULT_BROAD_MAX_GAP_CAP_BP,
+    _DEFAULT_BROAD_PARENT_GAMMA_MULTIPLIER,
+    _DEFAULT_BROAD_UNSEEDED_QVALUE,
+    _DEFAULT_BROAD_WEAK_Z,
     _DEFAULT_BUDGET_SUBSAMPLE,
     _DEFAULT_MAX_BUDGET,
     _DEFAULT_MIN_BUDGET,
@@ -300,7 +304,7 @@ def _logLengthScaleSummary(
         if entry.get("scaleBP") is not None and np.isfinite(float(entry["scaleBP"]))
     ]
     spreadText = (
-        f", sampleSpread=({min(sampleScales):.1f}..{max(sampleScales):.1f} bp)"
+        f", sampleSpread=({min(sampleScales):.1f}...{max(sampleScales):.1f} bp)"
         if len(sampleScales) >= 2
         else ""
     )
@@ -847,6 +851,7 @@ def _build_chrom_cache(
                 compositeWeights=peakCfg.scoreCompositeWeights,
                 compositeThreshold=peakCfg.scoreCompositeThreshold,
                 probThreshold=peakCfg.scoreProbThreshold,
+                acfMaxLagBP=float(lengthScaleMeta["workingSpanBP"]),
             )
             checkArrayFinite(chromScores, f"{chrom}.scores")
             scoreDetails.pop("centered_matrix", None)
@@ -903,6 +908,8 @@ def _build_chrom_cache(
                     scoreDetails["bgScoreAutocorrVec"], dtype=np.float64
                 ),
                 "bgScoreAnchorCount": int(scoreDetails["bgScoreAnchorCount"]),
+                "bgNullCenter": float(scoreDetails["bgNullCenter"]),
+                "bgNullScale": float(scoreDetails["bgNullScale"]),
                 "centeringMethod": scoreDetails["centeringMethod"],
                 "centeringWindowBP": int(scoreDetails["centeringWindowBP"]),
                 "centeringWindowBins": int(scoreDetails["centeringWindowBins"]),
@@ -1027,7 +1034,7 @@ def _build_chrom_cache(
     ]
     if chromBudFracs and not bypassBudgetCalibration:
         logger.info(
-            "Scored %d chromosomes (%s bins, %d bp): Dawid-Skene budget range %.2f%%..%.2f%%",
+            "Scored %d chromosomes (%s bins, %d bp): Dawid-Skene budget range %.2f%%...%.2f%%",
             len(chrom_cache),
             f"{totalBins:,}",
             stepBP,
@@ -1068,7 +1075,8 @@ def _extractPeakConfig(configOrPeak: RoccoConfig | PeakConfig | Mapping[str, Any
         "selectionPenalty": cfg.selectionPenalty,
         "minLengthBP": cfg.minLengthBP,
         "broadMaxGapBP": cfg.broadMaxGapBP,
-        "broadMinPeakBP": cfg.broadMinPeakBP,
+        "broadUnseededQValue": cfg.broadUnseededQValue,
+        "broadWeakZ": cfg.broadWeakZ,
     }
 
 
@@ -1393,6 +1401,12 @@ def _build_broad_parent_records(
     dict[tuple[str, int, int], list[tuple[int, int]]],
 ]:
     cfg = _extractPeakConfig(peak_config)
+    allowUnseeded = (
+        cfg.get("broadUnseededQValue", _DEFAULT_BROAD_UNSEEDED_QVALUE) is not None
+    )
+    rawZWeak = cfg.get("broadWeakZ")
+    zWeak = float(_DEFAULT_BROAD_WEAK_Z if rawZWeak is None else rawZWeak)
+    pWeak = float(stats.norm.cdf(zWeak))
     records: list[tuple[str, int, int]] = []
     block_map: dict[tuple[str, int, int], list[tuple[int, int]]] = {}
     for chrom_, chrom_data in chrom_cache.items():
@@ -1412,111 +1426,205 @@ def _build_broad_parent_records(
                 for run in strong_runs
                 if (int(run[3]) - int(run[2])) >= min_len_int
             ]
-        if len(strong_runs) == 0:
+        if len(strong_runs) == 0 and not allowUnseeded:
             continue
         raw_scores = chrom_data.get("scores")
         if raw_scores is None:
             raise ValueError("Broad peak mode requires stored scores")
-        # apply -1e6 floor on unmappable bins before broad DP
+        # apply unmappable score floor before broad DP and gap join
         weak_scores = _applyUnmappableFloor(
             np.asarray(raw_scores, dtype=np.float64),
             chrom_data,
         )
 
         scoreMode = str(chrom_data.get("scoreMode", "student"))
-        strongPen = float(
-            chrom_data.get("solveMetadata", {}).get("selectionPenalty", 0.0)
+        solveMeta = chrom_data.get("solveMetadata") or {}
+        zeroBudgetPass1 = (
+            str(solveMeta.get("budgetMode", "")) == "soft_selection_penalty"
+            and float(solveMeta.get("budgetFraction", 1.0)) <= 0.0
         )
         if scoreMode == "prob":
-            if 0.5 < strongPen < 1.0:
-                # use half the normal quantile penalty so broad calls stay above 0.5
-                zStrong = float(stats.norm.ppf(min(strongPen, 1.0 - 1.0e-12)))
-                weakPenalty = float(stats.norm.cdf(0.5 * zStrong))
-                gapCutoff = float(stats.norm.cdf(0.25 * zStrong))
-            elif strongPen >= 1.0:
-                weakPenalty = strongPen
-                gapCutoff = strongPen
+            nullWeakPen = pWeak
+        elif scoreMode == "composite":
+            mMaskVec = weak_scores > 0.5 * _UNMAPPABLE_SCORE_FLOOR
+            mMaskRaw = chrom_data.get("mappableMask")
+            if mMaskRaw is not None:
+                mMaskVec = mMaskVec & np.asarray(mMaskRaw, dtype=bool)
+            statScoresVec = posthoc_scores._loadGlsTrackArray(
+                chrom_data, "statScores", "statScoresSpoolPath"
+            )
+            bgMaskVec = (
+                mMaskVec & (statScoresVec <= 2.5)
+                if (
+                    statScoresVec is not None
+                    and statScoresVec.size == weak_scores.size
+                )
+                else mMaskVec
+            )
+            bgValsVec = (
+                weak_scores[bgMaskVec]
+                if np.any(bgMaskVec)
+                else weak_scores[mMaskVec]
+            )
+            qAll = (
+                float(np.quantile(bgValsVec, pWeak)) if bgValsVec.size > 0 else 0.0
+            )
+            bgPosVec = bgValsVec[bgValsVec > 0.0]
+            if bgPosVec.size > 0:
+                # use positive background tail quantile so sparse chromosomes stay continuous
+                qPos = float(np.clip(2.0 * pWeak - 1.0, 0.0, 1.0))
+                nullWeakPen = max(qAll, float(np.quantile(bgPosVec, qPos)))
+            elif qAll > 0.0:
+                nullWeakPen = qAll
             else:
-                weakPenalty = strongPen
-                gapCutoff = 0.5 if strongPen >= 0.0 else 0.0
+                posValsVec = weak_scores[mMaskVec & (weak_scores > 0.0)]
+                nullWeakPen = (
+                    0.5 * float(np.quantile(posValsVec, 0.05))
+                    if posValsVec.size > 0
+                    else 1.0e-6
+                )
         else:
-            # keep broad penalty no stricter than strong penalty even under programmatic negative inputs
-            weakPenalty = 0.5 * strongPen if strongPen >= 0.0 else strongPen
-            gapCutoff = 0.5 * weakPenalty if weakPenalty > 0.0 else 0.0
+            nullWeakPen = zWeak
+
+        if zeroBudgetPass1 or "selectionPenalty" not in solveMeta:
+            weakPenalty = nullWeakPen
+        else:
+            strongPen = float(solveMeta["selectionPenalty"])
+            if strongPen <= 0.0:
+                weakPenalty = strongPen
+            elif scoreMode == "prob":
+                if 0.5 < strongPen < 1.0:
+                    zStrong = float(stats.norm.ppf(min(strongPen, 1.0 - 1.0e-12)))
+                    zRelaxed = min(zStrong, max(0.5 * zStrong, 0.5 * zWeak), zWeak)
+                    weakPenalty = float(stats.norm.cdf(zRelaxed))
+                else:
+                    weakPenalty = min(strongPen, nullWeakPen)
+            else:
+                weakPenalty = min(
+                    strongPen,
+                    max(0.5 * strongPen, 0.5 * nullWeakPen),
+                    nullWeakPen,
+                )
+
+        interval_bp = int(max(1, chrom_data["intervalBP"]))
+        lengthScale = chrom_data.get("lengthScale", {})
+        rawScaleBP = lengthScale.get("scaleBP")
+        scaleBPVal = (
+            float(rawScaleBP)
+            if (
+                rawScaleBP is not None
+                and np.isfinite(float(rawScaleBP))
+                and float(rawScaleBP) > 0.0
+            )
+            else float(_FALLBACK_LENGTH_SCALE_BP)
+        )
+        baseGamma = float(chrom_data.get("dpGamma", chrom_data["gamma"]))
+        broadGammaMult = float(
+            np.clip(
+                math.sqrt(
+                    max(scaleBPVal, float(_FALLBACK_LENGTH_SCALE_BP))
+                    / float(_FALLBACK_LENGTH_SCALE_BP)
+                ),
+                1.0,
+                3.0,
+            )
+        )
+        gammaBroad = baseGamma * broadGammaMult
+
         weak_solution, _, weak_meta = _solveChromWithMode(
             weak_scores,
             chrom_data,
             budget=None,
-            gamma=float(chrom_data.get("dpGamma", chrom_data["gamma"])),
+            gamma=gammaBroad,
             selectionPenalty=weakPenalty,
         )
+        effGammaBroad = float(weak_meta.get("effective_gamma", gammaBroad))
         chrom_data["broadSolution"] = weak_solution.astype(np.uint8, copy=False)
         chrom_data["broadSolveMetadata"] = {
             "budgetMode": str(weak_meta["budget_mode"]),
             "selectionPenalty": float(weak_meta.get("selection_penalty", weakPenalty)),
             "selectedCount": int(weak_meta["selected_count"]),
-            "budgetFraction": _budget_value(chrom_budgets[chrom_]),
+            "budgetFraction": (
+                _budget_value(chrom_budgets[chrom_])
+                if chrom_ in chrom_budgets
+                else 0.0
+            ),
+            "effectiveGamma": effGammaBroad,
         }
-        weak_runs = _solution_runs(
-            weak_solution,
+
+        # combine pass 2 weak support with retained pass 1 strong runs
+        support_solution = np.asarray(weak_solution, dtype=np.uint8) > 0
+        for sStartIdx, sStopIdx, _, _ in strong_runs:
+            support_solution[sStartIdx:sStopIdx] = True
+        support_runs = _solution_runs(
+            support_solution,
             chrom_data["intervals"],
             chrom_end_bp=chrom_end_bp,
             step_bp=chrom_step_bp,
         )
-        if len(weak_runs) == 0:
+        if len(support_runs) == 0:
             continue
 
-        strong_starts = np.asarray([run[2] for run in strong_runs], dtype=np.int64)
-        strong_ends = np.asarray([run[3] for run in strong_runs], dtype=np.int64)
-        prefix_strong_ends = np.maximum.accumulate(strong_ends)
-        candidate_runs = []
-        for run in weak_runs:
-            _, _, run_start, run_end = run
-            strong_idx = int(np.searchsorted(strong_starts, run_end, side="left") - 1)
-            if strong_idx >= 0 and int(prefix_strong_ends[strong_idx]) > int(run_start):
-                candidate_runs.append(run)
-        if len(candidate_runs) == 0:
-            continue
-
-        interval_bp = int(max(1, chrom_data["intervalBP"]))
         if cfg.get("broadMaxGapBP") is None:
-            lengthScale = chrom_data.get("lengthScale", {})
-            rawScaleBP = lengthScale.get("scaleBP")
-            estBp = int(
-                round(
-                    float(
-                        rawScaleBP
-                        if rawScaleBP is not None
-                        else _FALLBACK_LENGTH_SCALE_BP
-                    )
-                )
+            estBp = int(round(scaleBPVal))
+            max_gap_bp = int(
+                np.clip(estBp, interval_bp, _DEFAULT_BROAD_MAX_GAP_CAP_BP)
             )
-            max_gap_bp = int(np.clip(estBp, interval_bp, 5000))
         else:
             max_gap_bp = int(cfg["broadMaxGapBP"])
+
+        mergeBoundaryCost = _DEFAULT_BROAD_PARENT_GAMMA_MULTIPLIER * (
+            gammaBroad if scoreMode == "prob" else effGammaBroad
+        )
+        mergePenalty = (
+            float(stats.norm.ppf(np.clip(weakPenalty, 1.0e-12, 1.0 - 1.0e-12)))
+            if scoreMode == "prob"
+            else weakPenalty
+        )
         merged: list[list[int]] = []
-        for run_start_idx, run_stop_idx, run_start, run_end in candidate_runs:
+        for run_start_idx, run_stop_idx, run_start, run_end in support_runs:
             shouldMerge = False
             if len(merged) > 0 and int(run_start) - int(merged[-1][1]) <= max_gap_bp:
-                prevStopIdx = int(merged[-1][2])
-                # merge across gap only when intervening scores stay at least half the broad penalty
-                gapSliceVec = weak_scores[prevStopIdx : int(run_start_idx)]
-                shouldMerge = (
-                    gapSliceVec.size == 0 or float(np.mean(gapSliceVec)) >= gapCutoff
-                )
+                gapSliceVec = weak_scores[int(merged[-1][3]) : int(run_start_idx)]
+                if gapSliceVec.size == 0:
+                    shouldMerge = True
+                else:
+                    # evaluate prob gap bins on the probit z scale while preserving the unmappable floor
+                    if scoreMode == "prob":
+                        unmapGapMask = gapSliceVec <= 0.5 * _UNMAPPABLE_SCORE_FLOOR
+                        gapEvalVec = np.where(
+                            unmapGapMask,
+                            _UNMAPPABLE_SCORE_FLOOR,
+                            stats.norm.ppf(
+                                np.clip(gapSliceVec, 1.0e-12, 1.0 - 1.0e-12)
+                            ),
+                        )
+                    else:
+                        gapEvalVec = gapSliceVec
+                    # join across gap when asymmetric objective gain exceeds zero
+                    gapExcessVec = gapEvalVec - mergePenalty
+                    gapScore = float(
+                        np.sum(
+                            np.where(
+                                gapExcessVec >= 0.0,
+                                gapExcessVec,
+                                0.5 * gapExcessVec,
+                            )
+                        )
+                    )
+                    shouldMerge = (gapScore + 2.0 * mergeBoundaryCost) > 0.0
             if shouldMerge:
                 merged[-1][1] = max(int(merged[-1][1]), int(run_end))
-                merged[-1][2] = max(int(merged[-1][2]), int(run_stop_idx))
+                merged[-1][3] = max(int(merged[-1][3]), int(run_stop_idx))
             else:
-                merged.append([int(run_start), int(run_end), int(run_stop_idx)])
+                merged.append(
+                    [int(run_start), int(run_end), int(run_start_idx), int(run_stop_idx)]
+                )
 
-        broad_min_bp = int(cfg["broadMinPeakBP"])
         # two-pointer sweep over sorted strong_runs to collect overlapping blocks in linear time
         nStrong = len(strong_runs)
         sIdx = 0
-        for parent_start, parent_end, _ in merged:
-            if int(parent_end) - int(parent_start) < broad_min_bp:
-                continue
+        for parent_start, parent_end, pStartIdx, pStopIdx in merged:
             while sIdx < nStrong and strong_runs[sIdx][3] <= parent_start:
                 sIdx += 1
             blocks = []
@@ -1528,7 +1636,16 @@ def _build_broad_parent_records(
                     blocks.append((block_start, block_end))
                 k += 1
             if len(blocks) == 0:
-                continue
+                if not allowUnseeded:
+                    continue
+                if min_length_bp is not None and (
+                    int(parent_end) - int(parent_start) < int(min_length_bp)
+                ):
+                    continue
+                parentSliceVec = weak_scores[int(pStartIdx) : int(pStopIdx)]
+                # require domains without strong runs to reach the null weak threshold
+                if parentSliceVec.size == 0 or float(np.mean(parentSliceVec)) < nullWeakPen:
+                    continue
             key = (chrom_, int(parent_start), int(parent_end))
             records.append(key)
             block_map[key] = blocks
@@ -1580,63 +1697,93 @@ def _write_gapped_peak_file(
     output_file: str,
     block_map: dict[tuple[str, int, int], list[tuple[int, int]]],
     min_peak_score: float,
+    *,
+    qvals_vec: np.ndarray | None = None,
+    broad_unseeded_qvalue: float | None = None,
+    broad_output_file: str | None = None,
 ) -> int:
     written = 0
-    with open(scored_parent_file, "r", encoding="utf-8") as src, open(
-        output_file,
-        "w",
-        encoding="utf-8",
-    ) as dst:
-        for line_num, line in enumerate(src, start=1):
-            line_ = line.strip()
-            if line_ == "":
-                continue
-            fields = line_.split("\t")
-            if len(fields) < 9:
-                raise ValueError(
-                    f"Scored broad row {line_num} in {scored_parent_file} has fewer than 9 columns."
+    broad_dst = (
+        open(broad_output_file, "w", encoding="utf-8")
+        if broad_output_file is not None
+        else None
+    )
+    try:
+        with open(scored_parent_file, "r", encoding="utf-8") as src, open(
+            output_file,
+            "w",
+            encoding="utf-8",
+        ) as dst:
+            row_idx = 0
+            for line_num, line in enumerate(src, start=1):
+                line_ = line.strip()
+                if line_ == "":
+                    continue
+                fields = line_.split("\t")
+                if len(fields) < 9:
+                    raise ValueError(
+                        f"Scored broad row {line_num} in {scored_parent_file} has fewer than 9 columns."
+                    )
+                cur_idx = row_idx
+                row_idx += 1
+                chrom = str(fields[0])
+                start = int(fields[1])
+                end = int(fields[2])
+                signal_value = float(fields[6])
+                if signal_value < float(min_peak_score):
+                    continue
+                blocks = block_map[(chrom, start, end)]
+                has_strong_anchor = len(blocks) > 0
+                if not has_strong_anchor:
+                    if broad_unseeded_qvalue is None:
+                        continue
+                    q_gw = (
+                        float(qvals_vec[cur_idx])
+                        if qvals_vec is not None and cur_idx < int(qvals_vec.size)
+                        else 10.0 ** (-float(fields[8]))
+                    )
+                    if not (q_gw <= float(broad_unseeded_qvalue)):
+                        continue
+                thick_start, thick_end, bed12_blocks = _formatGappedPeakBlocks(
+                    start,
+                    end,
+                    blocks,
                 )
-            chrom = str(fields[0])
-            start = int(fields[1])
-            end = int(fields[2])
-            signal_value = float(fields[6])
-            if signal_value < float(min_peak_score):
-                continue
-            thick_start, thick_end, bed12_blocks = _formatGappedPeakBlocks(
-                start,
-                end,
-                block_map[(chrom, start, end)],
-            )
-            block_sizes = ",".join(
-                str(int(block_end) - int(block_start))
-                for block_start, block_end in bed12_blocks
-            )
-            block_starts = ",".join(
-                str(int(block_start) - start) for block_start, _ in bed12_blocks
-            )
-            dst.write(
-                "\t".join(
-                    [
-                        chrom,
-                        str(start),
-                        str(end),
-                        str(fields[3]),
-                        str(fields[4]),
-                        str(fields[5]),
-                        str(thick_start),
-                        str(thick_end),
-                        "0",
-                        str(len(bed12_blocks)),
-                        block_sizes,
-                        block_starts,
-                        str(fields[6]),
-                        str(fields[7]),
-                        str(fields[8]),
-                    ]
+                block_sizes = ",".join(
+                    str(int(block_end) - int(block_start))
+                    for block_start, block_end in bed12_blocks
                 )
-                + "\n"
-            )
-            written += 1
+                block_starts = ",".join(
+                    str(int(block_start) - start) for block_start, _ in bed12_blocks
+                )
+                dst.write(
+                    "\t".join(
+                        [
+                            chrom,
+                            str(start),
+                            str(end),
+                            str(fields[3]),
+                            str(fields[4]),
+                            str(fields[5]),
+                            str(thick_start),
+                            str(thick_end),
+                            "0",
+                            str(len(bed12_blocks)),
+                            block_sizes,
+                            block_starts,
+                            str(fields[6]),
+                            str(fields[7]),
+                            str(fields[8]),
+                        ]
+                    )
+                    + "\n"
+                )
+                if broad_dst is not None:
+                    broad_dst.write("\t".join(fields[:9]) + "\n")
+                written += 1
+    finally:
+        if broad_dst is not None:
+            broad_dst.close()
     return int(written)
 
 
@@ -1649,6 +1796,7 @@ def _generate_peak_mode_outputs(
     outputs: dict[str, str | None] = {
         "narrowPeakFile": None,
         "gappedPeakFile": None,
+        "broadPeakFile": None,
     }
     peakCfg = config.peakParams
     peak_mode = peakCfg.peakMode
@@ -1695,10 +1843,13 @@ def _generate_peak_mode_outputs(
             peakCfg,
         )
         gappedpeak_filepath = f"{output_root}.gappedPeak"
+        broadpeak_filepath = f"{output_root}.broadPeak"
         if len(broad_records) == 0:
             open(gappedpeak_filepath, "w", encoding="utf-8").close()
+            open(broadpeak_filepath, "w", encoding="utf-8").close()
             logger.info("Final gappedPeak output: %s (0 peaks)", gappedpeak_filepath)
             outputs["gappedPeakFile"] = gappedpeak_filepath
+            outputs["broadPeakFile"] = broadpeak_filepath
             return outputs
 
         scored_parent_file = None
@@ -1708,18 +1859,27 @@ def _generate_peak_mode_outputs(
                 suffix=".narrowPeak",
             )
             os.close(fd)
-            posthoc_scores.score_peaks_from_gls(
+            scanMinWidthBP = float(
+                peakCfg.minLengthBP
+                if peakCfg.minLengthBP is not None
+                else max(1, int(firstTrack["intervalBP"]))
+            )
+            _, _, _, broadQValsVec = posthoc_scores.score_peaks_from_gls(
                 broad_records,
                 chrom_cache,
                 outputFile=scored_parent_file,
                 workingSpanBP=workingSpanBP,
                 computeSummits=False,
+                scanMinWidthBP=scanMinWidthBP,
             )
             kept_count = _write_gapped_peak_file(
                 scored_parent_file,
                 gappedpeak_filepath,
                 block_map,
                 float(peakCfg.minPeakScore),
+                qvals_vec=broadQValsVec,
+                broad_unseeded_qvalue=peakCfg.broadUnseededQValue,
+                broad_output_file=broadpeak_filepath,
             )
             logger.info(
                 "Final gappedPeak output: %s (%s peaks)",
@@ -1727,6 +1887,7 @@ def _generate_peak_mode_outputs(
                 kept_count,
             )
             outputs["gappedPeakFile"] = gappedpeak_filepath
+            outputs["broadPeakFile"] = broadpeak_filepath
         finally:
             if scored_parent_file is not None and os.path.exists(scored_parent_file):
                 try:
@@ -2169,7 +2330,7 @@ def _write_sensitivity_tsv(
     for axisName in axisOrder:
         vals = axisJaccards[axisName]
         if vals:
-            compactPieces.append(f"{axisName} J={min(vals):.3f}..{max(vals):.3f}")
+            compactPieces.append(f"{axisName} J={min(vals):.3f}...{max(vals):.3f}")
     logger.info(
         "Sensitivity summary (%s): %s",
         sensitivityPath,
@@ -2195,7 +2356,7 @@ def run_rocco(
     chromLabel = (
         chromList[0]
         if len(chromList) == 1
-        else f"{chromList[0]}..{chromList[-1]}"
+        else f"{chromList[0]}...{chromList[-1]}"
     )
     logger.info(
         "ROCCO %s | run=%s (%s) | %d samples, %d chroms (%s), step=%d bp, peakMode=%s",

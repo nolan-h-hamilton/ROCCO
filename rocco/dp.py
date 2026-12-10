@@ -73,6 +73,7 @@ def build_switch_costs(
     scores: np.ndarray,
     gamma: float = _DEFAULT_GAMMA,
 ) -> np.ndarray:
+    r"""Build gamma penalty array"""
     scores_ = check1dArray(scores, "scores", dtype=np.float64, allowEmpty=True)
     gammaVal = checkFloat(gamma, "gamma")
     if scores_.shape[0] <= 1:
@@ -85,7 +86,7 @@ def solve_penalized_chain(
     switch_costs: np.ndarray,
     selection_penalty: float,
 ) -> Tuple[np.ndarray, float, int]:
-    r"""Solve the penalized binary chain problem for one chromosome.
+    r"""Solve the constrained optimization problem as a dynamic program for one chromosome.
 
     A solution to the following is used to select and merge
     loci into peaks:
@@ -104,10 +105,12 @@ def solve_penalized_chain(
     solved as an ILP with a convex relaxation :math:`\{0,1\}^n \mapsto [0,1]^n`
     and a heuristic rounding step to get the final binary solution. As a DP, we
     give up an *exact* budget and some flexibility to model richer constraints
-    but obtain a deterministic, exact integral solution in linear time without an LP
-    solver or rounding error. See related problems treated in  Johnson (2013, JCGS, doi:10.1080/10618600.2012.681238) and
-    Madrid Padilla et al. (2017, JMLR 18). For the broader chain-DP context,
-    see Forney (1973, Proc. IEEE, doi:10.1109/PROC.1973.9030).
+    but obtain a deterministic, exact integral solution in linear time (num. bins)
+    without an LP solver or rounding error. See related problems treated in Johnson (2013, JCGS, doi:10.1080/10618600.2012.681238) and
+    Madrid Padilla et al. (2017, JMLR 18) and Forney (1973). Note that
+    this approach can be easily extended with bisection on the penalty
+    :math:`\lambda` for a solution to the hard budget but may be more
+    sensitive to empirical artifacts for certain budget, gamma, many tied scores etc.
     """
     chainDp = checkNativeExtension(_chain_dp, "rocco._chain_dp")
     scores_ = check1dArray(
@@ -147,14 +150,7 @@ def solve_chrom_exact(
     selection_penalty: Optional[float] = None,
     return_details: bool = False,
 ) -> Tuple[np.ndarray, float] | Tuple[np.ndarray, float, Dict[str, float]]:
-    r"""Solve one chromosome with the exact penalized-chain dynamic program.
-
-    If ``selection_penalty`` is not supplied and ``budget`` is supplied, use a
-    quantile-derived soft penalty :math:`\lambda`.
-
-    If ``selection_penalty`` is supplied, skip that calibration step and
-    solve the penalized chain directly with the supplied value.
-    """
+    r"""Resolve the selection penalty from ``selection_penalty`` or ``budget`` and solve ROCCO-ILP for one chromosome."""
     scores_ = check1dArray(
         scores,
         "scores",

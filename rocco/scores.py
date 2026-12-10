@@ -391,15 +391,19 @@ def _loadGlsTrackArray(
     return None
 
 
-def _bhAdjustLogPValues(logPVec: np.ndarray) -> np.ndarray:
-    """Compute Benjamini-Hochberg adjusted log q-values directly in log space without underflow."""
+def _bhAdjustLogPValues(
+    logPVec: np.ndarray,
+    totalTests: int | None = None,
+) -> np.ndarray:
+    """Compute Benjamini-Hochberg adjusted log q-values in log space."""
     n = int(logPVec.size)
     if n == 0:
         return np.empty(0, dtype=np.float64)
+    mTests = max(n, int(totalTests)) if totalTests is not None else n
     order = np.argsort(logPVec, kind="mergesort")
     sortedLogP = logPVec[order]
     ranks = np.arange(1, n + 1, dtype=np.float64)
-    adjLog = sortedLogP + math.log(float(n)) - np.log(ranks)
+    adjLog = sortedLogP + math.log(float(mTests)) - np.log(ranks)
     # enforce monotone non-decreasing q-values via reverse cumulative minimum
     cumMinLog = np.minimum.accumulate(adjLog[::-1])[::-1]
     sortedLogQ = np.minimum(0.0, cumMinLog)
@@ -418,21 +422,35 @@ def score_peaks_from_gls(
     summitOffsets: Mapping[str, int] | None = None,
     summitOffsetsFile: str | Path | None = None,
     ucscBase: int = 250,
+    totalTests: int | None = None,
+    scanMinWidthBP: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Score peak intervals directly from per-bin unit-calibrated GLS locus scores.
+    """Score peak intervals directly from per-bin GLS locus scores.
 
-    Aggregates per-bin GLS scores (``student`` or ``wald``) across mappable bins in
-    each peak using:
+    Aggregates per-bin GLS scores across mappable bins in each peak using:
     1. Bartlett/Newey-West HAC effective sample size ``N / tau_eff(N)`` from the
        chromosome background score lag-ACF ``bgScoreAutocorrVec`` when
        ``bgScoreAnchorCount >= 32``.
     2. Fallback Stouffer span scaling ``max(1, effWidth / max(workingSpanBP, step))``
        when ``bgScoreAutocorrVec`` is absent or ``bgScoreAnchorCount < 32``.
+    3. Conservative empirical-null centering and scaling from ``bgNullCenter``
+       and ``bgNullScale`` when supplied, and optional genome-wide ``M_eff``
+       BH adjustment when ``totalTests`` or ``scanMinWidthBP`` is set.
 
-    Evaluates exact log-space one-sided normal tails and Benjamini-Hochberg q-values,
-    reports consensus log2 ``effectMean`` as ``signalValue``, places summits at
+    Evaluates one-sided normal tails and Benjamini-Hochberg q-values, reports
+    consensus log2 ``effectMean`` as ``signalValue``, places summits at
     ``argmax(scores)``, and writes a 10-column narrowPeak file.
     """
+    totalTestsVal = (
+        None
+        if totalTests is None
+        else checkInt(totalTests, "totalTests", minVal=1)
+    )
+    scanMinWidthBPVal = (
+        None
+        if scanMinWidthBP is None
+        else checkFloat(scanMinWidthBP, "scanMinWidthBP", minVal=0.0, minStrict=True)
+    )
     chroms, startsVec, endsVec, peakNames = _parsePeakRecords(peaks, minColumns=3)
     nPeaks = len(peakNames)
     outPath = Path(outputFile)
@@ -514,11 +532,25 @@ def score_peaks_from_gls(
             validMaskVec = np.ones(nBins, dtype=bool)
 
         rawAcf = track.get("bgScoreAutocorrVec")
-        rawAnchors = track.get("bgScoreAnchorCount", 0)
+        rawAnchors = track.get("bgScoreAnchorCount")
         anchorCount = int(rawAnchors) if rawAnchors is not None else 0
-        taperRhoVec: np.ndarray | None = None
+        rawNullCenter = track.get("bgNullCenter")
+        rawNullScale = track.get("bgNullScale")
+        nullCenter = 0.0
+        nullScale = 1.0
+        if rawAnchors is None or anchorCount >= 32:
+            if rawNullCenter is not None:
+                mu0 = float(rawNullCenter)
+                if math.isfinite(mu0):
+                    # bound to one-sided limits so sparse or low-signal tracks cannot inflate z
+                    nullCenter = max(0.0, mu0)
+            if rawNullScale is not None:
+                sig0 = float(rawNullScale)
+                if math.isfinite(sig0) and sig0 > 0.0:
+                    nullScale = max(1.0, sig0)
+        acfPrefixVec: np.ndarray | None = None
+        lagAcfPrefixVec: np.ndarray | None = None
         sumTaperRho = 0.0
-        sumLagTaperRho = 0.0
         if rawAcf is not None and anchorCount >= 32:
             acfVec = check1dArray(
                 rawAcf,
@@ -531,11 +563,20 @@ def score_peaks_from_gls(
                     acfVec = np.where(np.isfinite(acfVec), acfVec, 0.0)
                 dMax = int(acfVec.size)
                 lagsVec = np.arange(1, dMax + 1, dtype=np.float64)
-                # precompute Bartlett/Newey-West kernel weights (1 - d / (D_max + 1)) * rho(d)
-                taperRhoVec = (1.0 - lagsVec / float(dMax + 1)) * acfVec
-                sumTaperRho = float(np.sum(taperRhoVec))
-                sumLagTaperRho = float(np.dot(lagsVec, taperRhoVec))
+                # compute lag cumulative sums for single-taper Bartlett HAC bandwidth min(n, dMax + 1)
+                acfPrefixVec = np.empty(dMax + 1, dtype=np.float64)
+                acfPrefixVec[0] = 0.0
+                np.cumsum(acfVec, out=acfPrefixVec[1:])
+                lagAcfPrefixVec = np.empty(dMax + 1, dtype=np.float64)
+                lagAcfPrefixVec[0] = 0.0
+                np.cumsum(lagsVec * acfVec, out=lagAcfPrefixVec[1:])
+                sumTaperRho = float(
+                    acfPrefixVec[dMax] - lagAcfPrefixVec[dMax] / float(dMax + 1)
+                )
 
+        mappableBPVal = float(int(np.count_nonzero(validMaskVec)) * step)
+        if endBP > origin:
+            mappableBPVal = min(mappableBPVal, float(endBP - origin))
         glsMeta[str(chrom)] = {
             "startsVec": intervalsVec,
             "centersVec": centersVec,
@@ -548,9 +589,12 @@ def score_peaks_from_gls(
             "zScoresVec": zScoresVec,
             "summitSourceVec": summitSourceVec,
             "validMaskVec": validMaskVec,
-            "taperRhoVec": taperRhoVec,
+            "mappableBP": mappableBPVal,
+            "nullCenter": nullCenter,
+            "nullScale": nullScale,
+            "acfPrefixVec": acfPrefixVec,
+            "lagAcfPrefixVec": lagAcfPrefixVec,
             "sumTaperRho": sumTaperRho,
-            "sumLagTaperRho": sumLagTaperRho,
         }
 
     resolvedSpanBP = (
@@ -598,29 +642,28 @@ def score_peaks_from_gls(
         selScoresVec = localScoresVec[localMaskVec] if hasMappable else localScoresVec
         finiteScoresVec = selScoresVec[np.isfinite(selScoresVec)]
         if finiteScoresVec.size > 0:
+            meanZ = (
+                float(np.mean(finiteScoresVec)) - float(meta["nullCenter"])
+            ) / float(meta["nullScale"])
             nBinsPeak = int(finiteScoresVec.size)
-            taperRhoVec = meta["taperRhoVec"]
-            if taperRhoVec is not None:
+            acfPrefixVec = meta["acfPrefixVec"]
+            if acfPrefixVec is not None:
                 if nBinsPeak <= 1:
                     nEff = 1.0
                 else:
-                    dMax = int(taperRhoVec.size)
-                    if nBinsPeak - 1 >= dMax:
-                        tauRaw = (1.0 + 2.0 * float(meta["sumTaperRho"])) - (
-                            2.0 / float(nBinsPeak)
-                        ) * float(meta["sumLagTaperRho"])
+                    dMax = int(acfPrefixVec.size - 1)
+                    if nBinsPeak >= dMax + 1:
+                        tauRaw = 1.0 + 2.0 * float(meta["sumTaperRho"])
                     else:
                         nLags = nBinsPeak - 1
-                        lagsVec = np.arange(1, nLags + 1, dtype=np.float64)
-                        tauRaw = 1.0 + 2.0 * float(
-                            np.dot(
-                                1.0 - lagsVec / float(nBinsPeak),
-                                taperRhoVec[:nLags],
-                            )
+                        lagAcfPrefixVec = meta["lagAcfPrefixVec"]
+                        tauRaw = 1.0 + 2.0 * (
+                            float(acfPrefixVec[nLags])
+                            - float(lagAcfPrefixVec[nLags]) / float(nBinsPeak)
                         )
                     tauEff = float(np.clip(tauRaw, 1.0, float(nBinsPeak)))
                     nEff = max(1.0, float(nBinsPeak) / tauEff)
-                zPeakVec[idx] = float(np.mean(finiteScoresVec)) * math.sqrt(nEff)
+                zPeakVec[idx] = meanZ * math.sqrt(nEff)
             else:
                 if hasMappable:
                     effWidth = max(
@@ -631,7 +674,7 @@ def score_peaks_from_gls(
                     effWidth = float(width)
                 spanEffBP = max(resolvedSpanBP, float(step))
                 nEffSpans = max(1.0, effWidth / spanEffBP)
-                zPeakVec[idx] = float(np.mean(finiteScoresVec)) * math.sqrt(nEffSpans)
+                zPeakVec[idx] = meanZ * math.sqrt(nEffSpans)
 
         meanSource = meta["effectMeanVec"]
         if meanSource is not None:
@@ -661,11 +704,27 @@ def score_peaks_from_gls(
                         np.clip(summitBP - start, 0, max(width - 1, 0))
                     )
 
+    resolvedTotalTests: int | None = totalTestsVal
+    if resolvedTotalTests is None and scanMinWidthBPVal is not None:
+        mEffSum = 0.0
+        for meta in glsMeta.values():
+            mappableBP = float(meta["mappableBP"])
+            if mappableBP <= 0.0:
+                continue
+            stepVal = float(meta["step"])
+            if meta["acfPrefixVec"] is not None:
+                tauGenome = max(1.0, 1.0 + 2.0 * float(meta["sumTaperRho"]))
+                effSpanBP = max(scanMinWidthBPVal, tauGenome * stepVal)
+            else:
+                effSpanBP = max(scanMinWidthBPVal, resolvedSpanBP, stepVal)
+            mEffSum += mappableBP / effSpanBP
+        resolvedTotalTests = max(nPeaks, int(math.ceil(mEffSum)))
+
     logPVec = np.asarray(stats.norm.logsf(zPeakVec), dtype=np.float64)
-    logQVec = _bhAdjustLogPValues(logPVec)
+    logQVec = _bhAdjustLogPValues(logPVec, totalTests=resolvedTotalTests)
     invLn10 = 1.0 / math.log(10.0)
-    negLog10PVec = np.round(np.clip(-logPVec * invLn10, 0.0, 9999.0), 4)
-    negLog10QVec = np.round(np.clip(-logQVec * invLn10, 0.0, 9999.0), 4)
+    negLog10PVec = np.round(np.clip(-logPVec * invLn10, 0.0, 9999.0), 4) + 0.0
+    negLog10QVec = np.round(np.clip(-logQVec * invLn10, 0.0, 9999.0), 4) + 0.0
     pvalsVec = np.clip(np.exp(np.maximum(logPVec, -745.0)), 0.0, 1.0)
     qvalsVec = np.clip(np.exp(np.maximum(logQVec, -745.0)), 0.0, 1.0)
 
@@ -1099,6 +1158,7 @@ def score_peaks(
                 compositeWeights=compWeightsArr,
                 compositeThreshold=compThreshVal,
                 probThreshold=probThreshVal,
+                acfMaxLagBP=resolvedWorkingSpanBP,
             )
             glsEntry: dict[str, Any] = {
                 "intervals": chromIntervals,
@@ -1114,6 +1174,8 @@ def score_peaks(
                     scoreDetails["bgScoreAutocorrVec"], dtype=np.float64
                 ),
                 "bgScoreAnchorCount": int(scoreDetails["bgScoreAnchorCount"]),
+                "bgNullCenter": float(scoreDetails["bgNullCenter"]),
+                "bgNullScale": float(scoreDetails["bgNullScale"]),
             }
             if "statScores" in scoreDetails:
                 glsEntry["statScores"] = np.asarray(

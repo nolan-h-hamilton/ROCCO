@@ -209,6 +209,7 @@ def _score_centered_wls_matrix(
     probThreshold: float = _DEFAULT_SCORE_PROB_THRESHOLD,
     returnCurveDetails: bool = False,
     returnAux: bool = False,
+    acfMaxLagBP: float | None = None,
 ) -> tuple[np.ndarray, Dict[str, Any]]:
     centered = check2dMatrix(
         centered_matrix,
@@ -230,6 +231,11 @@ def _score_centered_wls_matrix(
         raise ValueError("`compositeWeights` entries must be non-negative")
     compThreshVal = checkFloat(compositeThreshold, "compositeThreshold", minVal=0.0)
     probThreshVal = checkFloat(probThreshold, "probThreshold", minVal=0.0)
+    acfMaxLagBPVal = (
+        None
+        if acfMaxLagBP is None
+        else checkFloat(acfMaxLagBP, "acfMaxLagBP", minVal=0.0, minStrict=True)
+    )
 
     # single-group (X = 1) quasi-REML + intensity-stratified + split-half GLS in Cython
     core = _gls.scoreCenteredGls(
@@ -250,6 +256,7 @@ def _score_centered_wls_matrix(
         probThreshold=probThreshVal,
         returnCurveDetails=bool(returnCurveDetails),
         returnAux=bool(returnAux),
+        acfMaxLagBP=acfMaxLagBPVal,
     )
     scores = np.asarray(core["scores"], dtype=np.float64)
     mean = np.asarray(core["mean"], dtype=np.float64)
@@ -258,6 +265,8 @@ def _score_centered_wls_matrix(
     bgRepVarVec = np.asarray(core["bgReplicateVarVec"], dtype=np.float64)
     bgScoreAutocorrVec = np.asarray(core["bgScoreAutocorrVec"], dtype=np.float64)
     bgScoreAnchorCount = int(core["bgScoreAnchorCount"])
+    bgNullCenter = checkFloat(core["bgNullCenter"], "bgNullCenter")
+    bgNullScale = checkFloat(core["bgNullScale"], "bgNullScale", minVal=0.0)
     stratumDfVec = np.asarray(core["stratumDf"], dtype=np.float64)
     bgSharedVar = float(core["bgSharedVar"])
     details: Dict[str, Any] = {
@@ -276,6 +285,8 @@ def _score_centered_wls_matrix(
         "bgReplicateVarVec": bgRepVarVec,
         "bgScoreAutocorrVec": bgScoreAutocorrVec,
         "bgScoreAnchorCount": bgScoreAnchorCount,
+        "bgNullCenter": bgNullCenter,
+        "bgNullScale": bgNullScale,
     }
     if "statScores" in core:
         statScores = np.asarray(core["statScores"], dtype=np.float64)
@@ -330,6 +341,7 @@ def score_loci_wls(
     probThreshold: float = _DEFAULT_SCORE_PROB_THRESHOLD,
     returnCurveDetails: bool = False,
     returnAux: bool = False,
+    acfMaxLagBP: float | None = None,
 ) -> np.ndarray | Tuple[np.ndarray, Dict[str, Any]]:
     r"""Score loci with single-group moderated GLS on unfloored centered log2 signal.
 
@@ -460,6 +472,7 @@ def score_loci_wls(
         probThreshold=probThreshVal,
         returnCurveDetails=returnCurveDetails,
         returnAux=returnAux,
+        acfMaxLagBP=acfMaxLagBP,
     )
     del baselines
     scoresVec = np.asarray(scores, dtype=np.float64)
@@ -493,6 +506,8 @@ def score_loci_wls(
             core_details["bgScoreAutocorrVec"], dtype=np.float64
         ),
         "bgScoreAnchorCount": int(core_details["bgScoreAnchorCount"]),
+        "bgNullCenter": float(core_details["bgNullCenter"]),
+        "bgNullScale": float(core_details["bgNullScale"]),
         "centered_matrix": centered,
     }
     if "statScores" in core_details:

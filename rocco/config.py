@@ -25,6 +25,8 @@ from ._checking import (
     checkUnitInterval,
 )
 from .constants import (
+    _DEFAULT_BROAD_UNSEEDED_QVALUE,
+    _DEFAULT_BROAD_WEAK_Z,
     _DEFAULT_GAMMA,
     _DEFAULT_MIN_PEAK_SCORE,
     _DEFAULT_SCALE_MULTIPLIER,
@@ -147,7 +149,8 @@ _configOverrideKeys: frozenset[str] = (
             "peakParams.peakMode",
             "peakParams.minPeakScore",
             "peakParams.broadMaxGapBP",
-            "peakParams.broadMinPeakBP",
+            "peakParams.broadUnseededQValue",
+            "peakParams.broadWeakZ",
             "peakParams.lengthScaleBP",
             "peakParams.scaleMultiplier",
             "outputParams.outputFile",
@@ -273,7 +276,6 @@ class PeakConfig:
     peakMode: str | None
     minPeakScore: float
     broadMaxGapBP: int | None
-    broadMinPeakBP: int
     lengthScaleBP: int | None
     scaleMultiplier: float
     lengthScaleOptions: dict[str, Any]
@@ -284,6 +286,8 @@ class PeakConfig:
     )
     scoreCompositeThreshold: float = _DEFAULT_SCORE_COMPOSITE_THRESHOLD
     scoreProbThreshold: float = _DEFAULT_SCORE_PROB_THRESHOLD
+    broadUnseededQValue: float | None = _DEFAULT_BROAD_UNSEEDED_QVALUE
+    broadWeakZ: float = _DEFAULT_BROAD_WEAK_Z
 
 
 @dataclass(frozen=True)
@@ -1363,7 +1367,7 @@ def _parseCountingConfig(
     if isinstance(rawThreads, str):
         if rawThreads.strip() != "auto":
             raise ValueError(
-                '`countingParams.threads` must be a positive integer (1..65535) or "auto"'
+                '`countingParams.threads` must be a positive integer (1...65535) or "auto"'
             )
         threads: int | str = "auto"
     else:
@@ -1719,10 +1723,31 @@ def _parsePeakConfig(
         if rawBroadMaxGapBP is None
         else checkInt(rawBroadMaxGapBP, "peakParams.broadMaxGapBP", minVal=1)
     )
-    broadMinPeakBP = checkInt(
-        _cfgGet(configMap, "peakParams.broadMinPeakBP", 1000),
-        "peakParams.broadMinPeakBP",
-        minVal=1,
+    rawBroadUnseededQ = _cfgGet(
+        configMap,
+        "peakParams.broadUnseededQValue",
+        _DEFAULT_BROAD_UNSEEDED_QVALUE,
+    )
+    broadUnseededQValue = (
+        None
+        if rawBroadUnseededQ is None
+        else checkUnitInterval(
+            rawBroadUnseededQ,
+            "peakParams.broadUnseededQValue",
+            includeZero=False,
+            includeOne=True,
+        )
+    )
+    rawBroadWeakZ = _cfgGet(configMap, "peakParams.broadWeakZ", None)
+    broadWeakZ = (
+        _DEFAULT_BROAD_WEAK_Z
+        if rawBroadWeakZ is None
+        else checkFloat(
+            rawBroadWeakZ,
+            "peakParams.broadWeakZ",
+            minVal=0.0,
+            minStrict=True,
+        )
     )
     rawLengthScaleBP = _cfgGet(configMap, "peakParams.lengthScaleBP", None)
     lengthScaleBP = (
@@ -1774,7 +1799,6 @@ def _parsePeakConfig(
         peakMode=peakMode,
         minPeakScore=minPeakScore,
         broadMaxGapBP=broadMaxGapBP,
-        broadMinPeakBP=broadMinPeakBP,
         lengthScaleBP=lengthScaleBP,
         scaleMultiplier=scaleMultiplier,
         lengthScaleOptions=lengthScaleOptions,
@@ -1783,6 +1807,8 @@ def _parsePeakConfig(
         scoreCompositeWeights=scoreCompositeWeights,
         scoreCompositeThreshold=scoreCompositeThreshold,
         scoreProbThreshold=scoreProbThreshold,
+        broadUnseededQValue=broadUnseededQValue,
+        broadWeakZ=broadWeakZ,
     )
 
 

@@ -4,7 +4,7 @@
 # cython: cdivision=True
 # cython: initializedcheck=False
 
-"""Single-group (X = 1) distribution-free moderated variance estimation and GLS."""
+"""Distribution-free moderated variance and plug-in GLS signal estimation"""
 
 from libc.math cimport erfc, exp, expm1, fabs, isfinite, lgamma, log, log1p, sqrt
 
@@ -21,6 +21,7 @@ from ._cChecking cimport (
     checkValidMaskU8C,
 )
 from .constants import (
+    _DEFAULT_ACF_MAX_LAG_BP,
     _DEFAULT_SCORE_COMPOSITE_THRESHOLD,
     _DEFAULT_SCORE_COMPOSITE_WEIGHTS,
     _DEFAULT_SCORE_MODE,
@@ -1595,6 +1596,7 @@ def _estimateBgScoreCut(scoreSubVec: np.ndarray) -> float:
 
 cdef void _bgScoreAutocorrC(
     const unsigned char *validMaskPtr,
+    const long long[::1] validIdxVec,
     const double[::1] meanUnflVec,
     const double[::1] scoresVec,
     const double[::1] seVec,
@@ -1613,12 +1615,15 @@ cdef void _bgScoreAutocorrC(
     double[::1] pairCntVec,
     double[::1] rhoOutVec,
     Py_ssize_t *anchorCountOutPtr,
+    double *nullCenterOutPtr,
+    double *nullScaleOutPtr,
 ) noexcept nogil:
-    r"""Estimate lag-1..dMax empirical ACF on unfloored background scores without (n,) allocations."""
+    r"""Estimate lag-1...dMax empirical ACF and sample mean/SD on unfloored background scores."""
     cdef Py_ssize_t n = meanUnflVec.shape[0]
-    cdef Py_ssize_t lagStride, i, j, bgAnchors = 0
+    cdef Py_ssize_t nValid = validIdxVec.shape[0]
+    cdef Py_ssize_t lagStride, t, i, j, bgAnchors = 0
     cdef int h
-    cdef double sSum = 0.0, sMean, si, sj, sx, sy, denom, rhoVal
+    cdef double sSum = 0.0, sVarSum = 0.0, sMean, sVar, sStd, si, sj, sx, sy, denom, rhoVal
 
     for h in range(dMax):
         rhoOutVec[h] = 0.0
@@ -1627,70 +1632,84 @@ cdef void _bgScoreAutocorrC(
         sxyVec[h] = 0.0
         pairCntVec[h] = 0.0
     anchorCountOutPtr[0] = 0
-    if n < 4 or dMax <= 0:
+    nullCenterOutPtr[0] = 0.0
+    nullScaleOutPtr[0] = 1.0
+    if n < 4 or nValid < 4 or dMax <= 0:
         return
 
-    lagStride = n // maxPairs if n > maxPairs else 1
+    # step over valid indices so heavily excluded chromosomes keep background site coverage
+    lagStride = nValid // maxPairs if nValid > maxPairs else 1
     if lagStride < 1:
         lagStride = 1
 
-    # pass 1 estimates mean unfloored background score over sampled mappable anchors <= bgCut
-    i = 0
-    while i < n:
-        if validMaskPtr == NULL or validMaskPtr[i] != 0:
-            si = (
-                scoresVec[i]
-                if hasPostFloor == 0
-                else _evalUnflooredScoreScalarC(
-                    i, meanUnflVec, seVec, stratumIdxPtr, stratumDfVec, tauBgSq, minEff, scoreModeCode
-                )
+    # pass 1 estimates mean unfloored background score over sampled valid sites <= bgCut
+    t = 0
+    while t < nValid:
+        i = validIdxVec[t]
+        si = (
+            scoresVec[i]
+            if hasPostFloor == 0
+            else _evalUnflooredScoreScalarC(
+                i, meanUnflVec, seVec, stratumIdxPtr, stratumDfVec, tauBgSq, minEff, scoreModeCode
             )
-            if isfinite(si) and si <= bgCut:
-                sSum += si
-                bgAnchors += 1
-        i += lagStride
+        )
+        if isfinite(si) and si <= bgCut:
+            sSum += si
+            bgAnchors += 1
+        t += lagStride
 
     anchorCountOutPtr[0] = bgAnchors
     if bgAnchors < 32:
         return
     sMean = sSum / <double>bgAnchors
 
-    # pass 2 accumulates lag-h Pearson ACF over valid background pairs (i, i + h) <= bgCut
-    i = 0
-    while i < n:
-        if validMaskPtr == NULL or validMaskPtr[i] != 0:
-            si = (
-                scoresVec[i]
+    # pass 2 sums sample variance and lag-h Pearson ACF over background pairs <= bgCut
+    t = 0
+    while t < nValid:
+        i = validIdxVec[t]
+        si = (
+            scoresVec[i]
+            if hasPostFloor == 0
+            else _evalUnflooredScoreScalarC(
+                i, meanUnflVec, seVec, stratumIdxPtr, stratumDfVec, tauBgSq, minEff, scoreModeCode
+            )
+        )
+        if not isfinite(si) or si > bgCut:
+            t += lagStride
+            continue
+        sx = si - sMean
+        sVarSum += sx * sx
+        for h in range(1, dMax + 1):
+            j = i + h
+            if j >= n:
+                break
+            if validMaskPtr != NULL and validMaskPtr[j] == 0:
+                continue
+            sj = (
+                scoresVec[j]
                 if hasPostFloor == 0
                 else _evalUnflooredScoreScalarC(
-                    i, meanUnflVec, seVec, stratumIdxPtr, stratumDfVec, tauBgSq, minEff, scoreModeCode
+                    j, meanUnflVec, seVec, stratumIdxPtr, stratumDfVec, tauBgSq, minEff, scoreModeCode
                 )
             )
-            if not isfinite(si) or si > bgCut:
-                i += lagStride
+            if not isfinite(sj) or sj > bgCut:
                 continue
-            sx = si - sMean
-            for h in range(1, dMax + 1):
-                j = i + h
-                if j >= n:
-                    break
-                if validMaskPtr != NULL and validMaskPtr[j] == 0:
-                    continue
-                sj = (
-                    scoresVec[j]
-                    if hasPostFloor == 0
-                    else _evalUnflooredScoreScalarC(
-                        j, meanUnflVec, seVec, stratumIdxPtr, stratumDfVec, tauBgSq, minEff, scoreModeCode
-                    )
-                )
-                if not isfinite(sj) or sj > bgCut:
-                    continue
-                sy = sj - sMean
-                pairCntVec[h - 1] += 1.0
-                sxxVec[h - 1] += sx * sx
-                syyVec[h - 1] += sy * sy
-                sxyVec[h - 1] += sx * sy
-        i += lagStride
+            sy = sj - sMean
+            pairCntVec[h - 1] += 1.0
+            sxxVec[h - 1] += sx * sx
+            syyVec[h - 1] += sy * sy
+            sxyVec[h - 1] += sx * sy
+        t += lagStride
+
+    # emit sample mean and SD of background sites directly from pass 1 and pass 2 sums
+    sVar = sVarSum / <double>(bgAnchors - 1)
+    if isfinite(sVar) and sVar > 0.0:
+        sStd = sqrt(sVar)
+        nullCenterOutPtr[0] = sMean if isfinite(sMean) else 0.0
+        nullScaleOutPtr[0] = sStd
+    else:
+        nullCenterOutPtr[0] = sMean if isfinite(sMean) else 0.0
+        nullScaleOutPtr[0] = 0.0
 
     for h in range(dMax):
         if pairCntVec[h] >= 32.0:
@@ -1983,6 +2002,7 @@ def scoreCenteredGls(
     double probThreshold=_DEFAULT_SCORE_PROB_THRESHOLD,
     bint returnCurveDetails=False,
     bint returnAux=False,
+    acfMaxLagBP=None,
 ):
     r"""Primary per-chromosome scoring routine for centered replicate tracks.
 
@@ -2034,11 +2054,23 @@ def scoreCenteredGls(
         _SCORE_MODE_STUDENT if isNonZMode else scoreModeCode
     )
 
-    cdef int dMax = 4000 // stepBP
+    cdef int maxLagCapBP = <int>_DEFAULT_ACF_MAX_LAG_BP
+    cdef int maxLagBP = 4000
+    cdef double acfLagVal
+    if acfMaxLagBP is not None:
+        if isinstance(acfMaxLagBP, (bool, np.bool_)):
+            raise ValueError("`acfMaxLagBP` must be a finite positive number")
+        acfLagVal = float(acfMaxLagBP)
+        checkPosFiniteF64C(acfLagVal, "acfMaxLagBP")
+        if acfLagVal > <double>maxLagCapBP:
+            maxLagBP = maxLagCapBP
+        elif acfLagVal > 4000.0:
+            maxLagBP = <int>(acfLagVal + 0.5)
+    cdef int dMax = maxLagBP // stepBP
     if dMax < 24:
         dMax = 24
-    elif dMax > 40:
-        dMax = 40
+    elif dMax > 500:
+        dMax = 500
 
     cdef double minEff = minEffect if minEffect > 0.0 else 0.0
     cdef double statMinEff = (
@@ -2149,6 +2181,7 @@ def scoreCenteredGls(
     cdef double[::1] acSxyView = np.empty(dMax, dtype=np.float64)
     cdef double[::1] acPairCntView = np.empty(dMax, dtype=np.float64)
     cdef Py_ssize_t bgAnchorCount = 0
+    cdef double bgNullCenter = 0.0, bgNullScale = 1.0
     cdef Py_ssize_t acMaxPairs = (
         maxFitLoci if maxFitLoci < 50000 else 50000
     )
@@ -2163,6 +2196,14 @@ def scoreCenteredGls(
     cdef bint acRecompute = hasPostFloor or (
         scoreModeCode == _SCORE_MODE_PROB and statMinEff > 0.0
     )
+    # bound sampled pairs by total lag work so large dMax stays fast
+    cdef Py_ssize_t acPairBudget = 2000000 if acRecompute else 10000000
+    cdef Py_ssize_t acLagFloor = 4096 if acRecompute else 8192
+    cdef Py_ssize_t acLagPairs = acPairBudget // dMax
+    if acLagPairs < acLagFloor:
+        acLagPairs = acLagFloor
+    if acLagPairs > acMaxPairs:
+        acLagPairs = acMaxPairs
 
     # single-replicate fallback skips cross-replicate variance modeling
     if m == 1:
@@ -2227,6 +2268,7 @@ def scoreCenteredGls(
         with nogil:
             _bgScoreAutocorrC(
                 maskPtr,
+                validIdxView,
                 meanView,
                 statScoresView,
                 seView,
@@ -2238,13 +2280,15 @@ def scoreCenteredGls(
                 1 if acRecompute else 0,
                 bgScoreCut,
                 dMax,
-                acMaxPairs,
+                acLagPairs,
                 acSxxView,
                 acSyyView,
                 acSxyView,
                 acPairCntView,
                 bgAutocorrView,
                 &bgAnchorCount,
+                &bgNullCenter,
+                &bgNullScale,
             )
         outSingle = {
             "scores": scoresVec,
@@ -2262,6 +2306,8 @@ def scoreCenteredGls(
             "bgReplicateVarVec": np.array([float(seVec[0] * seVec[0])], dtype=np.float64),
             "bgScoreAutocorrVec": bgAutocorrVec,
             "bgScoreAnchorCount": int(bgAnchorCount),
+            "bgNullCenter": float(bgNullCenter),
+            "bgNullScale": float(bgNullScale),
         }
         if isNonZMode:
             outSingle["statScores"] = statScoresVec
@@ -2573,6 +2619,7 @@ def scoreCenteredGls(
     with nogil:
         _bgScoreAutocorrC(
             maskPtr,
+            validIdxView,
             meanView,
             statScoresView,
             seView,
@@ -2584,13 +2631,15 @@ def scoreCenteredGls(
             1 if acRecompute else 0,
             bgScoreCut,
             dMax,
-            acMaxPairs,
+            acLagPairs,
             acSxxView,
             acSyyView,
             acSxyView,
             acPairCntView,
             bgAutocorrView,
             &bgAnchorCount,
+            &bgNullCenter,
+            &bgNullScale,
         )
 
     gammaFullVec = np.full(m, np.inf, dtype=np.float64)
@@ -2616,6 +2665,8 @@ def scoreCenteredGls(
         "bgReplicateVarVec": bgVarFullVec,
         "bgScoreAutocorrVec": bgAutocorrVec,
         "bgScoreAnchorCount": int(bgAnchorCount),
+        "bgNullCenter": float(bgNullCenter),
+        "bgNullScale": float(bgNullScale),
     }
     if isNonZMode:
         outDict["statScores"] = statScoresVec
