@@ -3,8 +3,6 @@
 [![Tests](https://github.com/nolan-h-hamilton/ROCCO/actions/workflows/tests.yml/badge.svg)](https://github.com/nolan-h-hamilton/ROCCO/actions/workflows/tests.yml)
 ![PyPI - Version](https://img.shields.io/pypi/v/rocco?logo=Python&logoColor=%23FFFFFF&color=%233776AB&link=https%3A%2F%2Fpypi.org%2Fproject%2Frocco%2F)
 
-*ROCCO is an assay-flexible algorithm for detection of 'consensus peaks' in replicated, multi-sample epigenomic sequencing datasets*
-
 **Contents**
 - [ROCCO: \[R\]obust \[O\]pen \[C\]hromatin Detection via \[C\]onvex \[O\]ptimization](#rocco-robust-open-chromatin-detection-via-convex-optimization)
   - [Input/Output](#inputoutput)
@@ -17,6 +15,8 @@
   - [Installation](#installation)
     - [PyPI (`pip`)](#pypi-pip)
     - [Build from Source](#build-from-source)
+
+*ROCCO is an assay-flexible algorithm for detection of 'consensus peaks' in replicated, multi-sample epigenomic sequencing datasets*
 
 * Many conventional peak callers only model data generated in a single experiment, ignoring replication and hierarchical structure
 
