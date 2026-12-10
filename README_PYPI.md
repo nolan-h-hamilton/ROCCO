@@ -29,7 +29,8 @@ But this *post hoc* collapsing / merging, can be problematic for downstream anal
 
 Likewise, without a model, users are forced into discretionary thresholding on the number of supporting samples, interval overlap, and merge distance.
 
-ROCCO aims to side-step *post hoc* peak merging and promote robust consensus peak calling by first quantifying enrichment signal and variance across replicates and then selecting an optimal set of peaks that balances enrichment, biological plausibility, and reproducibility.
+ROCCO aims to side-step *post hoc* merging and address multi-sample consensus peak calling directly. ROCCO first quantifies enrichment and dispersion/spread across replicates.
+Using these quantities to define scores/weights on each locus, ROCCO then selects an optimal set of peaks according to an objective that balances enrichment, biological plausibility, and reproducibility.
 
 ROCCO peak outputs can be used directly as robust genomic annotations or for downstream analyses like motif discovery and differential analysis.
 
@@ -75,15 +76,15 @@ inputParams:
 
 [`ccounts`](https://github.com/nolan-h-hamilton/ccounts)-packaged genome resources for `hg38`, `hg19`, `hs1`, `mm10`, `mm39`, `dm6`, `dm3`, `ce10`, `ce11`, `sacCer2`, `sacCer3`, `rn6`, `rn7`, `rn8`, and `danRer11` can be used with `genomeParams.name` to supply chromosome sizes (canonical chromosomes only), effective genome size, and default blacklists where available.
 
-If using ROCCO with an assembly not listed above, please provide the chromosome sizes file and effective genome size explicitly under `genomeParams`:
+If using ROCCO with an assembly not listed above, please provide
 
-* `chromSizesFile`: chromosome names and sizes.
-* `effectiveGenomeSizeBP`: [effective genome size](https://deeptools.readthedocs.io/en/latest/content/feature/effectiveGenomeSize.html), used for RPGC normalization (optional; derived from `chromSizesFile` if omitted).
+* `chromSizesFile`: chromosome names and sizes, available from UCSC, e.g., for hg38: `https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.chrom.sizes`.
+* (Optional) `effectiveGenomeSizeBP`: [effective genome size](https://deeptools.readthedocs.io/en/latest/content/feature/effectiveGenomeSize.html), used for RPGC normalization (optional; *derived from `chromSizesFile` if omitted*).
 
 ### Key parameters
 
-Many consequential parameters are data-derived in ROCCO so that
-tuning burden should be low in typical use cases. But users can
+Many parameters are data-derived in ROCCO so that
+tuning burden is low for typical use cases. But users can
 choose to override these if needed for problem-specific tuning. Some
 key parameters include:
 
@@ -92,15 +93,20 @@ values typically increase peak resolution, and larger values can reduce noisy ca
 
 * `peakParams.budget` (default: `null`, domain: `(0, 1]`): bounds the proportion of the genome which can be covered by peaks, i.e., smaller budgets make ROCCO more selective. When left unset, budgets are data-derived for each chromosome automatically.
 
-* `peakParams.budgetMode` (default: `'proportional'`, domain: `'proportional'` or `'flat'`): controls how a manual `peakParams.budget` is applied across chromosomes. `'proportional'` rescales data-derived per-chromosome budgets so their genome-wide mean matches `budget`. `'flat'` applies a single scalar `budget` uniformly to every chromosome (requires `peakParams.budget` to be set). Note that `flat` will raise if `peakParams.budget` is not set.
-
 * `peakParams.scaleChromBudgets` (default: `1.0`, domain: `(0, inf.)`): scales the data-derived per-chromosome budgets up (`> 1.0`, less stringent) or down (`< 1.0`, more stringent)
 
-* `peakParams.gamma` (default: `1.0`, domain: `[0, inf.)`): controls peak resolution on the 100 bp reference grid (scaled automatically as `gamma * 100 / intervalSizeBP` for the DP) - smaller gammas yield finer, more numerous peaks.
+* `peakParams.gamma` (default: `1.0`, domain: `[0, inf.)`): controls peak resolution - smaller gammas yield finer, more numerous peaks.
 
-* `peakParams.lengthScaleBP` (default: `null`, domain: positive integer in bp): overrides automatic feature length-scale estimation, controlling the local background window, smoothing, and correlation span for budget estimation and peak significance scoring
+* `peakParams.lengthScaleBP` (default: `null`, domain: positive integer in bp): if set manually as a positive value, this overrides the data-derived genomic length-scale estimate from [`ccounts`](https://github.com/nolan-h-hamilton/ccounts). The length scale controls the width of local reference background window that is used for some scoring and nuisance factor estimation. For familiarity, the length-scale is similar to [`csaw` window size](https://bioconductor.org/books/release/csawBook/counting-reads-into-windows.html#sec:windowsize) or MACS' [local background windows (`--slocal`/`--llocal`)](https://macs3-project.github.io/MACS/docs/callpeak.html#options-controling-peak-calling-behaviors).
 
-Note, when troubleshooting or tuning, you can limit analysis to a few chromosomes for speed.
+* `peakParams.scoreMode` (default: `'student'`, domain: `'student'`, `'wald'`, `'prob'`, `'composite'`): selects how each genomic interval's locus score is computed from the estimated local mean μ̂<sub>*i*</sub>, standard error SE<sub>*i*</sub>, shared background variance τ̂<sub>bg</sub><sup>2</sup>, and effective degrees of freedom ν<sub>eff,*i*</sub>:
+
+  * `'student'`: df-adjusted Wald statistic from μ̂<sub>*i*</sub>, SE<sub>*i*</sub>, and τ̂<sub>bg</sub><sup>2</sup>, converted to an equivalent *z*-score (optional minimum effect via `peakParams.scoreMinEffect`, default `0`).
+  * `'wald'`: unadjusted Wald *z*-statistic
+  * `'prob'`: Student-*t* probability in `[0, 1]` that the local mean (μ<sub>*i*</sub>) exceeds `peakParams.scoreProbThreshold` (default threshold is `0.0`).
+  * `'composite'`: combines estimated mean, uncertainty penalty, and local contrast with adjacent bins, weighted by `peakParams.scoreCompositeWeights` (default `[1.0, 1.0, 1.0]`).
+
+Note, when troubleshooting or tuning, it may be useful to limit analysis to a subset of chromosomes for speed.
 
 ```yaml
 genomeParams:
@@ -109,19 +115,20 @@ genomeParams:
 
 ### Diagnostics
 
-See `<outputPrefix>.sensitivity.tsv` (written alongside the output BED by default; disable with `outputParams.writeSensitivity: false`) to check how results may depend on selected or estimated parameters. The quantity `jaccardVsDefault` measures similarity in peak calls to those obtained using the active parameters: large values indicate high similarity and stable performance across settings whereas small values indicate heightened sensitivity to parameter changes.
+See `<outputPrefix>.sensitivity.tsv` to check how results may depend on selected or estimated parameters. The quantity `jaccardVsDefault` measures similarity in peak calls to those obtained using the active parameters: large values indicate high similarity and stable performance across settings whereas small values indicate heightened sensitivity to parameter changes.
 
 * `chrom`: `GENOME_WIDE` aggregate or chromosome name
 * `budgetPct`, `pooledBudgetPct`: resolved active vs. pooled mappable coverage budget (%)
-* `shBgToNull`: ratio of shared chromatin background SD to median replicate null SD
 * `selectedPct`, `peakCount`, `medianWidthBP`: resulting mappable coverage (%), peak count, and median peak width (bp)
 * `jaccardVsDefault`: bin-level Jaccard overlap of selected loci against the active run
 
 ### Examples
 
-A few simple demonstrations are included below for quick reference.
+A few simple demonstrations are included below.
 
 #### Bulk ATAC-seq (`hg38`)
+
+Here, we run ROCCO using default parameters on LCL ATAC-seq samples from ENCODE.
 
 Download four LCL atac-seq BAM files directly from ENCODE:
 
