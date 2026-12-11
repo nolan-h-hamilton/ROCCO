@@ -92,7 +92,7 @@ key parameters include:
 * `countingParams.intervalSizeBP` (default: `100`): size of counting bins in bp. Smaller
 values typically increase peak resolution, and larger values can reduce noisy calls (FPR).
 
-* `peakParams.budget` (default: `null`, domain: `(0, 1]`): bounds the proportion of the genome which can be covered by peaks, i.e., smaller budgets make ROCCO more selective. When left unset, budgets are data-derived for each chromosome automatically.
+* `peakParams.budget` (default: `null`, domain: `(0, 1]`): controls the proportion of the genome which can be covered by peaks, i.e., smaller budgets make ROCCO more selective. When left unset, budgets are data-derived for each chromosome automatically.
 
 * `peakParams.scaleChromBudgets` (default: `1.0`, domain: `(0, inf.)`): scales the data-derived per-chromosome budgets up (`> 1.0`, less stringent) or down (`< 1.0`, more stringent)
 
