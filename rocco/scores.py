@@ -44,7 +44,7 @@ from .constants import (
     resolveGenomeSizes,
 )
 from .inference import (
-    _resolveBaselineWindowBP,
+    _resolveBaselineWindowDetails,
     computeAutoBaselineFloor,
     score_loci_wls,
 )
@@ -1039,15 +1039,32 @@ def score_peaks(
                 lengthScaleBP=explicitLengthScaleBP,
                 blacklistRanges=resolvedBlacklist,
             )
-        resolvedBaselineWindowBP = (
-            explicitBaselineWindowBP
-            if explicitBaselineWindowBP is not None
-            else _resolveBaselineWindowBP(
+        # compute smoothing window and log warning on 3 * tileBP floor
+        if explicitBaselineWindowBP is not None:
+            resolvedBaselineWindowBP = explicitBaselineWindowBP
+        else:
+            windowDetails = _resolveBaselineWindowDetails(
                 float(lengthScaleMeta["scaleBP"]),
                 scaleMultVal,
                 stepBP=int(reader.grid.binSizeBP),
             )
-        )
+            resolvedBaselineWindowBP = int(windowDetails["windowBP"])
+            lengthScaleMeta = {
+                **lengthScaleMeta,
+                "baselineWindowBP": resolvedBaselineWindowBP,
+                "rawBaselineWindowBP": int(windowDetails["rawWindowBP"]),
+                "tileFloorBP": int(windowDetails["tileFloorBP"]),
+                "hitTileFloor": bool(windowDetails["hitTileFloor"]),
+            }
+            if bool(windowDetails["hitTileFloor"]):
+                logger.warning(
+                    "Requested baseline window %d bp (scaleMultiplier=%.2f * scaleBP=%.1f bp) is below the 3 * tileBP lower bound (%d bp); using baselineWindowBP=%d bp (hitTileFloor=true)",
+                    int(windowDetails["rawWindowBP"]),
+                    float(scaleMultVal),
+                    float(lengthScaleMeta["scaleBP"]),
+                    int(windowDetails["tileFloorBP"]),
+                    int(resolvedBaselineWindowBP),
+                )
         resolvedWorkingSpanBP = (
             explicitWorkingSpanBP
             if explicitWorkingSpanBP is not None

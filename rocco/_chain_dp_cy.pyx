@@ -11,12 +11,10 @@ import numpy as np
 
 from ._cChecking cimport (
     checkContig1dF64C,
-    checkContig2dF64C,
     checkFiniteF64C,
-    checkValidMaskU8C,
 )
+from ._cOrderStats import rolling_median_baseline
 
-# cython binding for ROCCO-ILP solver in _chain_dp.c
 cdef extern from "_chain_dp.h":
     cdef enum ChainDpStatus:
         CHAIN_DP_OK = 0
@@ -33,18 +31,9 @@ cdef extern from "_chain_dp.h":
         int64_t *bestCountOut,
     ) noexcept nogil
 
-    int rollingMedianBaseline(
-        const double *valuesMat,
-        const uint8_t *validMaskVec,
-        size_t m,
-        size_t n,
-        size_t windowBins,
-        double *baselineMat,
-    ) noexcept nogil
-
 
 def solve_penalized_chain(scores, switch_costs, double selection_penalty):
-    """Wrap _chain_dp solver and return solution."""
+    """Solve penalized binary chain problem via C solver."""
     checkFiniteF64C(selection_penalty, "selection_penalty")
     scoresVec = checkContig1dF64C(scores, "scores", allowEmpty=False, requireFinite=True)
     cdef Py_ssize_t n = scoresVec.shape[0]
@@ -85,46 +74,3 @@ def solve_penalized_chain(scores, switch_costs, double selection_penalty):
         raise ValueError("Invalid arguments passed to `solvePenalizedChain`")
 
     return solutionVec, float(bestVal), int(bestCount)
-
-
-def rolling_median_baseline(values, Py_ssize_t window_bins, valid_mask=None):
-    """Compute a masked sliding-window median baseline for a 2D replicate matrix."""
-    valuesMat = checkContig2dF64C(
-        values,
-        "values",
-        allowEmpty=False,
-        requireFinite=(valid_mask is None),
-    )
-    cdef Py_ssize_t m = valuesMat.shape[0]
-    cdef Py_ssize_t n = valuesMat.shape[1]
-    if window_bins <= 0 or window_bins > n or (window_bins % 2) == 0:
-        raise ValueError("`window_bins` must be an odd value within the track length")
-
-    cdef const uint8_t[::1] maskView
-    cdef const uint8_t *maskPtr = NULL
-    maskU8, _ = checkValidMaskU8C(valid_mask, n, "valid_mask", materializeIfNone=False)
-    if maskU8 is not None:
-        maskView = maskU8
-        maskPtr = &maskView[0]
-
-    baselineMat = np.empty((m, n), dtype=np.float64)
-    cdef const double[:, ::1] valuesView = valuesMat
-    cdef double[:, ::1] baselineView = baselineMat
-    cdef int status
-
-    with nogil:
-        status = rollingMedianBaseline(
-            &valuesView[0, 0],
-            maskPtr,
-            <size_t>m,
-            <size_t>n,
-            <size_t>window_bins,
-            &baselineView[0, 0],
-        )
-
-    if status == CHAIN_DP_ERR_NOMEM:
-        raise MemoryError("Failed to allocate rolling median workspace")
-    if status != CHAIN_DP_OK:
-        raise ValueError("Invalid arguments passed to `rollingMedianBaseline`")
-
-    return baselineMat

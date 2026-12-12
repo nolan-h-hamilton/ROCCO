@@ -3506,3 +3506,645 @@ def test_experiment_name_output_filenames_and_precedence(tmp_path, monkeypatch):
         baseDir=altDir,
     )
     assert cfgAltBase.outputParams.outputFile == str((altDir / "alt_exp_peaks.bed").resolve())
+
+
+@pytest.mark.correctness
+def test_baseline_window_tile_floor_warning_and_metadata(tmp_path, caplog):
+    import logging
+
+    # verify lower-bound floor detection across boundary cases
+    below = ROCCO_INFERENCE._resolveBaselineWindowDetails(2000.0, scaleMultiplier=4.0, stepBP=100)
+    exact = ROCCO_INFERENCE._resolveBaselineWindowDetails(2500.0, scaleMultiplier=6.0, stepBP=100)
+    above = ROCCO_INFERENCE._resolveBaselineWindowDetails(3000.0, scaleMultiplier=8.0, stepBP=100)
+    largeStep = ROCCO_INFERENCE._resolveBaselineWindowDetails(3000.0, scaleMultiplier=6.0, stepBP=8000)
+
+    assert below["windowBP"] == 15_000 and below["rawWindowBP"] == 8_000 and below["hitTileFloor"] is True
+    assert exact["windowBP"] == 15_000 and exact["rawWindowBP"] == 15_000 and exact["hitTileFloor"] is False
+    assert above["windowBP"] == 24_000 and above["hitTileFloor"] is False
+    assert largeStep["tileFloorBP"] == 24_000 and largeStep["windowBP"] == 24_000 and largeStep["hitTileFloor"] is True
+
+    # verify run_rocco logs warning and sets lower-bound fields
+    sizesPath, tBams, _ = _make_control_bams(tmp_path, 20261231)
+    caplog.set_level(logging.WARNING, logger="rocco")
+    caplog.clear()
+    resFloored = run_rocco(
+        {
+            "genomeParams": {"chromSizesFile": str(sizesPath), "useBlacklist": False, "excludeForNorm": []},
+            "inputParams": {"bamFiles": tBams},
+            "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC", "threads": 1},
+            "peakParams": {"lengthScaleBP": 2000, "scaleMultiplier": 2.0, "peakMode": None},
+            "outputParams": {"outputFile": str(tmp_path / "floored.bed"), "writeSensitivity": False},
+        }
+    )
+    assert resFloored["lengthScale"]["hitTileFloor"] is True
+    assert resFloored["lengthScale"]["baselineWindowBP"] == 15_000
+    assert resFloored["lengthScale"]["rawBaselineWindowBP"] == 4_000
+    assert any("hitTileFloor=true" in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    resUnfloored = run_rocco(
+        {
+            "genomeParams": {"chromSizesFile": str(sizesPath), "useBlacklist": False, "excludeForNorm": []},
+            "inputParams": {"bamFiles": tBams},
+            "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC", "threads": 1},
+            "peakParams": {"lengthScaleBP": 2500, "scaleMultiplier": 8.0, "peakMode": None},
+            "outputParams": {"outputFile": str(tmp_path / "unfloored.bed"), "writeSensitivity": False},
+        }
+    )
+    assert resUnfloored["lengthScale"]["hitTileFloor"] is False
+    assert resUnfloored["lengthScale"]["baselineWindowBP"] == 20_000
+    assert not any("hitTileFloor=true" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.correctness
+def test_dawid_skene_continuous_tile_interpolation_eliminates_block_step():
+    rng = np.random.default_rng(20261232)
+    m, n, stepBP = 5, 24_000, 100
+    xGrid = np.linspace(0.0, 24.0 * np.pi, n)
+    # add slow regional variation across 20-35 kb odd-block boundaries
+    wave = 0.75 * np.sin(xGrid) + 0.45 * np.cos(0.45 * xGrid)
+    mat = np.maximum(0.0, 1.8 + wave[None, :] + rng.normal(0.0, 0.35, size=(m, n)))
+    for start in range(150, n - 150, 380):
+        mat[:, start : start + 12] += 4.5
+
+    probeWins = (27_000, 27_400, 27_600, 28_000)
+    summ = summarizeChromosomeNullScale(
+        mat,
+        stepBP=stepBP,
+        scaleBP=2750.0,
+        baselineWindowBP=27_500,
+        applyLog2p1=True,
+        probeWindowsBP=probeWins,
+    )
+    assert summ["smoothTileWindow"] == pytest.approx(5.5, abs=1.0e-12)
+    for wBP in probeWins:
+        assert summ["probeSummaries"][wBP]["smoothTileWindow"] == pytest.approx(wBP / 5000.0, abs=1.0e-12)
+
+    budgets = []
+    for wBP in probeWins:
+        bVal, _ = estimateDawidSkeneBudget(
+            mat,
+            stepBP=stepBP,
+            scaleBP=2750.0,
+            baselineWindowBP=wBP,
+            applyLog2p1=True,
+            returnDetails=True,
+        )
+        budgets.append(bVal)
+    # verify smooth budget transition across 27500 bp step
+    assert abs(budgets[2] - budgets[1]) < 0.0025
+
+    # verify same-grid adjustment removes coarse-grid jump near primary window
+    summCoarseProbe = summarizeChromosomeNullScale(
+        mat,
+        stepBP=stepBP,
+        scaleBP=2750.0,
+        baselineWindowBP=27_500,
+        applyLog2p1=True,
+        maxSubsample=24_000,
+        probeMaxSubsample=4_000,
+        probeWindowsBP=(27_400, 27_500, 27_600),
+    )
+    probeBuds = ROCCO_INFERENCE.finalizeProbeWindowBudgets(
+        {"chr1": summCoarseProbe},
+        (27_400, 27_500, 27_600),
+        primaryWindowBP=27_500,
+    )
+    bLow = probeBuds[27_400]["chr1"]["budgetFraction"]
+    bMid = probeBuds[27_500]["chr1"]["budgetFraction"]
+    bHigh = probeBuds[27_600]["chr1"]["budgetFraction"]
+    assert abs(bLow - bMid) < 0.0025 and abs(bHigh - bMid) < 0.0025
+
+    # verify short chromosome bounds smoothly to maxOddTiles
+    shortMat = mat[:, :800]
+    shortSumm = summarizeChromosomeNullScale(
+        shortMat,
+        stepBP=stepBP,
+        scaleBP=2750.0,
+        baselineWindowBP=500_000,
+        applyLog2p1=True,
+    )
+    assert shortSumm["smoothTileWindow"] == pytest.approx(15.0, abs=1.0e-12)
+
+    # verify zero-boundary identity and [0, 1] thresholdBudgets
+    refEntry = {
+        "budgetFraction": 0.005,
+        "pooledBudgetFraction": 0.005,
+        "thresholdBudgets": [0.008, 0.0004, 0.0],
+        "sharedBackgroundSd": 0.1,
+        "replicateNullSds": [0.3, 0.3],
+        "sharedBackgroundIcc": 0.2,
+    }
+    primaryZero = {
+        **refEntry,
+        "budgetFraction": 0.0,
+        "pooledBudgetFraction": 0.0,
+        "thresholdBudgets": [0.0005, 0.0, 0.0],
+    }
+    calZero = ROCCO_INFERENCE._scaleProbeBudgetToRef(
+        dict(refEntry), refEntry, primaryZero, minBudget=0.001, maxBudget=0.25
+    )
+    assert calZero["budgetFraction"] == pytest.approx(0.0, abs=1.0e-12)
+    assert calZero["thresholdBudgets"] == pytest.approx([0.0005, 0.0, 0.0], abs=1.0e-12)
+
+    calUnclipped = ROCCO_INFERENCE._scaleProbeBudgetToRef(
+        dict(refEntry), refEntry, dict(refEntry), minBudget=0.001, maxBudget=0.25
+    )
+    assert calUnclipped["thresholdBudgets"] == pytest.approx([0.008, 0.0004, 0.0], abs=1.0e-12)
+
+    refZero = {**refEntry, "budgetFraction": 0.0, "pooledBudgetFraction": 0.0, "thresholdBudgets": [0.0, 0.0, 0.0]}
+    calFromZeroRef = ROCCO_INFERENCE._scaleProbeBudgetToRef(
+        dict(refZero), refZero, refEntry, minBudget=0.001, maxBudget=0.25
+    )
+    assert calFromZeroRef["budgetFraction"] == pytest.approx(0.005, abs=1.0e-12)
+    assert calFromZeroRef["thresholdBudgets"] == pytest.approx([0.008, 0.0004, 0.0], abs=1.0e-12)
+
+
+@pytest.mark.correctness
+def test_chrom_level_rho_bg_alignment_and_small_panel_fallback():
+    rng = np.random.default_rng(20261233)
+    m, n, stepBP = 5, 10_000, 100
+    sharedBg = rng.normal(0.0, 0.28, size=n)
+
+    def _makeSumm(sharedScale: float, nBins: int) -> dict:
+        sh = rng.normal(0.0, sharedScale, size=nBins)
+        mat = np.maximum(0.0, 2.0 + sh[None, :] + rng.normal(0.0, 0.32, size=(m, nBins)))
+        for start in range(150, nBins - 150, 420):
+            mat[:, start : start + 10] += 5.0
+        _, det = score_loci_wls(mat, interval_bp=stepBP, baseline_window_bp=20_000, return_details=True)
+        return summarizeChromosomeNullScale(
+            mat,
+            stepBP=stepBP,
+            scaleBP=2000.0,
+            baselineWindowBP=20_000,
+            sampleScales=det["sample_scales"],
+            deadReplicates=det["dead_replicates"],
+            bgReplicateVar=det["bgReplicateVarVec"],
+            bgSharedVar=det["bgSharedVar"],
+            glsMean=det["mean_unfloored"],
+            glsStandardError=det["standard_error"],
+            nSpatialBlocks=0,
+            probeWindowsBP=(20_000, 21_000),
+        )
+
+    autoSums = {f"chr{i}": _makeSumm(0.30, n) for i in range(1, 6)}
+    # include sex chromosome with lower ICC outside normChroms
+    allSums = {**autoSums, "chrX": _makeSumm(0.05, n)}
+    noisyPrior = {
+        "valid": True,
+        "gwLogSigVec": np.log(np.median([s["sigOutVec"] for s in autoSums.values()], axis=0)),
+        "blockDispersion": 0.05,
+        "sharedBackgroundIcc": 0.02,
+    }
+
+    # verify >= 4 active autosomes use chromosome weighted median over blockPrior
+    finMulti = finalizeChromosomeBudgets(
+        allSums,
+        blockPrior=noisyPrior,
+        normChroms=tuple(autoSums.keys()),
+    )
+    autoIccs = [autoSums[c]["sharedBackgroundIcc"] for c in autoSums]
+    expectedAutoIcc = float(np.median(autoIccs))
+    assert finMulti["chr1"]["sharedBackgroundIccSource"] == "chrom_autosomal_median"
+    assert finMulti["chr1"]["sharedBackgroundIcc"] == pytest.approx(expectedAutoIcc, abs=1.0e-6)
+    assert finMulti["chr1"]["sharedBackgroundIcc"] > 0.20
+
+    # verify sensitivity windows stay close to primary chromosome ICC
+    probeOut = ROCCO_INFERENCE.finalizeProbeWindowBudgets(
+        allSums,
+        (20_000, 21_000),
+        primaryBlockPrior=noisyPrior,
+        primaryWindowBP=20_000,
+        normChroms=tuple(autoSums.keys()),
+    )
+    assert abs(probeOut[21_000]["chr1"]["sharedBackgroundIcc"] - finMulti["chr1"]["sharedBackgroundIcc"]) < 0.05
+
+    # verify < 4 active chromosomes default to blockPrior
+    smallSums = {"chr1": autoSums["chr1"], "chr2": autoSums["chr2"]}
+    finSmall = finalizeChromosomeBudgets(smallSums, blockPrior=noisyPrior)
+    assert finSmall["chr1"]["sharedBackgroundIccSource"] == "block_prior"
+    assert finSmall["chr1"]["sharedBackgroundIcc"] == pytest.approx(0.02, abs=1.0e-12)
+
+    # verify weighted median omits zero-weight entries
+    assert ROCCO_INFERENCE._weightedMedian(
+        np.array([1.0, 2.0, 3.0]), np.array([1.0, 0.0, 1.0])
+    ) == pytest.approx(2.0, abs=1.0e-12)
+
+
+@pytest.mark.correctness
+def test_minority_unmappable_zero_atom_preserves_gls_null_scale_and_eb_shift():
+    rng = np.random.default_rng(20261234)
+    m, n, stepBP = 6, 30_000, 100
+    multVec = np.full(m, 0.75, dtype=np.float64)
+
+    def _makeChrom(zeroGapFrac: float = 0.0, depthMult: float = 1.0) -> np.ndarray:
+        rawCounts = rng.poisson(2.2 * depthMult, size=(m, n)).astype(np.float64)
+        for start in range(400, n - 400, 750):
+            rawCounts[:, start : start + 12] += rng.poisson(18.0 * depthMult, size=(m, 12))
+        mat = rawCounts * multVec[:, None]
+        if zeroGapFrac > 0.0:
+            # add short < 50 kb zero runs for acrocentric short-arm gaps
+            nZeroBins = int(round(zeroGapFrac * n))
+            pos = 500
+            placed = 0
+            while placed < nZeroBins and pos + 150 < n:
+                runLen = min(150, nZeroBins - placed)
+                mat[:, pos : pos + runLen] = 0.0
+                placed += runLen
+                pos += runLen + 8
+        return mat
+
+    cleanMat = _makeChrom(zeroGapFrac=0.0)
+    acroMat = _makeChrom(zeroGapFrac=0.09)
+    # create lower-variance chromosome across all active sites
+    shiftedMat = 0.45 * _makeChrom(zeroGapFrac=0.0)
+
+    _, detClean = score_loci_wls(
+        cleanMat, interval_bp=stepBP, baseline_window_bp=20_000,
+        sampleMultipliers=multVec, useShotNoise=True, return_details=True,
+    )
+    _, detAcro = score_loci_wls(
+        acroMat, interval_bp=stepBP, baseline_window_bp=20_000,
+        sampleMultipliers=multVec, useShotNoise=True, return_details=True,
+    )
+    # verify short zero runs keep background variance stable at x = 0
+    cleanBgSd = float(np.median(detClean["bgReplicateVarVec"])) ** 0.5
+    acroBgSd = float(np.median(detAcro["bgReplicateVarVec"])) ** 0.5
+    assert abs(acroBgSd - cleanBgSd) / cleanBgSd < 0.12
+
+    # verify EB keeps acrocentric chromosome near autosomal level while preserving depth offset
+    summaries = {}
+    for idx in range(5):
+        cMat = _makeChrom(zeroGapFrac=0.0)
+        _, detC = score_loci_wls(
+            cMat, interval_bp=stepBP, baseline_window_bp=20_000,
+            sampleMultipliers=multVec, useShotNoise=True, return_details=True,
+        )
+        summaries[f"chrAuto{idx}"] = summarizeChromosomeNullScale(
+            cMat, stepBP=stepBP, scaleBP=2800.0, baselineWindowBP=20_000,
+            sampleScales=detC["sample_scales"], deadReplicates=detC["dead_replicates"],
+            bgReplicateVar=detC["bgReplicateVarVec"], bgSharedVar=detC["bgSharedVar"],
+            glsMean=detC["mean_unfloored"], glsStandardError=detC["standard_error"],
+            nSpatialBlocks=0,
+        )
+    summaries["chrAcro"] = summarizeChromosomeNullScale(
+        acroMat, stepBP=stepBP, scaleBP=2800.0, baselineWindowBP=20_000,
+        sampleScales=detAcro["sample_scales"], deadReplicates=detAcro["dead_replicates"],
+        bgReplicateVar=detAcro["bgReplicateVarVec"], bgSharedVar=detAcro["bgSharedVar"],
+        glsMean=detAcro["mean_unfloored"], glsStandardError=detAcro["standard_error"],
+        nSpatialBlocks=0,
+    )
+    _, detShift = score_loci_wls(
+        shiftedMat, interval_bp=stepBP, baseline_window_bp=20_000,
+        sampleMultipliers=multVec, useShotNoise=True, return_details=True,
+    )
+    summaries["chrShifted"] = summarizeChromosomeNullScale(
+        shiftedMat, stepBP=stepBP, scaleBP=2800.0, baselineWindowBP=20_000,
+        sampleScales=detShift["sample_scales"], deadReplicates=detShift["dead_replicates"],
+        bgReplicateVar=detShift["bgReplicateVarVec"], bgSharedVar=detShift["bgSharedVar"],
+        glsMean=detShift["mean_unfloored"], glsStandardError=detShift["standard_error"],
+        nSpatialBlocks=0,
+    )
+    eb = moderateChromosomeNullScales(summaries)
+    assert abs(eb["perChrom"]["chrAcro"]["dBar"]) < 0.12
+    assert eb["perChrom"]["chrShifted"]["dBar"] < -0.20
+
+
+@pytest.mark.correctness
+def test_adaptive_flat_zero_run_filter_sparse_immunity_and_large_desert_recovery():
+    rng = np.random.default_rng(20261235)
+    stepBP = 100
+
+    # verify 45% short < 50 kb zero gaps still recover unbiased background SD
+    m6, n6 = 6, 40_000
+    mult6 = np.full(m6, 0.75, dtype=np.float64)
+    rawClean = rng.poisson(2.2, size=(m6, n6)).astype(np.float64)
+    for start in range(400, n6 - 400, 750):
+        rawClean[:, start : start + 12] += rng.poisson(18.0, size=(m6, 12))
+    rawHeavy = rawClean.copy()
+    pos, placed, targetZero = 200, 0, int(0.45 * n6)
+    while placed < targetZero and pos + 150 < n6:
+        runLen = min(150, targetZero - placed)
+        rawHeavy[:, pos : pos + runLen] = 0.0
+        placed += runLen
+        pos += runLen + 8
+    _, detClean = score_loci_wls(
+        rawClean * mult6[:, None],
+        interval_bp=stepBP,
+        baseline_window_bp=20_000,
+        sampleMultipliers=mult6,
+        useShotNoise=True,
+        return_details=True,
+    )
+    _, detHeavy = score_loci_wls(
+        rawHeavy * mult6[:, None],
+        interval_bp=stepBP,
+        baseline_window_bp=20_000,
+        sampleMultipliers=mult6,
+        useShotNoise=True,
+        return_details=True,
+    )
+    bgClean = float(np.median(detClean["bgReplicateVarVec"])) ** 0.5
+    bgHeavy = float(np.median(detHeavy["bgReplicateVarVec"])) ** 0.5
+    assert abs(bgHeavy - bgClean) / bgClean < 0.10
+
+    # verify single random Poisson zeros in sparse rows stay intact
+    mult3 = np.array([0.9, 1.0, 1.1], dtype=np.float64)
+    nSp = 40_000
+    bgSds = []
+    sigMeds = []
+    for lam in (0.80, 0.355, 0.350):
+        rawSp = rng.poisson(lam, size=(3, nSp)).astype(np.float64)
+        for start in range(400, nSp - 400, 1000):
+            rawSp[:, start : start + 10] += rng.poisson(12.0, size=(3, 10))
+        matSp = rawSp * mult3[:, None]
+        _, detSp = score_loci_wls(
+            matSp,
+            interval_bp=stepBP,
+            baseline_window_bp=20_000,
+            sampleMultipliers=mult3,
+            useShotNoise=True,
+            return_details=True,
+            returnCurveDetails=True,
+        )
+        # check zero single-bin random zeros omitted from GLS fit
+        assert detSp["subIdxVec"].size == nSp
+        bgSds.append(float(np.median(detSp["bgReplicateVarVec"])) ** 0.5)
+        summSp = summarizeChromosomeNullScale(
+            matSp,
+            stepBP=stepBP,
+            scaleBP=2500.0,
+            baselineWindowBP=20_000,
+            sampleScales=detSp["sample_scales"],
+            deadReplicates=detSp["dead_replicates"],
+            bgReplicateVar=detSp["bgReplicateVarVec"],
+            bgSharedVar=detSp["bgSharedVar"],
+            glsMean=detSp["mean_unfloored"],
+            glsStandardError=detSp["standard_error"],
+            nSpatialBlocks=0,
+        )
+        sigMeds.append(float(np.median(summSp["sigOutVec"])))
+    # verify no upward variance bias and smooth continuity across low lambda
+    assert bgSds[0] < 0.72
+    assert abs(sigMeds[1] - sigMeds[2]) / sigMeds[2] < 0.05
+
+    # verify dense m = 2 equal-multiplier rows keep non-zero count ties
+    raw2 = rng.poisson(2.5, size=(2, 20_000)).astype(np.float64)
+    for start in range(400, 19_600, 1000):
+        raw2[:, start : start + 10] += rng.poisson(15.0, size=(2, 10))
+    _, det2 = score_loci_wls(
+        raw2,
+        interval_bp=stepBP,
+        baseline_window_bp=20_000,
+        sampleMultipliers=np.ones(2, dtype=np.float64),
+        useShotNoise=True,
+        return_details=True,
+        returnCurveDetails=True,
+    )
+    assert det2["subIdxVec"].size == 20_000
+
+
+@pytest.mark.correctness
+def test_cOrderStats_select_median_quantiles_and_adversarial_inputs():
+    from rocco import _cOrderStats
+
+    rng = np.random.default_rng(20261212)
+
+    def makeAntiMed3(n):
+        arr = np.empty(n, dtype=np.float64)
+        half = n // 2
+        idx = np.arange(half, dtype=np.float64)
+        arr[0 : 2 * half : 2] = idx + 1.0
+        arr[1 : 2 * half : 2] = half + idx + 1.0
+        if (n & 1) == 1:
+            arr[n - 1] = float(n)
+        for i in range(half):
+            j = half + (i // 2)
+            arr[i], arr[j] = arr[j], arr[i]
+        return arr
+
+    # cover insertion (<=16), med3 (17-63), ninther (64-600), and Floyd-Rivest (>600)
+    for n in (1, 2, 3, 5, 15, 16, 17, 63, 64, 65, 599, 600, 601, 2048):
+        patterns = [
+            rng.normal(loc=3.0, scale=10.0, size=n),
+            np.arange(n, dtype=np.float64),
+            np.arange(n, 0, -1, dtype=np.float64),
+            np.full(n, 4.25, dtype=np.float64),
+            np.where(rng.random(n) < 0.90, 0.0, rng.integers(1, 6, size=n).astype(np.float64)),
+            makeAntiMed3(n),
+        ]
+        # include a clustered-band input that forces slow Floyd-Rivest shrinkage into BFPRT
+        if n >= 601:
+            adv = np.arange(n, dtype=np.float64) + 1.0e9
+            mid = n // 2
+            band = min(200, n // 4)
+            adv[mid - band : mid + band] = np.arange(2 * band, dtype=np.float64)
+            patterns.append(adv)
+
+        for arr in patterns:
+            sortedArr = np.sort(arr)
+            ranks = range(n) if n <= 17 else (0, 1, n // 4, n // 2, n - 2, n - 1)
+            for rank in ranks:
+                val, partVec = _cOrderStats.selectNth1d(arr, rank)
+                assert val == sortedArr[rank]
+                assert partVec[rank] == sortedArr[rank]
+                if rank > 0:
+                    assert np.all(partVec[:rank] <= val)
+                if rank + 1 < n:
+                    assert np.all(partVec[rank + 1 :] >= val)
+
+            med = _cOrderStats.median1d(arr)
+            refMed = float(np.median(arr))
+            assert med == pytest.approx(refMed, rel=1.0e-13, abs=1.0e-13)
+
+            for p in (0.0, 0.1, 0.125, 0.5, 0.7, 0.9, 1.0):
+                qVal = _cOrderStats.quantile1d(arr, p)
+                refQ = float(np.quantile(arr, p))
+                assert qVal == pytest.approx(refQ, rel=1.0e-12, abs=1.0e-12)
+                pVal = _cOrderStats.percentile1d(arr, p * 100.0)
+                assert pVal == pytest.approx(refQ, rel=1.0e-12, abs=1.0e-12)
+
+            # sorted multi-quantile (17 strata edges) and >64 unsorted quantiles with ties
+            sortedProbs = np.linspace(0.0, 1.0, 17)
+            gotSorted = _cOrderStats.quantiles1d(arr, sortedProbs)
+            refSorted = np.quantile(arr, sortedProbs)
+            assert np.allclose(gotSorted, refSorted, rtol=1.0e-12, atol=1.0e-12)
+
+            unsortedProbs = rng.uniform(0.0, 1.0, size=80)
+            unsortedProbs[0] = 1.0
+            unsortedProbs[1] = 0.0
+            unsortedProbs[2:6] = 0.5
+            gotUnsorted = _cOrderStats.quantiles1d(arr, unsortedProbs)
+            refUnsorted = np.quantile(arr, unsortedProbs)
+            assert np.allclose(gotUnsorted, refUnsorted, rtol=1.0e-12, atol=1.0e-12)
+
+    assert _cOrderStats.quantiles1d(np.array([1.0, 2.0]), np.empty(0, dtype=np.float64)).size == 0
+    assert _cOrderStats.median1d(np.array([1.0e308, 1.0e308])) == 1.0e308
+    assert _cOrderStats.median1d(np.array([-1.0e308, 1.0e308])) == 0.0
+
+    # check exact division by 100 on integer percentile boundaries
+    stepArr = np.zeros(101, dtype=np.float64)
+    stepArr[58:] = 1.0e15
+    assert _cOrderStats.percentile1d(stepArr, 57.0) == 0.0
+    for pctInt in range(0, 101):
+        arrJump = np.zeros(101, dtype=np.float64)
+        if pctInt + 1 < 101:
+            arrJump[pctInt + 1 :] = 1.0e15
+        assert _cOrderStats.percentile1d(arrJump, float(pctInt)) == float(np.percentile(arrJump, float(pctInt)))
+
+    # check subnormal midpoint without double rounding and mixed signed zeros
+    ulp1 = float(np.nextafter(0.0, 1.0))
+    ulp2 = float(np.nextafter(ulp1, 1.0))
+    ulp3 = float(np.nextafter(ulp2, 1.0))
+    assert _cOrderStats.median1d(np.array([ulp2, ulp3], dtype=np.float64)) == float(
+        np.median(np.array([ulp2, ulp3], dtype=np.float64))
+    )
+    assert _cOrderStats.median1d(np.array([-0.0, 0.0, -ulp1, ulp1], dtype=np.float64)) == 0.0
+
+    # check extreme quantile spacing with >64 duplicates
+    extProbs = np.concatenate(
+        [
+            np.array([0.0, 1.0e-15, 1.0e-15, 0.5, 0.5, 1.0 - 1.0e-15, 1.0]),
+            rng.uniform(0.0, 1.0, size=80),
+        ]
+    )
+    rng.shuffle(extProbs)
+    bigVec = rng.normal(size=2000)
+    assert np.allclose(
+        _cOrderStats.quantiles1d(bigVec, extProbs),
+        np.quantile(bigVec, extProbs),
+        rtol=1.0e-12,
+        atol=1.0e-12,
+    )
+
+    with pytest.raises(ValueError):
+        _cOrderStats.selectNth1d(np.array([1.0, 2.0]), 2)
+    with pytest.raises(ValueError):
+        _cOrderStats.selectNth1d(np.array([1.0, 2.0]), -1)
+    with pytest.raises(ValueError):
+        _cOrderStats.median1d(np.empty(0, dtype=np.float64))
+    with pytest.raises(ValueError):
+        _cOrderStats.quantile1d(np.array([1.0, 2.0]), 1.1)
+    with pytest.raises(ValueError):
+        _cOrderStats.percentile1d(np.array([1.0, 2.0]), -0.5)
+    with pytest.raises(ValueError):
+        _cOrderStats.quantiles1d(np.array([1.0, 2.0]), np.array([0.2, 1.5]))
+
+
+@pytest.mark.correctness
+def test_cOrderStats_moving_median_modes_masks_and_gls_strata_parity():
+    from rocco import _chain_dp, _gls, _cOrderStats
+
+    rng = np.random.default_rng(20261213)
+    for n in (1, 2, 3, 5, 16, 45):
+        vals = np.where(rng.random(n) < 0.35, 0.0, rng.normal(size=n))
+        mask = rng.random(n) > 0.30
+        if n >= 16:
+            mask[4:10] = False
+        valsWithNan = vals.copy()
+        valsWithNan[~mask] = np.nan
+        validTot = int(np.count_nonzero(mask))
+        rowFallback = float(np.median(vals[mask])) if validTot > 0 else 0.0
+
+        for w in (1, 3, 5, 11):
+            half = w // 2
+            # padvalue unmasked
+            gotPad = _cOrderStats.rollingMedian1d(vals, w, endMode="padvalue")
+            refPad = np.empty(n, dtype=np.float64)
+            for i in range(n):
+                idx = np.clip(np.arange(i - half, i + half + 1), 0, n - 1)
+                refPad[i] = float(np.median(vals[idx]))
+            assert np.allclose(gotPad, refPad, rtol=0.0, atol=1.0e-13)
+
+            # padvalue masked with NaN in excluded bins
+            gotPadMask = _cOrderStats.rollingMedian1d(
+                valsWithNan, w, validMask=mask, endMode="padvalue"
+            )
+            refPadMask = np.empty(n, dtype=np.float64)
+            for i in range(n):
+                idx = np.clip(np.arange(i - half, i + half + 1), 0, n - 1)
+                sub = vals[idx][mask[idx]]
+                refPadMask[i] = (
+                    0.0 if validTot == 0 else (float(np.median(sub)) if sub.size > 0 else rowFallback)
+                )
+            assert np.allclose(gotPadMask, refPadMask, rtol=0.0, atol=1.0e-13)
+
+            if w <= n:
+                gotExt = _cOrderStats.rollingMedian1d(
+                    valsWithNan, w, validMask=mask, endMode="edge_extend"
+                )
+                got2d = _cOrderStats.rolling_median_baseline(
+                    valsWithNan[None, :], w, valid_mask=mask
+                )
+                gotCompat = _chain_dp.rolling_median_baseline(
+                    valsWithNan[None, :], w, valid_mask=mask
+                )
+                assert np.allclose(got2d[0], gotExt, rtol=0.0, atol=1.0e-13)
+                assert np.allclose(gotCompat[0], gotExt, rtol=0.0, atol=1.0e-13)
+
+    # all-masked track produces zero background
+    allFalse = np.zeros(11, dtype=bool)
+    nanRow = np.full((2, 11), np.nan, dtype=np.float64)
+    assert np.all(_cOrderStats.rolling_median_baseline(nanRow, 5, valid_mask=allFalse) == 0.0)
+
+    with pytest.raises(ValueError):
+        _cOrderStats.rollingMedian1d(np.ones(5), 4, endMode="padvalue")
+    with pytest.raises(ValueError):
+        _cOrderStats.rollingMedian1d(np.ones(5), 7, endMode="edge_extend")
+    with pytest.raises(ValueError):
+        _cOrderStats.rollingMedian1d(np.ones(5), 3, endMode="unknown")
+
+    # reject non-finite values on unmasked bins
+    validNan = np.array([1.0, 2.0, np.nan, 4.0, 5.0], dtype=np.float64)
+    allTrue = np.ones(5, dtype=bool)
+    with pytest.raises(ValueError):
+        _cOrderStats.rollingMedian1d(validNan, 3, validMask=allTrue, endMode="edge_extend")
+    with pytest.raises(ValueError):
+        _cOrderStats.rolling_median_baseline(validNan[None, :], 3, valid_mask=allTrue)
+    validInf = np.array([1.0, np.inf, 3.0, 4.0, 5.0], dtype=np.float64)
+    with pytest.raises(ValueError):
+        _cOrderStats.rollingMedian1d(validInf, 3, validMask=allTrue, endMode="padvalue")
+
+    # check _assignIntensityStrata and _estimateBgSharedVar validation
+    with pytest.raises(ValueError):
+        _gls._assignIntensityStrata(np.array([np.nan, 1.0, 2.0, 3.0]))
+    with pytest.raises(ValueError):
+        _gls._estimateBgSharedVar(np.arange(10, dtype=np.float64), np.arange(3, dtype=np.float64))
+    with pytest.raises(ValueError):
+        _gls._estimateBgSharedVar(np.array([np.nan, 1.0, 2.0]), np.array([0.1, 0.2, 0.3]))
+
+    # check _assignIntensityStrata parity with NumPy quantiles and medians
+    for xSub in (
+        rng.normal(size=5000),
+        rng.normal(size=400)[::2],
+        np.where(rng.random(5000) < 0.7, 0.0, rng.exponential(2.0, size=5000)),
+        np.full(200, 1.5, dtype=np.float64),
+        np.array([3.25], dtype=np.float64),
+    ):
+        innerVec, stSubVec, centersVec, k = _gls._assignIntensityStrata(xSub, nStrata=16)
+        qsVec = np.linspace(0.0, 1.0, 17)
+        refEdges = np.unique(np.quantile(xSub, qsVec))
+        if refEdges.size < 3:
+            assert k == 1
+            assert innerVec.size == 0
+            assert np.all(stSubVec == 0)
+            assert centersVec[0] == pytest.approx(float(np.median(xSub)), abs=1.0e-13)
+        else:
+            refInner = refEdges[1:-1]
+            refSt = np.digitize(xSub, refInner, right=False)
+            refK = refInner.size + 1
+            refCenters = np.array(
+                [
+                    float(np.median(xSub[refSt == s]))
+                    if np.any(refSt == s)
+                    else float(0.5 * (refEdges[s] + refEdges[s + 1]))
+                    for s in range(refK)
+                ],
+                dtype=np.float64,
+            )
+            refCenters = np.maximum.accumulate(refCenters)
+            assert k == refK
+            assert np.allclose(innerVec, refInner, rtol=1.0e-12, atol=1.0e-12)
+            assert np.array_equal(stSubVec, refSt)
+            assert np.allclose(centersVec, refCenters, rtol=1.0e-12, atol=1.0e-12)
+

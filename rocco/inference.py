@@ -15,7 +15,7 @@ from typing import Any, Dict, Tuple
 import numpy as np
 from scipy import stats
 
-from . import _budget, _chain_dp, _gls
+from . import _budget, _cOrderStats, _gls
 from ._checking import (
     check1dArray,
     check2dMatrix,
@@ -56,17 +56,40 @@ from .constants import (
 logger = logging.getLogger(__name__)
 
 
+def _resolveBaselineWindowDetails(
+    scaleBP: float,
+    scaleMultiplier: float = _DEFAULT_SCALE_MULTIPLIER,
+    stepBP: int = 50,
+) -> dict[str, Any]:
+    """Resolve the local smoothing window and lower-bound status."""
+    scaleBPVal = checkFloat(scaleBP, "scaleBP", minVal=0.0, minStrict=True)
+    multVal = checkFloat(scaleMultiplier, "scaleMultiplier", minVal=0.0, minStrict=True)
+    stepBPVal = checkInt(stepBP, "stepBP", minVal=1)
+    tileBP = max(_DEFAULT_TILE_BP, stepBPVal)
+    tileFloorBP = int(3 * tileBP)
+    rawWindowBP = int(round(multVal * scaleBPVal))
+    windowBP = int(max(tileFloorBP, rawWindowBP))
+    return {
+        "windowBP": windowBP,
+        "rawWindowBP": rawWindowBP,
+        "tileFloorBP": tileFloorBP,
+        "hitTileFloor": bool(rawWindowBP < tileFloorBP),
+    }
+
+
 def _resolveBaselineWindowBP(
     scaleBP: float,
     scaleMultiplier: float = _DEFAULT_SCALE_MULTIPLIER,
     stepBP: int = 50,
 ) -> int:
     """Resolve the local detrending window w = max(3 * tileBP, round(scaleMultiplier * scaleBP))."""
-    scaleBPVal = checkFloat(scaleBP, "scaleBP", minVal=0.0, minStrict=True)
-    multVal = checkFloat(scaleMultiplier, "scaleMultiplier", minVal=0.0, minStrict=True)
-    stepBPVal = checkInt(stepBP, "stepBP", minVal=1)
-    tileBP = max(_DEFAULT_TILE_BP, stepBPVal)
-    return int(max(3 * tileBP, int(round(multVal * scaleBPVal))))
+    return int(
+        _resolveBaselineWindowDetails(
+            scaleBP,
+            scaleMultiplier=scaleMultiplier,
+            stepBP=stepBP,
+        )["windowBP"]
+    )
 
 
 def resolveSensitivityWindowsBP(
@@ -181,7 +204,7 @@ def _rolling_median_baseline(
 ) -> np.ndarray:
     """Compute a masked sliding-window median baseline via the C dual-heap filter."""
     return np.asarray(
-        _chain_dp.rolling_median_baseline(
+        _cOrderStats.rolling_median_baseline(
             values,
             int(window_bins),
             valid_mask=valid_mask,
@@ -939,6 +962,55 @@ def _validateDawidSkeneInputs(
     }
 
 
+def _flatZeroDesertMask(
+    flatZeroVec: np.ndarray,
+    *,
+    baseMinBins: int = 5,
+    binScale: float = 1.0,
+) -> np.ndarray:
+    """Identify contiguous zero runs exceeding the random-sparsity renewal bound."""
+    n = int(flatZeroVec.size)
+    if n < 2 or not np.any(flatZeroVec):
+        return np.zeros(n, dtype=bool)
+
+    # compute 0 -> 1 transition rate q01
+    nonZeroPrev = ~flatZeroVec[:-1]
+    nNonZeroPrev = int(np.count_nonzero(nonZeroPrev))
+    if nNonZeroPrev == 0:
+        return np.zeros(n, dtype=bool)
+    n01 = int(np.count_nonzero(nonZeroPrev & flatZeroVec[1:]))
+    q01 = float(n01) / float(nNonZeroPrev)
+
+    # invert q01 = u^2 / (1 + u) for 1e-4 run bound
+    minBase = int(max(1, baseMinBins))
+    if q01 <= 0.0:
+        minRun = minBase
+    else:
+        uRoot = 0.5 * (q01 + math.sqrt(q01 * q01 + 4.0 * q01))
+        if uRoot >= 0.9999:
+            return np.zeros(n, dtype=bool)
+        rho = -math.log(uRoot)
+        randMin = int(math.ceil(binScale * (9.210340371976184 / rho)))
+        minRun = max(minBase, randMin)
+    if minRun <= 1:
+        return np.array(flatZeroVec, dtype=bool, copy=True)
+    if minRun > n:
+        return np.zeros(n, dtype=bool)
+
+    # mark contiguous zero runs with length >= minRun
+    padded = np.empty(n + 2, dtype=bool)
+    padded[0] = False
+    padded[1:-1] = flatZeroVec
+    padded[-1] = False
+    starts = np.flatnonzero((~padded[:-1]) & padded[1:])
+    ends = np.flatnonzero(padded[:-1] & (~padded[1:]))
+    out = np.zeros(n, dtype=bool)
+    for sIdx, eIdx in zip(starts, ends):
+        if int(eIdx - sIdx) >= minRun:
+            out[int(sIdx) : int(eIdx)] = True
+    return out
+
+
 def _calibrateNullScalesFromSummary(
     meanSmSubVec: np.ndarray,
     empCrossVarSubVec: np.ndarray,
@@ -961,16 +1033,44 @@ def _calibrateNullScalesFromSummary(
         and glsSeSubVec is not None
         and logDivisor == 1.0
     )
-    useGlsAnchors = (logDivisor == 1.0) and (bgRepVarActVec is not None)
+    useGlsVars = (logDivisor == 1.0) and (bgRepVarActVec is not None)
     bgTrackSubVec = glsMeanSmSubVec if useGlsMean else meanSmSubVec
-    bgMaskSubVec = bgTrackSubVec <= float(np.quantile(bgTrackSubVec, 0.70))
+    bgTrackFitVec = bgTrackSubVec
+    empCrossFitVec = empCrossVarSubVec
+    glsSeFitVec = glsSeSubVec
+    if useGlsVars and bgTrackSubVec.size >= 128:
+        flatZeroSubVec = (empCrossVarSubVec <= 1.0e-12) & (
+            np.abs(bgTrackSubVec) <= 1.0e-12
+        )
+        if np.any(flatZeroSubVec):
+            # omit long zero runs on two-sided rows to equal GLS variance groups
+            desertMaskVec = (
+                flatZeroSubVec
+                if smoothBins >= 5
+                else _flatZeroDesertMask(flatZeroSubVec, baseMinBins=5)
+            )
+            infoSubMaskVec = ~desertMaskVec
+            nInfoSub = int(np.count_nonzero(infoSubMaskVec))
+            if nInfoSub >= 128 and nInfoSub < bgTrackSubVec.size:
+                # check for two-sided residuals before omitting zero runs
+                negFrac = float(np.mean(bgTrackSubVec[infoSubMaskVec] < -1.0e-8))
+                if negFrac >= 0.05:
+                    bgTrackFitVec = bgTrackSubVec[infoSubMaskVec]
+                    empCrossFitVec = empCrossVarSubVec[infoSubMaskVec]
+                    glsSeFitVec = (
+                        glsSeSubVec[infoSubMaskVec]
+                        if (useGlsMean and glsSeSubVec is not None)
+                        else glsSeSubVec
+                    )
+
+    bgMaskSubVec = bgTrackFitVec <= float(np.quantile(bgTrackFitVec, 0.70))
 
     # de-bias empirical cross-replicate variance already smoothed at smoothBins
     chi2MedFactor = float(stats.chi2.ppf(0.5, mAct - 1) / float(mAct - 1))
     rawMedCrossVar = (
-        float(np.median(empCrossVarSubVec[bgMaskSubVec]))
+        float(np.median(empCrossFitVec[bgMaskSubVec]))
         if np.any(bgMaskSubVec)
-        else float(np.median(empCrossVarSubVec))
+        else float(np.median(empCrossFitVec))
     )
     medCrossSm = rawMedCrossVar / max(chi2MedFactor, 1.0e-6)
 
@@ -990,18 +1090,18 @@ def _calibrateNullScalesFromSummary(
         alphaL = 1.0
         repVarGlsVec = scalesActVec * medCrossSm
 
-    if useGlsMean and glsSeSubVec is not None and bgRepVarActVec is not None:
-        seBgVec = glsSeSubVec[bgMaskSubVec] if np.any(bgMaskSubVec) else glsSeSubVec
+    if useGlsMean and glsSeFitVec is not None and bgRepVarActVec is not None:
+        seBgVec = glsSeFitVec[bgMaskSubVec] if np.any(bgMaskSubVec) else glsSeFitVec
         avgRepVarGls = float(np.median(seBgVec * seBgVec)) * alphaL
     else:
         avgRepVarGls = float(np.mean(repVarGlsVec)) / float(mAct)
 
-    if bgSharedVar is not None and smoothBins == 1 and useGlsAnchors:
+    if bgSharedVar is not None and smoothBins == 1 and useGlsVars:
         tauBgSq = float(max(0.0, float(bgSharedVar)))
     else:
         medSeArg = math.sqrt(avgRepVarGls) if avgRepVarGls > 0.0 else 0.0
         _, _, nullMeta = estimateGaussianEmpiricalNull(
-            bgTrackSubVec,
+            bgTrackFitVec,
             maxFitLoci=None,
             medSe=medSeArg,
         )
@@ -1009,7 +1109,7 @@ def _calibrateNullScalesFromSummary(
         tauBgSq = float(max(0.0, bgSigAvg * bgSigAvg - avgRepVarGls))
 
     glsTotSdVec = np.sqrt(repVarGlsVec + tauBgSq)
-    canonicalSdVec = glsTotSdVec if useGlsAnchors else sLowVec
+    canonicalSdVec = glsTotSdVec if useGlsVars else sLowVec
     sparseGuardVec = np.where(tieFracVec > 0.0, sSparseVec, 0.0)
     sigOutVec = np.maximum(np.maximum(canonicalSdVec, sparseGuardVec), 1.0e-3)
     sharedBgSd = float(math.sqrt(tauBgSq))
@@ -1208,12 +1308,20 @@ def _summarizeNullScaleCore(
     maxSubVal = checkInt(maxSubsample, "maxSubsample", minVal=1024)
     probeMaxSubVal = checkInt(probeMaxSubsample, "probeMaxSubsample", minVal=1024)
     probeWinTuple: tuple[int, ...] | None = None
+    cProbeWinTuple: tuple[int, ...] | None = None
+    primaryWinBP = int(cfg["baselineWindowBP"])
     if probeWindowsBP is not None:
         probeWinTuple = tuple(
             dict.fromkeys(
                 checkInt(wVal, "probeWindowsBP", minVal=1) for wVal in probeWindowsBP
             )
         )
+        if probeWinTuple:
+            cProbeWinTuple = (
+                probeWinTuple
+                if primaryWinBP in probeWinTuple
+                else probeWinTuple + (primaryWinBP,)
+            )
 
     baselineFloorVal = cfg["baselineFloor"]
     nullSummary = _budget.summarizeDawidSkeneNullC(
@@ -1231,7 +1339,7 @@ def _summarizeNullScaleCore(
         returnSubsampled=1 if returnSubsampled else 0,
         interiorStart=evalStart,
         interiorEnd=evalEnd,
-        probeWindowsBP=probeWinTuple if probeWinTuple else None,
+        probeWindowsBP=cProbeWinTuple if cProbeWinTuple else None,
         probeMaxSubsample=probeMaxSubVal,
         applyBaselineFloor=1 if baselineFloorVal is not None else 0,
         baselineFloor=0.0 if baselineFloorVal is None else float(baselineFloorVal),
@@ -1252,7 +1360,7 @@ def _summarizeNullScaleCore(
         "scaleBP": float(cfg["scaleBPVal"]),
         "baselineWindowBP": int(cfg["baselineWindowBP"]),
         "smoothBins": int(smoothBins),
-        "smoothTileWindow": int(nullSummary.get("smoothTileWindow", 0)),
+        "smoothTileWindow": float(nullSummary.get("smoothTileWindow", 0.0)),
         "applyLog2p1": bool(cfg["applyLog2p1"]),
         "baselineFloor": baselineFloorVal,
         "logDivisor": float(logDivisor),
@@ -1395,62 +1503,78 @@ def _summarizeNullScaleCore(
     )
 
     rawProbes = nullSummary.get("probeSummaries")
-    if rawProbes:
-        primaryTileWin = int(nullSummary.get("smoothTileWindow", 0))
-        probeOutByWin: dict[int, dict[str, Any]] = {}
-        for wKey, pSum in rawProbes.items():
-            wInt = int(wKey)
-            pTileWin = int(pSum.get("smoothTileWindow", 0))
-            sameEffectiveWindow = (wInt == int(cfg["baselineWindowBP"])) or (
-                primaryTileWin > 0 and pTileWin == primaryTileWin
-            )
-            if sameEffectiveWindow and returnSubsampled:
-                probeOutByWin[wInt] = {
-                    **{k: v for k, v in baseOut.items() if k != "probeSummaries"},
-                    "baselineWindowBP": wInt,
-                }
-                continue
-            # use probe window's shifted mean track to capture window-dependent shared background
+    if rawProbes and probeWinTuple:
+        primaryTileWin = float(nullSummary.get("smoothTileWindow", 0.0))
+        requestedProbeSet = frozenset(probeWinTuple)
+
+        def _buildProbeSummaryEntry(wIntVal: int, pSumDict: Mapping[str, Any]) -> dict[str, Any]:
             pSigVec, pShBgSd, pShBgIcc = _calibrateNullScalesFromSummary(
-                np.asarray(pSum["meanSmSubVec"], dtype=np.float64),
-                np.asarray(pSum["empCrossVarSubVec"], dtype=np.float64),
+                np.asarray(pSumDict["meanSmSubVec"], dtype=np.float64),
+                np.asarray(pSumDict["empCrossVarSubVec"], dtype=np.float64),
                 cfg["scalesActVec"],
-                np.asarray(pSum["sLowVec"], dtype=np.float64),
-                np.asarray(pSum["sSparseVec"], dtype=np.float64),
-                np.asarray(pSum["tieFracVec"], dtype=np.float64),
-                smoothBins=int(pSum["smoothBins"]),
-                nValid=int(pSum["numValidLoci"]),
-                logDivisor=float(pSum["logDivisor"]),
+                np.asarray(pSumDict["sLowVec"], dtype=np.float64),
+                np.asarray(pSumDict["sSparseVec"], dtype=np.float64),
+                np.asarray(pSumDict["tieFracVec"], dtype=np.float64),
+                smoothBins=int(pSumDict["smoothBins"]),
+                nValid=int(pSumDict["numValidLoci"]),
+                logDivisor=float(pSumDict["logDivisor"]),
                 bgRepVarActVec=bgRepVarCalibVec,
                 bgSharedVar=None,
             )
-            probeOutByWin[wInt] = {
+            return {
                 "numLoci": int(evalEnd - evalStart),
-                "numValidLoci": int(pSum["numValidLoci"]),
+                "numValidLoci": int(pSumDict["numValidLoci"]),
                 "numReplicates": int(cfg["m"]),
                 "numActiveReplicates": int(mAct),
                 "activeIdxVec": cfg["activeIdxVec"],
                 "stepBP": int(cfg["stepBPVal"]),
                 "scaleBP": float(cfg["scaleBPVal"]),
-                "baselineWindowBP": wInt,
-                "smoothBins": int(pSum["smoothBins"]),
-                "smoothTileWindow": pTileWin,
+                "baselineWindowBP": wIntVal,
+                "smoothBins": int(pSumDict["smoothBins"]),
+                "smoothTileWindow": float(pSumDict.get("smoothTileWindow", 0.0)),
                 "applyLog2p1": bool(cfg["applyLog2p1"]),
                 "baselineFloor": baselineFloorVal,
-                "logDivisor": float(pSum["logDivisor"]),
-                "hasVariation": int(pSum["hasVariation"]),
+                "logDivisor": float(pSumDict["logDivisor"]),
+                "hasVariation": int(pSumDict["hasVariation"]),
                 "zThresholds": cfg["zSortedVec"],
                 "minBudget": float(cfg["minBudgetVal"]),
                 "maxBudget": float(cfg["maxBudgetVal"]),
                 "minLogLikGain": float(cfg["minGainVal"]),
                 "minClassSeparation": float(cfg["minSepVal"]),
-                "smoothedSubMat": np.asarray(pSum["smoothedSubMat"], dtype=np.float32),
-                "medsVec": np.asarray(pSum["medsVec"], dtype=np.float64),
+                "smoothedSubMat": np.asarray(pSumDict["smoothedSubMat"], dtype=np.float32),
+                "medsVec": np.asarray(pSumDict["medsVec"], dtype=np.float64),
                 "sigOutVec": pSigVec,
                 "spatialSeVec": spatialSeVec,
                 "sharedBackgroundSd": float(pShBgSd),
                 "sharedBackgroundIcc": float(pShBgIcc),
             }
+
+        # store primary window on coarse grid to cancel grid and GLS offsets
+        if primaryWinBP in rawProbes:
+            baseOut["primaryProbeRef"] = _buildProbeSummaryEntry(
+                primaryWinBP, rawProbes[primaryWinBP]
+            )
+
+        probeOutByWin: dict[int, dict[str, Any]] = {}
+        for wKey, pSum in rawProbes.items():
+            wInt = int(wKey)
+            if wInt not in requestedProbeSet:
+                continue
+            pTileWin = float(pSum.get("smoothTileWindow", 0.0))
+            sameEffectiveWindow = (wInt == primaryWinBP) or (
+                primaryTileWin > 0.0 and abs(pTileWin - primaryTileWin) <= 1.0e-12
+            )
+            if sameEffectiveWindow and returnSubsampled:
+                probeOutByWin[wInt] = {
+                    **{
+                        k: v
+                        for k, v in baseOut.items()
+                        if k not in ("probeSummaries", "primaryProbeRef")
+                    },
+                    "baselineWindowBP": wInt,
+                }
+                continue
+            probeOutByWin[wInt] = _buildProbeSummaryEntry(wInt, pSum)
         baseOut["probeSummaries"] = probeOutByWin
     return baseOut
 
@@ -1923,12 +2047,96 @@ def moderateChromosomeNullScales(
     }
 
 
+def _weightedMedian(valuesVec: np.ndarray, weightsVec: np.ndarray) -> float:
+    """Compute the weighted median of finite values with non-negative weights."""
+    valsArr = np.asarray(valuesVec, dtype=np.float64)
+    wArr = np.asarray(weightsVec, dtype=np.float64)
+    if valsArr.size == 0:
+        return 0.0
+
+    # keep finite entries with strictly positive weights
+    finMask = np.isfinite(valsArr) & np.isfinite(wArr)
+    posMask = finMask & (wArr > 0.0)
+    if np.any(posMask):
+        valsArr = valsArr[posMask]
+        wArr = wArr[posMask]
+    elif np.any(finMask):
+        return float(np.median(valsArr[finMask]))
+    else:
+        return 0.0
+    if valsArr.size == 1:
+        return float(valsArr[0])
+    wSum = float(np.sum(wArr))
+    if not math.isfinite(wSum) or wSum <= 0.0:
+        return float(np.median(valsArr))
+
+    # find half cumulative weight and average exact ties
+    orderVec = np.argsort(valsArr, kind="mergesort")
+    sValsVec = valsArr[orderVec]
+    sWVec = wArr[orderVec]
+    cumVec = np.cumsum(sWVec) / wSum
+    idx = int(np.searchsorted(cumVec, 0.5, side="left"))
+    if idx >= sValsVec.size:
+        idx = int(sValsVec.size - 1)
+    if abs(float(cumVec[idx]) - 0.5) <= 1.0e-12 and idx + 1 < sValsVec.size:
+        return float(0.5 * (sValsVec[idx] + sValsVec[idx + 1]))
+    return float(sValsVec[idx])
+
+
+def _resolveSharedBackgroundIcc(
+    chromSummaries: Mapping[str, Mapping[str, Any]],
+    *,
+    blockPrior: Mapping[str, Any] | None = None,
+    normChroms: Sequence[str] | None = None,
+) -> tuple[float, str]:
+    """Select shared background ICC from active chromosome summaries or block prior."""
+    normSet = frozenset(normChroms) if normChroms else None
+    activeAll: list[tuple[str, float, float]] = []
+    activeNorm: list[tuple[str, float, float]] = []
+
+    # collect active chromosomes with finite non-negative ICC
+    for chrom, st in chromSummaries.items():
+        nValid = int(st.get("numValidLoci", 0))
+        if nValid < 16 or int(st.get("hasVariation", 0)) == 0:
+            continue
+        iccVal = float(st.get("sharedBackgroundIcc", 0.0))
+        if not math.isfinite(iccVal) or iccVal < 0.0:
+            continue
+        rec = (str(chrom), iccVal, float(nValid))
+        activeAll.append(rec)
+        if normSet is not None and chrom in normSet:
+            activeNorm.append(rec)
+
+    # use weighted median over >= 4 active normalization chromosomes
+    chosenRecs = activeNorm if len(activeNorm) >= 4 else activeAll
+    if len(chosenRecs) >= 4:
+        iccVec = np.asarray([r[1] for r in chosenRecs], dtype=np.float64)
+        wVec = np.asarray([r[2] for r in chosenRecs], dtype=np.float64)
+        sourceLabel = "chrom_autosomal_median" if len(activeNorm) >= 4 else "chrom_median"
+        return float(np.clip(_weightedMedian(iccVec, wVec), 0.0, 1.0)), sourceLabel
+
+    # fall back to block prior for small panels (< 4 chromosomes)
+    if (
+        blockPrior is not None
+        and bool(blockPrior.get("valid", False))
+        and blockPrior.get("sharedBackgroundIcc") is not None
+    ):
+        return float(np.clip(float(blockPrior["sharedBackgroundIcc"]), 0.0, 1.0)), "block_prior"
+
+    if activeAll:
+        iccVec = np.asarray([r[1] for r in activeAll], dtype=np.float64)
+        wVec = np.asarray([r[2] for r in activeAll], dtype=np.float64)
+        return float(np.clip(_weightedMedian(iccVec, wVec), 0.0, 1.0)), "chrom_median"
+    return 0.0, "none"
+
+
 def finalizeChromosomeBudgets(
     chromSummaries: Mapping[str, Mapping[str, Any]],
     *,
     priorDf: float = _DEFAULT_EB_PRIOR_DF,
     blockPrior: Mapping[str, Any] | None = None,
     includeUnmoderated: bool = True,
+    normChroms: Sequence[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Finalize per-chromosome Dawid-Skene budgets from pass-1 summaries with Cauchy EB null scales.
 
@@ -1946,23 +2154,11 @@ def finalizeChromosomeBudgets(
     moderationApplied = bool(ebFit["moderationApplied"])
     usedBlockPrior = bool(ebFit["usedBlockPrior"])
 
-    if (
-        blockPrior is not None
-        and bool(blockPrior.get("valid", False))
-        and blockPrior.get("sharedBackgroundIcc") is not None
-    ):
-        rhoBg = float(np.clip(float(blockPrior["sharedBackgroundIcc"]), 0.0, 1.0))
-    else:
-        activeIccs = [
-            float(st.get("sharedBackgroundIcc", 0.0))
-            for st in chromSummaries.values()
-            if int(st["numValidLoci"]) >= 16 and int(st["hasVariation"]) != 0
-        ]
-        rhoBg = (
-            float(np.clip(np.median(activeIccs), 0.0, 1.0))
-            if activeIccs
-            else 0.0
-        )
+    rhoBg, rhoBgSource = _resolveSharedBackgroundIcc(
+        chromSummaries,
+        blockPrior=blockPrior,
+        normChroms=normChroms,
+    )
     iccShiftScale = math.sqrt(1.0 + rhoBg)
 
     outByChrom: dict[str, dict[str, Any]] = {}
@@ -2016,6 +2212,7 @@ def finalizeChromosomeBudgets(
                 "thresholdLogLikGain": list(zeroList),
                 "sharedBackgroundSd": 0.0,
                 "sharedBackgroundIcc": float(rhoBg),
+                "sharedBackgroundIccSource": rhoBgSource,
                 "replicateNullSds": [0.0] * int(st["numActiveReplicates"]),
                 "rawReplicateNullSds": [0.0] * int(st["numActiveReplicates"]),
                 "ebModerationApplied": moderationApplied,
@@ -2121,6 +2318,7 @@ def finalizeChromosomeBudgets(
             "thresholdLogLikGain": list(core["thresholdLogLikGain"]),
             "sharedBackgroundSd": float(st["sharedBackgroundSd"]),
             "sharedBackgroundIcc": float(rhoBg),
+            "sharedBackgroundIccSource": rhoBgSource,
             "replicateNullSds": [float(s) for s in sigModVec],
             "rawReplicateNullSds": [float(s) for s in rawSigVec],
             "ebModerationApplied": moderationApplied,
@@ -2138,6 +2336,166 @@ def finalizeChromosomeBudgets(
     return outByChrom
 
 
+def _shiftBlockPriorForProbe(
+    primaryBlockPrior: Mapping[str, Any],
+    probePerChrom: Mapping[str, Mapping[str, Any]],
+    refPerChrom: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Offset full-genome block prior by median window-to-reference log-scale and ICC differences."""
+    baseGwLogVec = np.asarray(primaryBlockPrior["gwLogSigVec"], dtype=np.float64)
+    mPrior = int(baseGwLogVec.size)
+    shiftMat = np.full((len(probePerChrom), mPrior), np.nan, dtype=np.float64)
+    probeIccs: list[float] = []
+    refIccs: list[float] = []
+
+    # collect log(sig_w / sig_ref) and ICC across chromosomes
+    for rowIdx, chrom in enumerate(probePerChrom):
+        pSt = probePerChrom[chrom]
+        bSt = refPerChrom[chrom]
+        pSig = np.asarray(pSt["sigOutVec"], dtype=np.float64)
+        bSig = np.asarray(bSt["sigOutVec"], dtype=np.float64)
+        actIdx = np.asarray(pSt["activeIdxVec"], dtype=np.int64)
+        validCols = (
+            (actIdx >= 0)
+            & (actIdx < mPrior)
+            & np.isfinite(pSig)
+            & np.isfinite(bSig)
+            & (pSig > 1.0e-12)
+            & (bSig > 1.0e-12)
+        )
+        if np.any(validCols):
+            shiftMat[rowIdx, actIdx[validCols]] = np.log(pSig[validCols]) - np.log(
+                bSig[validCols]
+            )
+        pIccVal = float(pSt.get("sharedBackgroundIcc", 0.0))
+        bIccVal = float(bSt.get("sharedBackgroundIcc", 0.0))
+        if (
+            np.isfinite(pIccVal)
+            and pIccVal >= 0.0
+            and np.isfinite(bIccVal)
+            and bIccVal >= 0.0
+        ):
+            probeIccs.append(pIccVal)
+            refIccs.append(bIccVal)
+
+    # offset prior log scales by column medians
+    deltaLogVec = np.zeros(mPrior, dtype=np.float64)
+    for colIdx in range(mPrior):
+        colVals = shiftMat[:, colIdx]
+        finVals = colVals[np.isfinite(colVals)]
+        if finVals.size > 0:
+            deltaLogVec[colIdx] = float(np.median(finVals))
+    shiftedGwLogVec = baseGwLogVec + deltaLogVec
+
+    # offset prior ICC by median window-to-reference difference
+    primaryPriorIcc = float(primaryBlockPrior.get("sharedBackgroundIcc", 0.0))
+    if probeIccs and refIccs:
+        shiftedIcc = float(
+            np.clip(
+                primaryPriorIcc
+                + (float(np.median(probeIccs)) - float(np.median(refIccs))),
+                0.0,
+                1.0,
+            )
+        )
+    else:
+        shiftedIcc = primaryPriorIcc
+    return {
+        **primaryBlockPrior,
+        "gwLogSigVec": shiftedGwLogVec,
+        "gwNullSds": np.exp(shiftedGwLogVec).tolist(),
+        "sharedBackgroundIcc": shiftedIcc,
+    }
+
+
+def _scaleProbeBudgetToRef(
+    rawEntry: Mapping[str, Any],
+    refEntry: Mapping[str, Any],
+    primaryEntry: Mapping[str, Any],
+    *,
+    minBudget: float,
+    maxBudget: float,
+) -> dict[str, Any]:
+    """Scale window budget outputs against the same-grid primary reference."""
+    out = dict(rawEntry)
+
+    def _calRatio(
+        rVal: float,
+        refVal: float,
+        pVal: float,
+        low: float,
+        high: float,
+    ) -> float:
+        if refVal > 1.0e-9 and pVal > 1.0e-9:
+            if rVal <= 0.0:
+                return 0.0
+            return float(np.clip(pVal * (rVal / refVal), low, high))
+        # use additive offset at zero bounds so raw == ref gives primary
+        return float(np.clip(pVal + (rVal - refVal), low, high))
+
+    refBud = float(refEntry.get("budgetFraction", 0.0))
+    pBud = float(primaryEntry.get("budgetFraction", 0.0))
+    rBud = float(rawEntry.get("budgetFraction", 0.0))
+    out["budgetFraction"] = _calRatio(
+        rBud, refBud, pBud, minBudget if pBud > 1.0e-9 else 0.0, maxBudget
+    )
+
+    refPool = float(refEntry.get("pooledBudgetFraction", refBud))
+    pPool = float(primaryEntry.get("pooledBudgetFraction", pBud))
+    rPool = float(rawEntry.get("pooledBudgetFraction", rBud))
+    out["pooledBudgetFraction"] = _calRatio(
+        rPool, refPool, pPool, minBudget if pPool > 1.0e-9 else 0.0, maxBudget
+    )
+
+    refTBuds = refEntry.get("thresholdBudgets")
+    pTBuds = primaryEntry.get("thresholdBudgets")
+    rTBuds = rawEntry.get("thresholdBudgets")
+    if (
+        isinstance(refTBuds, Sequence)
+        and isinstance(pTBuds, Sequence)
+        and isinstance(rTBuds, Sequence)
+        and len(refTBuds) == len(pTBuds) == len(rTBuds)
+    ):
+        # keep [0, 1] thresholdBudgets range as in finalizeChromosomeBudgets
+        out["thresholdBudgets"] = [
+            _calRatio(float(rVal), float(refVal), float(pVal), 0.0, 1.0)
+            for refVal, pVal, rVal in zip(refTBuds, pTBuds, rTBuds)
+        ]
+
+    # scale shared background SD, replicate SDs, and ICC
+    refShSd = float(refEntry.get("sharedBackgroundSd", 0.0))
+    pShSd = float(primaryEntry.get("sharedBackgroundSd", 0.0))
+    rShSd = float(rawEntry.get("sharedBackgroundSd", 0.0))
+    if refShSd > 1.0e-12 and pShSd > 0.0 and rShSd >= 0.0:
+        out["sharedBackgroundSd"] = float(max(0.0, pShSd * (rShSd / refShSd)))
+    else:
+        out["sharedBackgroundSd"] = float(max(0.0, pShSd + (rShSd - refShSd)))
+
+    refSds = refEntry.get("replicateNullSds")
+    pSds = primaryEntry.get("replicateNullSds")
+    rSds = rawEntry.get("replicateNullSds")
+    if (
+        isinstance(refSds, Sequence)
+        and isinstance(pSds, Sequence)
+        and isinstance(rSds, Sequence)
+        and len(refSds) == len(pSds) == len(rSds)
+    ):
+        calSds: list[float] = []
+        for refS, pS, rS in zip(refSds, pSds, rSds):
+            af, pf, rf = float(refS), float(pS), float(rS)
+            if af > 1.0e-12 and pf > 0.0 and rf > 0.0:
+                calSds.append(float(max(1.0e-3, pf * (rf / af))))
+            else:
+                calSds.append(float(max(0.0, pf + (rf - af))))
+        out["replicateNullSds"] = calSds
+
+    refIcc = float(refEntry.get("sharedBackgroundIcc", 0.0))
+    pIcc = float(primaryEntry.get("sharedBackgroundIcc", 0.0))
+    rIcc = float(rawEntry.get("sharedBackgroundIcc", 0.0))
+    out["sharedBackgroundIcc"] = float(np.clip(pIcc + (rIcc - refIcc), 0.0, 1.0))
+    return out
+
+
 def finalizeProbeWindowBudgets(
     chromSummaries: Mapping[str, Mapping[str, Any]],
     probeWindowsBP: Sequence[int],
@@ -2145,8 +2503,54 @@ def finalizeProbeWindowBudgets(
     priorDf: float = _DEFAULT_EB_PRIOR_DF,
     primaryBlockPrior: Mapping[str, Any] | None = None,
     primaryWindowBP: int | None = None,
+    normChroms: Sequence[str] | None = None,
 ) -> dict[int, dict[str, dict[str, Any]]]:
     """Run Dawid-Skene budget finalization across chromosomes for each probed baseline window."""
+    hasValidPrior = (
+        primaryBlockPrior is not None
+        and bool(primaryBlockPrior.get("valid", False))
+    )
+    primaryFinalCache: dict[str, dict[str, Any]] | None = None
+    refFinalCache: dict[str, dict[str, Any]] | None = None
+    refBuilt = False
+
+    # compute primary and coarse-grid reference budgets once
+    def _getPrimaryAndRef() -> tuple[
+        dict[str, dict[str, Any]], dict[str, dict[str, Any]] | None
+    ]:
+        nonlocal primaryFinalCache, refFinalCache, refBuilt
+        if primaryFinalCache is None:
+            primaryFinalCache = finalizeChromosomeBudgets(
+                chromSummaries,
+                priorDf=priorDf,
+                blockPrior=primaryBlockPrior if hasValidPrior else None,
+                includeUnmoderated=False,
+                normChroms=normChroms,
+            )
+        if not refBuilt:
+            refBuilt = True
+            refPerChrom = {
+                c: st["primaryProbeRef"]
+                for c, st in chromSummaries.items()
+                if "primaryProbeRef" in st
+            }
+            if refPerChrom:
+                refBp = (
+                    _shiftBlockPriorForProbe(
+                        primaryBlockPrior, refPerChrom, chromSummaries
+                    )
+                    if (hasValidPrior and primaryBlockPrior is not None)
+                    else None
+                )
+                refFinalCache = finalizeChromosomeBudgets(
+                    refPerChrom,
+                    priorDf=priorDf,
+                    blockPrior=refBp,
+                    includeUnmoderated=False,
+                    normChroms=normChroms,
+                )
+        return primaryFinalCache, refFinalCache
+
     outByWindow: dict[int, dict[str, dict[str, Any]]] = {}
     for rawWin in probeWindowsBP:
         wVal = checkInt(rawWin, "probeWindowsBP", minVal=1)
@@ -2161,73 +2565,63 @@ def finalizeProbeWindowBudgets(
                 perChromProbe[chrom] = st
         if not perChromProbe:
             continue
-        hasValidPrior = (
-            primaryBlockPrior is not None
-            and bool(primaryBlockPrior.get("valid", False))
-        )
         sameEffectiveTiles = all(
-            int(perChromProbe[c].get("smoothTileWindow", -1)) > 0
-            and int(perChromProbe[c].get("smoothTileWindow", -1))
-            == int(chromSummaries[c].get("smoothTileWindow", -2))
+            float(perChromProbe[c].get("smoothTileWindow", -1.0)) > 0.0
+            and abs(
+                float(perChromProbe[c].get("smoothTileWindow", -1.0))
+                - float(chromSummaries[c].get("smoothTileWindow", -2.0))
+            )
+            <= 1.0e-12
             for c in perChromProbe
         )
-        if hasValidPrior and (
-            (primaryWindowBP is not None and wVal == int(primaryWindowBP))
-            or sameEffectiveTiles
-        ):
-            bpArg: Mapping[str, Any] | None = primaryBlockPrior
-        elif hasValidPrior and primaryBlockPrior is not None:
-            # shift genome-wide block prior by empirical per-replicate probe-vs-primary log-scale ratio
-            baseGwLogVec = np.asarray(primaryBlockPrior["gwLogSigVec"], dtype=np.float64)
-            mPrior = int(baseGwLogVec.size)
-            shiftMat = np.full((len(perChromProbe), mPrior), np.nan, dtype=np.float64)
-            probeIccs: list[float] = []
-            for rowIdx, chrom in enumerate(perChromProbe):
-                pSt = perChromProbe[chrom]
-                bSt = chromSummaries[chrom]
-                pSig = np.asarray(pSt["sigOutVec"], dtype=np.float64)
-                bSig = np.asarray(bSt["sigOutVec"], dtype=np.float64)
-                actIdx = np.asarray(pSt["activeIdxVec"], dtype=np.int64)
-                validCols = (
-                    (actIdx >= 0)
-                    & (actIdx < mPrior)
-                    & np.isfinite(pSig)
-                    & np.isfinite(bSig)
-                    & (pSig > 1.0e-12)
-                    & (bSig > 1.0e-12)
-                )
-                if np.any(validCols):
-                    shiftMat[rowIdx, actIdx[validCols]] = np.log(pSig[validCols]) - np.log(
-                        bSig[validCols]
-                    )
-                iccVal = float(pSt.get("sharedBackgroundIcc", 0.0))
-                if np.isfinite(iccVal) and iccVal >= 0.0:
-                    probeIccs.append(iccVal)
-            deltaLogVec = np.zeros(mPrior, dtype=np.float64)
-            for colIdx in range(mPrior):
-                colVals = shiftMat[:, colIdx]
-                finVals = colVals[np.isfinite(colVals)]
-                if finVals.size > 0:
-                    deltaLogVec[colIdx] = float(np.median(finVals))
-            shiftedGwLogVec = baseGwLogVec + deltaLogVec
-            bpArg = {
-                **primaryBlockPrior,
-                "gwLogSigVec": shiftedGwLogVec,
-                "gwNullSds": np.exp(shiftedGwLogVec).tolist(),
-                "sharedBackgroundIcc": (
-                    float(np.median(probeIccs))
-                    if probeIccs
-                    else float(primaryBlockPrior.get("sharedBackgroundIcc", 0.0))
-                ),
-            }
-        else:
-            bpArg = None
-        outByWindow[wVal] = finalizeChromosomeBudgets(
+        isPrimaryWindow = (
+            primaryWindowBP is not None and wVal == int(primaryWindowBP)
+        ) or sameEffectiveTiles
+        if isPrimaryWindow:
+            bpArg: Mapping[str, Any] | None = (
+                primaryBlockPrior if hasValidPrior else None
+            )
+            outByWindow[wVal] = finalizeChromosomeBudgets(
+                perChromProbe,
+                priorDf=priorDf,
+                blockPrior=bpArg,
+                includeUnmoderated=False,
+                normChroms=normChroms,
+            )
+            continue
+
+        bpArg = (
+            _shiftBlockPriorForProbe(primaryBlockPrior, perChromProbe, chromSummaries)
+            if (hasValidPrior and primaryBlockPrior is not None)
+            else None
+        )
+        rawOut = finalizeChromosomeBudgets(
             perChromProbe,
             priorDf=priorDf,
             blockPrior=bpArg,
             includeUnmoderated=False,
+            normChroms=normChroms,
         )
+        primaryFinal, refFinal = _getPrimaryAndRef()
+        if refFinal is None:
+            outByWindow[wVal] = rawOut
+            continue
+
+        # scale sensitivity budgets against same-grid reference to cancel grid and GLS offsets
+        calOut: dict[str, dict[str, Any]] = {}
+        for chrom, rawEntry in rawOut.items():
+            if chrom in refFinal and chrom in primaryFinal:
+                stC = chromSummaries[chrom]
+                calOut[chrom] = _scaleProbeBudgetToRef(
+                    rawEntry,
+                    refFinal[chrom],
+                    primaryFinal[chrom],
+                    minBudget=float(stC.get("minBudget", _DEFAULT_MIN_BUDGET)),
+                    maxBudget=float(stC.get("maxBudget", _DEFAULT_MAX_BUDGET)),
+                )
+            else:
+                calOut[chrom] = rawEntry
+        outByWindow[wVal] = calOut
     return outByWindow
 
 

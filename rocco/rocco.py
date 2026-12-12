@@ -66,7 +66,7 @@ from rocco.constants import (
 )
 from rocco.dp import resolveDpGamma, solve_chrom_exact
 from rocco.inference import (
-    _resolveBaselineWindowBP,
+    _resolveBaselineWindowDetails,
     aggregateBlockPrior,
     computeAutoBaselineFloor,
     finalizeChromosomeBudgets,
@@ -320,6 +320,16 @@ def _logLengthScaleSummary(
         int(baselineWindowBP),
         float(peakCfg.scaleMultiplier),
     )
+    # log warning when scaleMultiplier * scaleBP reaches 3 * tileBP floor
+    if bool(lengthScaleMeta.get("hitTileFloor", False)):
+        logger.warning(
+            "Requested baseline window %d bp (scaleMultiplier=%.2f * scaleBP=%.1f bp) is below the 3 * tileBP lower bound (%d bp); using baselineWindowBP=%d bp (hitTileFloor=true)",
+            int(lengthScaleMeta.get("rawBaselineWindowBP", baselineWindowBP)),
+            float(peakCfg.scaleMultiplier),
+            scaleBP,
+            int(lengthScaleMeta.get("tileFloorBP", baselineWindowBP)),
+            int(baselineWindowBP),
+        )
     if bool(lengthScaleMeta.get("usedFallback", False)):
         logger.warning(
             "Length-scale estimation fell back to %.1f bp (reason=%s); override via peakParams.lengthScaleBP, peakParams.scaleMultiplier, or peakParams.lengthScaleOptions",
@@ -358,21 +368,20 @@ def _logBudgetDiagnosticWarnings(
         else " Override peakParams.budget, peakParams.scaleChromBudgets, peakParams.scaleMultiplier, or peakParams.lengthScaleBP if needed."
     )
     rhoBg: float | None = None
-    if (
+    iccs = [
+        float(bm["sharedBackgroundIcc"])
+        for bm in chromBudgets.values()
+        if float(bm.get("budgetFraction", 0.0)) > 0.0
+        and bm.get("sharedBackgroundIcc") is not None
+    ]
+    if iccs:
+        rhoBg = float(np.median(iccs))
+    elif (
         blockPrior is not None
         and bool(blockPrior.get("valid", False))
         and blockPrior.get("sharedBackgroundIcc") is not None
     ):
         rhoBg = float(blockPrior["sharedBackgroundIcc"])
-    else:
-        iccs = [
-            float(bm["sharedBackgroundIcc"])
-            for bm in chromBudgets.values()
-            if float(bm.get("budgetFraction", 0.0)) > 0.0
-            and bm.get("sharedBackgroundIcc") is not None
-        ]
-        if iccs:
-            rhoBg = float(np.median(iccs))
 
     if rhoBg is not None and rhoBg > _SHARED_BG_DOMINANCE_ICC:
         logger.warning(
@@ -647,11 +656,20 @@ def _build_chrom_cache(
             genomeCfg.chromSizes,
             genomeCfg.blacklistRanges,
         )
-        baselineWindowBP = _resolveBaselineWindowBP(
+        # compute smoothing window and record 3 * tileBP floor status
+        windowDetails = _resolveBaselineWindowDetails(
             float(lengthScaleMeta["scaleBP"]),
             peakCfg.scaleMultiplier,
             stepBP=int(reader.grid.binSizeBP),
         )
+        baselineWindowBP = int(windowDetails["windowBP"])
+        lengthScaleMeta = {
+            **lengthScaleMeta,
+            "baselineWindowBP": baselineWindowBP,
+            "rawBaselineWindowBP": int(windowDetails["rawWindowBP"]),
+            "tileFloorBP": int(windowDetails["tileFloorBP"]),
+            "hitTileFloor": bool(windowDetails["hitTileFloor"]),
+        }
         _logLengthScaleSummary(lengthScaleMeta, baselineWindowBP, peakCfg)
         bypassBudgetCalibration = (peakCfg.selectionPenalty is not None) or (
             str(peakCfg.budgetMode).lower() == "flat"
@@ -1000,10 +1018,12 @@ def _build_chrom_cache(
             )
 
         probeBudgetsByWindow: dict[int, dict[str, dict[str, Any]]] = {}
+        normUsedChroms = normMeta.get("usedChromosomes")
         if budgetSummaries:
             budgetMetaByChrom = finalizeChromosomeBudgets(
                 budgetSummaries,
                 blockPrior=blockPrior,
+                normChroms=normUsedChroms,
             )
             for chrom, bMeta in budgetMetaByChrom.items():
                 chrom_cache[chrom]["budgetMetadata"] = bMeta
@@ -1013,6 +1033,7 @@ def _build_chrom_cache(
                     sensitivityPlan["allProbeWindowsBP"],
                     primaryBlockPrior=blockPrior,
                     primaryWindowBP=baselineWindowBP,
+                    normChroms=normUsedChroms,
                 )
             budgetSummaries.clear()
 
@@ -1202,7 +1223,19 @@ def _resolve_budgets(
         "scaleChromBudgets": float(scale_chrom),
         "genomeWideMappableBudgetFraction": float(resolvedWeightedMean),
     }
+    # copy lower-bound window status into summary output
     firstEntry = next(iter(chrom_cache.values()), None)
+    firstLengthScale = (
+        firstEntry.get("lengthScale")
+        if isinstance(firstEntry, Mapping)
+        else None
+    )
+    resolution_metadata["hitTileFloor"] = bool(
+        isinstance(firstLengthScale, Mapping)
+        and firstLengthScale.get("hitTileFloor", False)
+    )
+    if isinstance(firstLengthScale, Mapping) and "baselineWindowBP" in firstLengthScale:
+        resolution_metadata["baselineWindowBP"] = int(firstLengthScale["baselineWindowBP"])
     refGammaVal = (
         firstEntry.get("gamma")
         if isinstance(firstEntry, Mapping) and "gamma" in firstEntry
