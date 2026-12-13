@@ -90,6 +90,7 @@ def _buildSelectionSpec(
 def buildSourceSpecs(config: RoccoConfig) -> list[ccounts.SourceSpec]:
     """Construct validated ccounts.SourceSpec objects from a resolved RoccoConfig."""
     counting = config.countingParams
+    scCfg = config.scParams
     inputCfg = config.inputParams
     allUniqueSamples = inputCfg.samples + inputCfg.uniqueControlSamples
     bamExtensions = _resolveBamExtensions(
@@ -97,12 +98,24 @@ def buildSourceSpecs(config: RoccoConfig) -> list[ccounts.SourceSpec]:
         counting.extendFrom5pBP,
         controlSamples=inputCfg.controlSamples,
     )
+    sharedMeta = (
+        scCfg.cellMetadata
+        if scCfg.cellMetadata is not None
+        else counting.cellMetadata
+    )
+    defaultBarcodeTag = scCfg.barcodeTag or counting.barcodeTag
+    defaultFragMode = scCfg.defaultCountMode or counting.countMode
+    defaultFragSupport = (
+        scCfg.fragmentsUseReadSupport
+        if scCfg.fragmentsUseReadSupport
+        else counting.fragmentsUseReadSupport
+    )
 
     specs: list[ccounts.SourceSpec] = []
     for sample in allUniqueSamples:
         selection = _buildSelectionSpec(
             sample,
-            counting.cellMetadata,
+            sharedMeta,
             counting.selectGroups,
         )
         options: ccounts.CountOptions | None = None
@@ -129,10 +142,10 @@ def buildSourceSpecs(config: RoccoConfig) -> list[ccounts.SourceSpec]:
             fragSupport = (
                 sample.fragmentsUseReadSupport
                 if sample.fragmentsUseReadSupport is not None
-                else counting.fragmentsUseReadSupport
+                else defaultFragSupport
             )
             options = ccounts.CountOptions(
-                countMode=sample.countMode or counting.countMode,
+                countMode=sample.countMode or defaultFragMode,
                 fragmentsUseReadSupport=bool(fragSupport),
             )
 
@@ -143,7 +156,7 @@ def buildSourceSpecs(config: RoccoConfig) -> list[ccounts.SourceSpec]:
                 sampleID=sample.name,
                 countOptions=options,
                 selection=selection,
-                barcodeTag=sample.barcodeTag or counting.barcodeTag,
+                barcodeTag=sample.barcodeTag or defaultBarcodeTag,
                 matrixRows=sample.matrixRows,
             )
         )
@@ -287,6 +300,8 @@ def openCcountsReader(
                 inferredLengths: list[int] = []
                 for treatID in pairedTreatIDs:
                     treatInfo = reader.getSourceInfo(treatID)
+                    if treatInfo.get("selectedCellCount") == 0:
+                        continue
                     treatOpts = treatInfo.get("countOptions")
                     extVal = (
                         treatOpts.extendFrom5pBP if treatOpts is not None else None
@@ -352,7 +367,12 @@ def _estimateSizeFactorNormalization(
     chromSizes: Mapping[str, int],
     blacklistRanges: Mapping[str, Sequence[tuple[int, int]]] | None,
     scaleFactor: float,
+    *,
+    sampleIDs: Sequence[str] | None = None,
 ) -> tuple[ccounts.Normalization, dict[str, Any]]:
+    activeIDs = (
+        tuple(sampleIDs) if sampleIDs is not None else tuple(reader.sampleIDs)
+    )
     binSizeBP = int(reader.grid.binSizeBP)
     chunkStepBP = _MAX_DIRECT_READ_BINS * binSizeBP
     collectedBlocks: list[np.ndarray] = []
@@ -363,7 +383,7 @@ def _estimateSizeFactorNormalization(
             break
         chromLen = int(chromSizes[chrom])
         ranges: list[tuple[int, int]] = []
-        for sampleID in reader.sampleIDs:
+        for sampleID in activeIDs:
             try:
                 start, end = reader.chromRange(sampleID, chrom)
             except ccounts.exceptions.SourceError:
@@ -385,7 +405,9 @@ def _estimateSizeFactorNormalization(
         chromBlacklist = (blacklistRanges or {}).get(chrom, ())
         for chunkStart in range(startBP, endBP, chunkStepBP):
             chunkEnd = min(endBP, chunkStart + chunkStepBP)
-            block = reader.readRegion(chrom, chunkStart, chunkEnd)
+            block = reader.readRegion(
+                chrom, chunkStart, chunkEnd, sampleIDs=activeIDs
+            )
             nChunkBins = int(block.values.shape[1])
             intervalsVec = chunkStart + np.arange(nChunkBins, dtype=np.int64) * binSizeBP
             blMask = _buildBlacklistMask(
@@ -424,7 +446,7 @@ def _estimateSizeFactorNormalization(
     # columns are already spaced by _SF_MIN_REF_DIST in genomic coordinates
     factorsVec = ccounts.estimateSizeFactors(sampleMat, minRefDist=1)
     norm = ccounts.Normalization.fromFactors(
-        reader.sampleIDs,
+        activeIDs,
         factorsVec * float(scaleFactor),
     )
     meta = {
@@ -450,9 +472,11 @@ def _buildNormalizationFromParams(
     effectiveGenomeSizeBP: int | None = None,
     fixControl: bool = False,
     pseudocount: float = 1.0,
+    precomputedTotals: ccounts.LibraryTotals | None = None,
 ) -> tuple[ccounts.Normalization | PairedNormalization | None, dict[str, Any]]:
     """Build a ccounts.Normalization (or PairedNormalization when controls exist) from explicit parameters."""
     hasControls = len(controlIDs) > 0
+    activeIDs = tuple(dict.fromkeys((*treatmentIDs, *controlIDs)))
     scaleVal = float(scaleFactor)
     fixCtrlVal = bool(fixControl)
     pcVal = float(pseudocount)
@@ -487,7 +511,10 @@ def _buildNormalizationFromParams(
         raise ValueError(
             "No normalization chromosomes remain after applying `genomeParams.excludeForNorm`"
         )
-    territory = reader.commonFeatureTerritory(chromosomes=normChromList)
+    territory = reader.commonFeatureTerritory(
+        chromosomes=normChromList,
+        sampleIDs=activeIDs,
+    )
     usedChroms = tuple(territory["usedChromosomes"])
     if not usedChroms:
         raise ValueError(
@@ -508,6 +535,7 @@ def _buildNormalizationFromParams(
                 chromSizes,
                 blacklistRanges,
                 1.0,
+                sampleIDs=activeIDs,
             )
             factorByID = {
                 sid: float(val)
@@ -554,9 +582,21 @@ def _buildNormalizationFromParams(
             chromSizes,
             blacklistRanges,
             scaleVal,
+            sampleIDs=activeIDs,
         )
 
-    totals = reader.libraryTotals(chromosomes=usedChroms)
+    if (
+        precomputedTotals is not None
+        and set(precomputedTotals.chromosomes) == set(usedChroms)
+        and set(precomputedTotals.sampleIDs) >= set(activeIDs)
+    ):
+        totals = (
+            precomputedTotals
+            if tuple(precomputedTotals.sampleIDs) == activeIDs
+            else precomputedTotals.forSources(activeIDs)
+        )
+    else:
+        totals = reader.libraryTotals(chromosomes=usedChroms, sampleIDs=activeIDs)
     checkLibraryTotals(totals, normMethod=normMethod)
     if normMethod == "RPGC":
         if effectiveGenomeSizeBP is None:
@@ -629,6 +669,8 @@ def buildNormalization(
     config: RoccoConfig,
     chromSizes: Mapping[str, int],
     blacklistRanges: Mapping[str, Sequence[tuple[int, int]]] | None = None,
+    *,
+    precomputedTotals: ccounts.LibraryTotals | None = None,
 ) -> tuple[ccounts.Normalization | PairedNormalization | None, dict[str, Any]]:
     """Build a ccounts.Normalization (or PairedNormalization when controls exist) over the shared normalization territory."""
     counting = config.countingParams
@@ -645,6 +687,7 @@ def buildNormalization(
         effectiveGenomeSizeBP=config.genomeParams.effectiveGenomeSizeBP,
         fixControl=bool(counting.fixControl),
         pseudocount=float(counting.pseudocount),
+        precomputedTotals=precomputedTotals,
     )
 
 
@@ -687,6 +730,7 @@ def _readNormalizedRegion(
     lowMemory: bool = False,
     retainRawCounts: bool = False,
     trimUncovered: bool = False,
+    sampleIDs: Sequence[str] | None = None,
 ) -> dict[str, Any] | None:
     binSizeBP = int(reader.grid.binSizeBP)
     nBins = (endBP - startBP + binSizeBP - 1) // binSizeBP
@@ -699,7 +743,10 @@ def _readNormalizedRegion(
 
     if isinstance(normalization, PairedNormalization):
         nTreat = len(normalization.treatmentIDs)
-        idToRow = {sid: idx for idx, sid in enumerate(reader.sampleIDs)}
+        pairedReadIDs = tuple(
+            dict.fromkeys((*normalization.treatmentIDs, *normalization.controlIDs))
+        )
+        idToRow = {sid: idx for idx, sid in enumerate(pairedReadIDs)}
         treatRows = [idToRow[sid] for sid in normalization.treatmentIDs]
         ctrlRows = [idToRow[sid] for sid in normalization.controlIDs]
         normMat = np.empty((nTreat, nBins), dtype=normDtype)
@@ -765,13 +812,15 @@ def _readNormalizedRegion(
                 sampleMultipliersVec = np.asarray(mults, dtype=np.float64)
 
         if nBins <= _MAX_DIRECT_READ_BINS:
-            block = reader.readRegion(chrom, startBP, endBP)
+            block = reader.readRegion(chrom, startBP, endBP, sampleIDs=pairedReadIDs)
             _processPairedBlock(block, 0, int(block.values.shape[1]))
         else:
             chunkStepBP = _MAX_DIRECT_READ_BINS * binSizeBP
             for chunkStart in range(startBP, endBP, chunkStepBP):
                 chunkEnd = min(endBP, chunkStart + chunkStepBP)
-                block = reader.readRegion(chrom, chunkStart, chunkEnd)
+                block = reader.readRegion(
+                    chrom, chunkStart, chunkEnd, sampleIDs=pairedReadIDs
+                )
                 dstStart = (chunkStart - startBP) // binSizeBP
                 dstEnd = dstStart + int(block.values.shape[1])
                 _processPairedBlock(block, dstStart, dstEnd)
@@ -817,9 +866,18 @@ def _readNormalizedRegion(
             "endBP": endBP,
         }
 
-    nSamples = len(reader.sampleIDs)
+    activeIDs = (
+        tuple(sampleIDs)
+        if sampleIDs is not None
+        else (
+            tuple(normalization.sampleIDs)
+            if normalization is not None
+            else tuple(reader.sampleIDs)
+        )
+    )
+    nSamples = len(activeIDs)
     if nBins <= _MAX_DIRECT_READ_BINS:
-        block = reader.readRegion(chrom, startBP, endBP)
+        block = reader.readRegion(chrom, startBP, endBP, sampleIDs=activeIDs)
         if anyNonZeroVec is not None:
             anyNonZeroVec[:] = np.any(block.values > 0.0, axis=0)
         rawMat = block.values.astype(rawDtype, copy=True) if retainRawCounts else None
@@ -829,7 +887,7 @@ def _readNormalizedRegion(
             sampleMultipliersVec = np.asarray(
                 [
                     normalization.multipliers(block, sampleID=sampleID)
-                    for sampleID in reader.sampleIDs
+                    for sampleID in activeIDs
                 ],
                 dtype=np.float64,
             )
@@ -847,7 +905,7 @@ def _readNormalizedRegion(
         chunkStepBP = _MAX_DIRECT_READ_BINS * binSizeBP
         for chunkStart in range(startBP, endBP, chunkStepBP):
             chunkEnd = min(endBP, chunkStart + chunkStepBP)
-            block = reader.readRegion(chrom, chunkStart, chunkEnd)
+            block = reader.readRegion(chrom, chunkStart, chunkEnd, sampleIDs=activeIDs)
             dstStart = (chunkStart - startBP) // binSizeBP
             dstEnd = dstStart + int(block.values.shape[1])
             if anyNonZeroVec is not None:
@@ -866,7 +924,7 @@ def _readNormalizedRegion(
                     sampleMultipliersVec = np.asarray(
                         [
                             normalization.multipliers(block, sampleID=sampleID)
-                            for sampleID in reader.sampleIDs
+                            for sampleID in activeIDs
                         ],
                         dtype=np.float64,
                     )
@@ -928,14 +986,29 @@ def readChromosomeTrack(
     scaleFactor: float = 1.0,
     lowMemory: bool = False,
     retainRawCounts: bool = False,
+    sampleIDs: Sequence[str] | None = None,
 ) -> dict[str, Any] | None:
     """Read, normalize, and blacklist-mask one chromosome track from a ccounts.Reader."""
     if chrom not in chromSizes or chrom not in reader.grid.chromosomeSizes:
         logger.warning("Skipping %s: chromosome not in grid", chrom)
         return None
 
+    if sampleIDs is not None:
+        activeIDs = tuple(sampleIDs)
+    elif isinstance(normalization, PairedNormalization):
+        activeIDs = tuple(
+            dict.fromkeys((*normalization.treatmentIDs, *normalization.controlIDs))
+        )
+    elif normalization is not None:
+        activeIDs = tuple(normalization.sampleIDs)
+    else:
+        activeIDs = tuple(reader.sampleIDs)
+
     # guard against missing H5AD var contigs or absent BAM contigs before calling chromRange
-    territory = reader.commonFeatureTerritory(chromosomes=[chrom])
+    territory = reader.commonFeatureTerritory(
+        chromosomes=[chrom],
+        sampleIDs=activeIDs,
+    )
     if chrom not in territory["usedChromosomes"]:
         logger.warning(
             "Skipping %s: absent from one or more input sources", chrom
@@ -946,12 +1019,12 @@ def readChromosomeTrack(
     binSizeBP = int(reader.grid.binSizeBP)
     hasCachedFn = getattr(reader, "hasCachedChromRange", None)
     allRangesCached = hasCachedFn is None or all(
-        hasCachedFn(sampleID, chrom) for sampleID in reader.sampleIDs
+        hasCachedFn(sampleID, chrom) for sampleID in activeIDs
     )
 
     if allRangesCached:
         validRanges: list[tuple[int, int]] = []
-        for sampleID in reader.sampleIDs:
+        for sampleID in activeIDs:
             try:
                 start, end = reader.chromRange(sampleID, chrom)
             except ccounts.exceptions.SourceError:
@@ -985,6 +1058,7 @@ def readChromosomeTrack(
             scaleFactor=scaleFactor,
             lowMemory=lowMemory,
             retainRawCounts=retainRawCounts,
+            sampleIDs=activeIDs,
         )
     else:
         # read uncached chromosomes in one pass and trim leading/trailing empty bins
@@ -1000,6 +1074,7 @@ def readChromosomeTrack(
             lowMemory=lowMemory,
             retainRawCounts=retainRawCounts,
             trimUncovered=True,
+            sampleIDs=activeIDs,
         )
         if region is None:
             logger.warning("Skipping %s: no data found in any input source", chrom)
@@ -1708,10 +1783,21 @@ def _sampleCalibrationBlocksFromParams(
     scaleFactor: float = 1.0,
     nBlocks: int = _DEFAULT_PRIOR_BLOCK_COUNT,
     lowMemory: bool = False,
+    sampleIDs: Sequence[str] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Yield deterministic stratified 4w calibration blocks across normalization chromosomes."""
     baselineBP = checkInt(baselineWindowBP, "baselineWindowBP", minVal=1)
     nBlocksVal = checkInt(nBlocks, "nBlocks", minVal=1)
+    if sampleIDs is not None:
+        activeIDs = tuple(sampleIDs)
+    elif isinstance(normalization, PairedNormalization):
+        activeIDs = tuple(
+            dict.fromkeys((*normalization.treatmentIDs, *normalization.controlIDs))
+        )
+    elif normalization is not None:
+        activeIDs = tuple(normalization.sampleIDs)
+    else:
+        activeIDs = tuple(reader.sampleIDs)
     sizes = dict(chromSizes)
     blRanges = blacklistRanges
     binSizeBP = int(reader.grid.binSizeBP)
@@ -1733,7 +1819,10 @@ def _sampleCalibrationBlocksFromParams(
         ]
         if not inGrid:
             return {}, {}
-        territory = reader.commonFeatureTerritory(chromosomes=inGrid)
+        territory = reader.commonFeatureTerritory(
+            chromosomes=inGrid,
+            sampleIDs=activeIDs,
+        )
         usedChroms = [c for c in territory["usedChromosomes"] if c in sizes]
         covered: dict[str, tuple[int, int]] = {}
         spansMap: dict[str, list[tuple[int, int]]] = {}
@@ -1741,7 +1830,7 @@ def _sampleCalibrationBlocksFromParams(
             chromLen = int(sizes[chrom])
             ranges: list[tuple[int, int]] = []
             missingSample = False
-            for sampleID in reader.sampleIDs:
+            for sampleID in activeIDs:
                 try:
                     startRaw, endRaw = reader.chromRange(sampleID, chrom)
                 except ccounts.exceptions.SourceError:
@@ -1802,6 +1891,7 @@ def _sampleCalibrationBlocksFromParams(
             scaleFactor=scaleFactor,
             lowMemory=lowMemory,
             retainRawCounts=False,
+            sampleIDs=activeIDs,
         )
         if region is None or np.all(region["blacklistMask"]):
             return None
@@ -1959,6 +2049,9 @@ def sampleCalibrationBlocks(
     lowMemory: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """Yield deterministic stratified 4w calibration blocks across normalization chromosomes."""
+    activeIDs = tuple(sample.name for sample in config.inputParams.samples) + tuple(
+        sample.name for sample in config.inputParams.uniqueControlSamples
+    )
     return _sampleCalibrationBlocksFromParams(
         reader,
         normalization,
@@ -1978,6 +2071,7 @@ def sampleCalibrationBlocks(
         scaleFactor=scaleFactor,
         nBlocks=nBlocks,
         lowMemory=lowMemory,
+        sampleIDs=activeIDs,
     )
 
 

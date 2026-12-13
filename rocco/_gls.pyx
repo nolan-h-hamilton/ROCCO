@@ -6,8 +6,9 @@
 
 """Distribution-free moderated variance and plug-in GLS signal estimation"""
 
-from libc.math cimport ceil, erfc, exp, expm1, fabs, isfinite, lgamma, log, log1p, sqrt
+from libc.math cimport erfc, exp, expm1, fabs, isfinite, lgamma, log, log1p, sqrt
 from libc.stddef cimport size_t
+from libc.stdint cimport int64_t, uint8_t
 from libc.string cimport memcpy
 
 import itertools
@@ -28,6 +29,7 @@ from ._cOrderStats cimport (
     quantileInPlace,
     quantilesSortedInPlace,
 )
+from ._cDeadLoci cimport detectDeadLoci2d
 from .constants import (
     _DEFAULT_ACF_MAX_LAG_BP,
     _DEFAULT_SCORE_COMPOSITE_THRESHOLD,
@@ -406,111 +408,6 @@ cdef void _detectDeadReplicatesC(
     if activeCount < 2:
         for j in range(m):
             deadMaskVec[j] = 0
-
-
-cdef inline bint _isFlatZeroLocusC(
-    const double[:, ::1] zMat,
-    const long long[::1] activeIdxVec,
-    int mAct,
-    Py_ssize_t idx,
-) noexcept nogil:
-    cdef int a
-    for a in range(mAct):
-        if fabs(zMat[activeIdxVec[a], idx]) > 1.0e-8:
-            return False
-    return True
-
-
-cdef Py_ssize_t _filterNonDesertSubIdxC(
-    const double[:, ::1] zMat,
-    const long long[::1] activeIdxVec,
-    const long long[::1] validIdxVec,
-    Py_ssize_t stride,
-    int stepBP,
-    long long[::1] outIdxVec,
-) noexcept nogil:
-    """Collect sampled valid indices outside long all-zero runs on two-sided tracks."""
-    cdef int mAct = <int>activeIdxVec.shape[0]
-    cdef Py_ssize_t nValid = validIdxVec.shape[0]
-    cdef Py_ssize_t t, idx, nNonZeroPrev = 0, n01 = 0, nZeroTot = 0
-    cdef Py_ssize_t runStart, runEnd, runLen, rPos
-    cdef Py_ssize_t baseMinBins, randMinBins, minRunBins
-    cdef Py_ssize_t nOut = 0, nNegOut = 0
-    cdef int a
-    cdef double q01, uRoot, rho, binScale, zMean
-    cdef bint prevZero = False, curZero
-
-    if mAct < 2 or nValid < 2 or stride < 1:
-        return -1
-
-    # count all-zero bins and 0 -> 1 transitions along valid sites
-    for t in range(nValid):
-        idx = validIdxVec[t]
-        curZero = _isFlatZeroLocusC(zMat, activeIdxVec, mAct, idx)
-        if curZero:
-            nZeroTot += 1
-        if t > 0:
-            if not prevZero:
-                nNonZeroPrev += 1
-                if curZero:
-                    n01 += 1
-        prevZero = curZero
-
-    if nZeroTot == 0 or nNonZeroPrev == 0:
-        return -1
-
-    # invert 2-bin renewal q01 = u^2 / (1 + u) for 1e-4 run bound
-    baseMinBins = (500 + stepBP - 1) // stepBP
-    if baseMinBins < 5:
-        baseMinBins = 5
-    q01 = <double>n01 / <double>nNonZeroPrev
-    if q01 <= 0.0:
-        minRunBins = baseMinBins
-    else:
-        uRoot = 0.5 * (q01 + sqrt(q01 * q01 + 4.0 * q01))
-        if uRoot >= 0.9999:
-            return -1
-        rho = -log(uRoot)
-        binScale = 100.0 / <double>stepBP if stepBP < 100 else 1.0
-        randMinBins = <Py_ssize_t>ceil(binScale * (9.210340371976184 / rho))
-        minRunBins = randMinBins if randMinBins > baseMinBins else baseMinBins
-    if minRunBins > nValid:
-        return -1
-
-    # keep sampled sites outside zero runs >= minRunBins
-    t = 0
-    while t < nValid:
-        idx = validIdxVec[t]
-        if _isFlatZeroLocusC(zMat, activeIdxVec, mAct, idx):
-            runStart = t
-            t += 1
-            while t < nValid and _isFlatZeroLocusC(zMat, activeIdxVec, mAct, validIdxVec[t]):
-                t += 1
-            runEnd = t
-            runLen = runEnd - runStart
-            if runLen < minRunBins:
-                rPos = runStart
-                if stride > 1 and (rPos % stride) != 0:
-                    rPos += stride - (rPos % stride)
-                while rPos < runEnd:
-                    outIdxVec[nOut] = validIdxVec[rPos]
-                    nOut += 1
-                    rPos += stride
-        else:
-            if (t % stride) == 0:
-                outIdxVec[nOut] = idx
-                nOut += 1
-                zMean = 0.0
-                for a in range(mAct):
-                    zMean += zMat[activeIdxVec[a], idx]
-                if zMean < -1.0e-8 * <double>mAct:
-                    nNegOut += 1
-            t += 1
-
-    # check for two-sided residuals (negative >= 5% of kept sites)
-    if nOut < 128 or (<double>nNegOut) < 0.05 * (<double>nOut):
-        return -1
-    return nOut
 
 
 cdef void _weightedSubMeanC(
@@ -2335,14 +2232,8 @@ def scoreCenteredGls(
         validIdxVec = np.arange(n, dtype=np.int64)
 
     cdef bint hasPostFloor = (baselinesMat is not None) and (applyPostFloor or effFloor > 0.0)
-    cdef bint needBaseArr = hasPostFloor or (
-        useShotNoise
-        and applyLog2p1
-        and sampleMultipliers is not None
-        and baselinesMat is not None
-        and m >= 2
-    )
-    if needBaseArr:
+    cdef bint hasBaseMat = (baselinesMat is not None) and (m >= 2 or hasPostFloor)
+    if hasBaseMat:
         baseArr = checkContig2dF64C(
             baselinesMat,
             "baselinesMat",
@@ -2555,6 +2446,7 @@ def scoreCenteredGls(
             "bgScoreAnchorCount": int(bgAnchorCount),
             "bgNullCenter": float(bgNullCenter),
             "bgNullScale": float(bgNullScale),
+            "deadLocusMask": np.zeros(n, dtype=bool),
         }
         if isNonZMode:
             outSingle["statScores"] = statScoresVec
@@ -2631,17 +2523,53 @@ def scoreCenteredGls(
     cdef int k, kCap = max(nStrata, 1)
     cdef double[::1] countsView = np.empty(kCap, dtype=np.float64)
     cdef long long[::1] infoBufView = np.empty(max(subIdxVec.shape[0], 1), dtype=np.int64)
-    cdef Py_ssize_t nInfoSub = -1
-    if mAct >= 2 and subIdxVec.shape[0] > 0:
+    cdef uint8_t[::1] deadLocusValidView
+    cdef int64_t nDeadLoci = 0
+    cdef Py_ssize_t nSubTotal = subIdxVec.shape[0], nInfoSub = 0, sPos, vPos
+    cdef const double *basePtr = &baseView[0, 0] if hasBaseMat else NULL
+    cdef bint canDetectDeadLoci = (
+        mAct >= 2
+        and nValid >= 256
+        and (maskU8Vec is None or nMaskValid >= 256)
+    )
+    deadLocusValidU8Vec = np.zeros(max(nValid, 1), dtype=np.uint8)
+    deadLocusValidView = deadLocusValidU8Vec
+    if canDetectDeadLoci and nSubTotal > 0:
         with nogil:
-            nInfoSub = _filterNonDesertSubIdxC(
-                zView, activeIdxView, validIdxView, stride, stepBP, infoBufView
+            nDeadLoci = detectDeadLoci2d(
+                &zView[0, 0],
+                basePtr,
+                <const int64_t *>&activeIdxView[0],
+                mAct,
+                <int64_t>n,
+                <const int64_t *>&validIdxView[0],
+                <int64_t>nValid,
+                stepBP,
+                &deadLocusValidView[0],
             )
-    # drop long zero runs on two-sided rows before variance fitting
-    if nInfoSub >= 128 and nInfoSub < subIdxVec.shape[0]:
+        if nDeadLoci < 0:
+            raise MemoryError("Failed to allocate dead-locus workspace")
+        if nDeadLoci > 0:
+            with nogil:
+                vPos = 0
+                for sPos in range(nSubTotal):
+                    if deadLocusValidView[vPos] == 0:
+                        infoBufView[nInfoSub] = validIdxView[vPos]
+                        nInfoSub += 1
+                    vPos += stride
+
+    # omit dead loci before variance fitting
+    if nDeadLoci > 0 and nInfoSub >= 128 and nInfoSub < nSubTotal:
         fitSubIdxVec = np.ascontiguousarray(np.asarray(infoBufView[:nInfoSub], dtype=np.int64))
     else:
         fitSubIdxVec = subIdxVec
+    deadLocusMaskVec = np.zeros(n, dtype=bool)
+    cdef unsigned char[::1] deadLocusMaskView = deadLocusMaskVec.view(np.uint8)
+    if nDeadLoci > 0:
+        with nogil:
+            for vPos in range(nValid):
+                if deadLocusValidView[vPos] != 0:
+                    deadLocusMaskView[validIdxView[vPos]] = 1
     cdef long long[::1] fitSubIdxView = fitSubIdxVec
     cdef long long[::1] infoPosView = np.empty(max(fitSubIdxVec.shape[0], 1), dtype=np.int64)
     cdef double[:, ::1] e2SumView = np.empty((mAct, kCap), dtype=np.float64)
@@ -2932,6 +2860,7 @@ def scoreCenteredGls(
         "bgScoreAnchorCount": int(bgAnchorCount),
         "bgNullCenter": float(bgNullCenter),
         "bgNullScale": float(bgNullScale),
+        "deadLocusMask": deadLocusMaskVec,
     }
     if isNonZMode:
         outDict["statScores"] = statScoresVec
@@ -2950,3 +2879,95 @@ def scoreCenteredGls(
         outDict["sigmaLocMat"] = sigmaLocMat
         outDict["activeIdxVec"] = activeIdxVec
     return outDict
+
+
+def detectDeadLociC(
+    centeredMat,
+    validMaskVec=None,
+    baselinesMat=None,
+    activeIdxVec=None,
+    int stepBP=50,
+):
+    """Detect contiguous multi-replicate dead loci on a 2D centered matrix."""
+    zMat = checkContig2dF64C(
+        centeredMat,
+        "centeredMat",
+        allowEmpty=True,
+        requireFinite=True,
+    )
+    checkPosIntC(stepBP, "stepBP")
+    cdef int m = <int>zMat.shape[0]
+    cdef Py_ssize_t n = zMat.shape[1]
+    if n == 0 or m < 2:
+        return np.zeros(n, dtype=bool)
+
+    maskU8Vec, nMaskValid = checkValidMaskU8C(
+        validMaskVec,
+        n,
+        "validMaskVec",
+        materializeIfNone=False,
+    )
+    if maskU8Vec is not None:
+        if nMaskValid < 256:
+            return np.zeros(n, dtype=bool)
+        validIdxVec = np.ascontiguousarray(np.flatnonzero(maskU8Vec), dtype=np.int64)
+    else:
+        if n < 256:
+            return np.zeros(n, dtype=bool)
+        validIdxVec = np.arange(n, dtype=np.int64)
+
+    if activeIdxVec is None:
+        actArr = np.arange(m, dtype=np.int64)
+    else:
+        actArr = np.ascontiguousarray(activeIdxVec, dtype=np.int64)
+        if actArr.ndim != 1 or actArr.shape[0] < 2:
+            return np.zeros(n, dtype=bool)
+        if int(np.min(actArr)) < 0 or int(np.max(actArr)) >= m:
+            raise ValueError("`activeIdxVec` entries out of bounds")
+
+    cdef bint hasBase = baselinesMat is not None
+    if hasBase:
+        baseArr = checkContig2dF64C(
+            baselinesMat,
+            "baselinesMat",
+            allowEmpty=False,
+            requireFinite=True,
+        )
+        if baseArr.shape[0] != m or baseArr.shape[1] != n:
+            raise ValueError("`baselinesMat` shape must match `centeredMat`")
+    else:
+        baseArr = np.empty((1, 1), dtype=np.float64)
+
+    cdef Py_ssize_t nValid = validIdxVec.shape[0]
+    cdef int mAct = <int>actArr.shape[0]
+    cdef double[:, ::1] zView = zMat
+    cdef double[:, ::1] baseView = baseArr
+    cdef long long[::1] actView = actArr
+    cdef long long[::1] validIdxView = validIdxVec
+    cdef const double *basePtr = &baseView[0, 0] if hasBase else NULL
+    deadLocusValidVec = np.zeros(nValid, dtype=np.uint8)
+    cdef uint8_t[::1] deadLocusValidView = deadLocusValidVec
+    cdef int64_t nDeadLoci = 0
+    with nogil:
+        nDeadLoci = detectDeadLoci2d(
+            &zView[0, 0],
+            basePtr,
+            <const int64_t *>&actView[0],
+            mAct,
+            <int64_t>n,
+            <const int64_t *>&validIdxView[0],
+            <int64_t>nValid,
+            stepBP,
+            &deadLocusValidView[0],
+        )
+    if nDeadLoci < 0:
+        raise MemoryError("Failed to allocate dead-locus workspace")
+    deadLocusMaskVec = np.zeros(n, dtype=bool)
+    cdef unsigned char[::1] outView = deadLocusMaskVec.view(np.uint8)
+    cdef Py_ssize_t vPos
+    if nDeadLoci > 0:
+        with nogil:
+            for vPos in range(nValid):
+                if deadLocusValidView[vPos] != 0:
+                    outView[validIdxView[vPos]] = 1
+    return deadLocusMaskVec

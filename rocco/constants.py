@@ -35,7 +35,7 @@ def rightTruncNormalSdScale(q: float) -> float:
 
 _DEFAULT_GAMMA: float = 1.0 # peakParams.gamma
 _GAMMA_REFERENCE_BIN_BP: int = 100
-_DEFAULT_SCALE_MULTIPLIER: float = 10.0 # peakParams.scaleMultiplier
+_DEFAULT_SCALE_MULTIPLIER: float = 8.0 # peakParams.scaleMultiplier
 _DEFAULT_SCORE_MODE: str = "student" # peakParams.scoreMode
 _VALID_SCORE_MODES: frozenset[str] = frozenset(
     {"wald", "student", "composite", "prob"}

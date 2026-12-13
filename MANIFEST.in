@@ -8,6 +8,9 @@ include rocco/_cOrderStats.h
 include rocco/_cOrderStats.c
 include rocco/_cOrderStats.pxd
 include rocco/_cOrderStats_cy.pyx
+include rocco/_cDeadLoci.h
+include rocco/_cDeadLoci.c
+include rocco/_cDeadLoci.pxd
 include rocco/_chain_dp.h
 include rocco/_chain_dp.c
 include rocco/_chain_dp_cy.pyx

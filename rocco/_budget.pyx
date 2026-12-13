@@ -8,6 +8,7 @@ r"""These routines implement the variance-aware budget estimator"""
 
 from libc.math cimport exp, fabs, floor, isfinite, log, log1p, log2, rint, sqrt
 from libc.stddef cimport size_t
+from libc.stdint cimport int64_t, uint8_t
 
 import numpy as np
 
@@ -37,6 +38,16 @@ from ._cOrderStats cimport (
     movMedianFree,
     quantileInPlace,
     quantilesSortedInPlace,
+)
+from ._cDeadLoci cimport (
+    DeadLociWork,
+    deadLociAlloc,
+    deadLociFinalize,
+    deadLociFree,
+    deadLociPass1Row,
+    deadLociPass2Row,
+    deadLociPreparePass2,
+    dilateBoolMask,
 )
 from .constants import (
     _DEFAULT_BUDGET_SUBSAMPLE,
@@ -385,14 +396,18 @@ cdef int _tileMedianCenterRowC(
     int applyBaselineFloor=0,
     double baselineFloor=0.0,
     double *fallbackBaselineOut=NULL,
+    const unsigned char *tileMaskPtr=NULL,
 ) noexcept nogil:
     """Center a track by its tile-median baseline."""
-    cdef Py_ssize_t tileIdx, tileStartIdx, tileEndIdx, locusIdx, validIdx
+    cdef Py_ssize_t tileIdx, tileStartIdx, tileEndIdx, locusIdx, validIdx, medCount
     cdef Py_ssize_t tileValidCount, numValidTiles = 0
     cdef Py_ssize_t firstValidTileIdx = -1, lastValidTileIdx = -1
     cdef Py_ssize_t prevValidTileIdx, tileSpan, stepIdx
     cdef double globalMedian, prevTileVal, currTileVal, invTileSpan
     cdef double invTileBins, baselineVal, binVal
+    cdef const unsigned char *effTileMaskPtr = (
+        tileMaskPtr if tileMaskPtr != NULL else validMaskPtr
+    )
 
     # pass 1: compute tile medians on valid bins
     for tileIdx in range(numTiles):
@@ -402,7 +417,7 @@ cdef int _tileMedianCenterRowC(
             tileEndIdx = numLoci
         tileValidCount = 0
         for locusIdx in range(tileStartIdx, tileEndIdx):
-            if validMaskPtr[locusIdx] != 0:
+            if effTileMaskPtr[locusIdx] != 0:
                 tileBufPtr[tileValidCount] = rowPtr[locusIdx]
                 tileValidCount += 1
         if tileValidCount >= minValidPerTile:
@@ -418,13 +433,20 @@ cdef int _tileMedianCenterRowC(
 
     if numValidTiles == 0:
         validIdx = 0
+        medCount = 0
         for locusIdx in range(interiorStart, interiorEnd):
             if validMaskPtr[locusIdx] != 0:
                 binVal = rowPtr[locusIdx]
-                scratchPtr[validIdx] = binVal
+                if effTileMaskPtr[locusIdx] != 0:
+                    scratchPtr[medCount] = binVal
+                    medCount += 1
                 rowPtr[validIdx] = binVal
                 validIdx += 1
-        globalMedian = medianInPlace(scratchPtr, <size_t>numEvalValid)
+        if medCount == 0:
+            for validIdx in range(numEvalValid):
+                scratchPtr[validIdx] = rowPtr[validIdx]
+            medCount = numEvalValid
+        globalMedian = medianInPlace(scratchPtr, <size_t>medCount)
         if fallbackBaselineOut != NULL:
             fallbackBaselineOut[0] = globalMedian
         baselineVal = globalMedian
@@ -487,40 +509,69 @@ cdef void _summarizeRowLowerBulkC(
     double *medianOut,
     double *sLowOut,
     double *tieFracOut,
+    const uint8_t *omitMaskPtr=NULL,
+    Py_ssize_t *tieCountOut=NULL,
+    Py_ssize_t *tieDenomOut=NULL,
 ) noexcept nogil:
     """Estimate the median, lower-tail scale, and median tie fraction of ``valsPtr``."""
     cdef double qProbsArr[2]
     cdef double qValsArr[2]
     cdef double q125Val, medVal, curVal
-    cdef Py_ssize_t i, tieCount
+    cdef Py_ssize_t i, tieCount, nKeep = 0
+    cdef bint useMask = omitMaskPtr != NULL
 
     if n <= 0:
         medianOut[0] = 0.0
         sLowOut[0] = 0.0
         tieFracOut[0] = 0.0
+        if tieCountOut != NULL:
+            tieCountOut[0] = 0
+        if tieDenomOut != NULL:
+            tieDenomOut[0] = 0
         return
+
+    if useMask:
+        for i in range(n):
+            if omitMaskPtr[i] == 0:
+                scratchPtr[nKeep] = valsPtr[i]
+                nKeep += 1
+        if nKeep < 32:
+            useMask = False
+    if not useMask:
+        for i in range(n):
+            scratchPtr[i] = valsPtr[i]
+        nKeep = n
 
     qProbsArr[0] = 0.125
     qProbsArr[1] = 0.50
-    for i in range(n):
-        scratchPtr[i] = valsPtr[i]
-    quantilesSortedInPlace(scratchPtr, <size_t>n, qProbsArr, 2, qValsArr)
+    quantilesSortedInPlace(scratchPtr, <size_t>nKeep, qProbsArr, 2, qValsArr)
     q125Val = qValsArr[0]
     medVal = qValsArr[1]
     medianOut[0] = medVal
 
     # estimate lower-tail scale from median - q125
-    if n >= 32 and medVal > q125Val:
+    if nKeep >= 32 and medVal > q125Val:
         sLowOut[0] = (medVal - q125Val) / _NORM_PPF_875_C
     else:
         sLowOut[0] = 0.0
 
     tieCount = 0
-    for i in range(n):
-        curVal = valsPtr[i]
-        if fabs(curVal - medVal) <= 1.0e-12:
-            tieCount += 1
-    tieFracOut[0] = <double>tieCount / <double>n
+    if useMask:
+        for i in range(n):
+            if omitMaskPtr[i] == 0:
+                curVal = valsPtr[i]
+                if fabs(curVal - medVal) <= 1.0e-12:
+                    tieCount += 1
+    else:
+        for i in range(n):
+            curVal = valsPtr[i]
+            if fabs(curVal - medVal) <= 1.0e-12:
+                tieCount += 1
+    tieFracOut[0] = <double>tieCount / <double>nKeep
+    if tieCountOut != NULL:
+        tieCountOut[0] = tieCount
+    if tieDenomOut != NULL:
+        tieDenomOut[0] = nKeep
 
 
 cdef double _computeSparseScaleC(
@@ -793,6 +844,11 @@ def summarizeDawidSkeneNullC(
     Py_ssize_t probeMaxSubsample=_DEFAULT_PROBE_MAX_SUBSAMPLE,
     int applyBaselineFloor=0,
     double baselineFloor=0.0,
+    deadLocusMaskVec=None,
+    int computeDeadLociIfMissing=0,
+    int maskDeadLociInTiling=0,
+    double logDivisorOverride=0.0,
+    int returnSparseStats=0,
 ):
     r"""Collect per-replicate lower-bulk scales, optional spatial-block scales, and optional probe-window summaries in O(n) memory."""
     cdef int isFloat32, numReplicates, numActiveReps, smoothBins
@@ -811,6 +867,9 @@ def summarizeDawidSkeneNullC(
     checkPosIntC(baselineWindowBP, "baselineWindowBP")
     checkPosFiniteF64C(soloTailZ, "soloTailZ")
     checkUnitIntervalF64C(soloTailAlpha, "soloTailAlpha", False, False)
+    checkFiniteF64C(logDivisorOverride, "logDivisorOverride")
+    if logDivisorOverride != 0.0 and logDivisorOverride < 1.0:
+        raise ValueError("`logDivisorOverride` must be 0.0 (auto) or >= 1.0")
     if applyBaselineFloor != 0:
         if applyLog2p1 != 0:
             checkNonNegFiniteF64C(baselineFloor, "baselineFloor")
@@ -843,6 +902,16 @@ def summarizeDawidSkeneNullC(
     if evalStart < 0 or evalEnd > numLoci or evalStart > evalEnd:
         raise ValueError("`interiorStart` and `interiorEnd` must satisfy 0 <= start <= end <= numLoci")
 
+    deadLocusInU8Vec, _ = checkValidMaskU8C(
+        deadLocusMaskVec,
+        numLoci,
+        "deadLocusMaskVec",
+        materializeIfNone=False,
+    )
+    cdef unsigned char[::1] deadLocusInU8View = None
+    if deadLocusInU8Vec is not None:
+        deadLocusInU8View = deadLocusInU8Vec
+
     cdef unsigned char[::1] validMaskU8View = validMaskU8Vec
     cdef long long[::1] activeIdxView = activeIdxArr
     cdef const float[:, :] trackF32View = None
@@ -871,6 +940,10 @@ def summarizeDawidSkeneNullC(
     cdef long long[::1] probeIdxView = None
     cdef double[::1] posValsBufView = None
 
+    if applyLog2p1 and logDivisorOverride >= 1.0:
+        logDivisor = logDivisorOverride
+        invLogDivisor = 1.0 / logDivisor
+
     if numEvalValid < 16:
         if numValidLoci > 0:
             checkMaskedRowsFiniteC(
@@ -885,7 +958,7 @@ def summarizeDawidSkeneNullC(
             "numValidLoci": int(numEvalValid),
             "baselineWindowBP": int(baselineWindowBP),
             "stride": 1,
-            "logDivisor": 1.0,
+            "logDivisor": float(logDivisor),
             "hasVariation": 0,
             "meanSmSubVec": np.empty(0, dtype=np.float64),
             "empCrossVarSubVec": np.empty(0, dtype=np.float64),
@@ -893,7 +966,16 @@ def summarizeDawidSkeneNullC(
             "sLowVec": np.zeros(numActiveReps, dtype=np.float64),
             "sSparseVec": np.zeros(numActiveReps, dtype=np.float64),
             "tieFracVec": np.zeros(numActiveReps, dtype=np.float64),
+            "deadLocusDilatedEvalValidMask": None,
         }
+        if returnSparseStats != 0:
+            outEmpty["tieCountVec"] = np.zeros(numActiveReps, dtype=np.int64)
+            outEmpty["tieDenomVec"] = np.zeros(numActiveReps, dtype=np.int64)
+            outEmpty["posCountVec"] = np.zeros(numActiveReps, dtype=np.int64)
+            outEmpty["posDenomVec"] = np.zeros(numActiveReps, dtype=np.int64)
+            outEmpty["soloValsByRep"] = tuple(
+                np.empty(0, dtype=np.float64) for _ in range(numActiveReps)
+            )
         if returnSubsampled != 0:
             outEmpty["smoothedSubMat"] = np.empty((numActiveReps, 0), dtype=np.float32)
         if numBlocks > 0:
@@ -908,7 +990,7 @@ def summarizeDawidSkeneNullC(
                     "smoothBins": int(smoothBins),
                     "numValidLoci": int(numEvalValid),
                     "stride": 1,
-                    "logDivisor": 1.0,
+                    "logDivisor": float(logDivisor),
                     "hasVariation": 0,
                     "meanSmSubVec": np.empty(0, dtype=np.float64),
                     "empCrossVarSubVec": np.empty(0, dtype=np.float64),
@@ -922,8 +1004,8 @@ def summarizeDawidSkeneNullC(
             }
         return outEmpty
 
-    # rescale sparse tracks by 10th-percentile positive value
-    if applyLog2p1:
+    # rescale sparse tracks by 10th-percentile positive value unless fixed
+    if applyLog2p1 and logDivisorOverride == 0.0:
         probeStride = (<Py_ssize_t>numActiveReps * numEvalValid) // maxSubsample
         if probeStride < 1:
             probeStride = 1
@@ -1143,6 +1225,25 @@ def summarizeDawidSkeneNullC(
     else:
         smoothedSubMat = None
 
+    cdef long long[::1] tieCountView = None
+    cdef long long[::1] tieDenomView = None
+    cdef long long[::1] posCountView = None
+    cdef long long[::1] posDenomView = None
+    if returnSparseStats != 0:
+        tieCountVec = np.zeros(numActiveReps, dtype=np.int64)
+        tieDenomVec = np.zeros(numActiveReps, dtype=np.int64)
+        posCountVec = np.zeros(numActiveReps, dtype=np.int64)
+        posDenomVec = np.zeros(numActiveReps, dtype=np.int64)
+        tieCountView = tieCountVec
+        tieDenomView = tieDenomVec
+        posCountView = posCountVec
+        posDenomView = posDenomVec
+    else:
+        tieCountVec = None
+        tieDenomVec = None
+        posCountVec = None
+        posDenomVec = None
+
     cdef long long[::1] blockSubEdgesView = None
     cdef double[:, ::1] blockSLowView = None
     cdef double[:, ::1] blockSSparseView = None
@@ -1199,309 +1300,474 @@ def summarizeDawidSkeneNullC(
     cdef int smoothLeftRadius = smoothBins >> 1
     cdef int smoothRightRadius = smoothBins - 1 - smoothLeftRadius
     cdef double invSmoothBins = 1.0 / <double>smoothBins if smoothBins > 1 else 1.0
-    cdef Py_ssize_t repPosCount, pRepPosCount
+    cdef Py_ssize_t repPosCount, pRepPosCount, repDenom, bDenom, pDenom
+    cdef Py_ssize_t tieCountVal = 0, tieDenomVal = 0, repSoloCount = 0, writeIdx = 0
     cdef Py_ssize_t bStart, bEnd, bLen, bSubStart, bSubEnd, bSubLen, bPosCount
+    cdef int64_t nDeadLoci = 0
+    cdef int prepStatus = 0, effectiveMaskTiling = 0, repPos = -1
+    cdef DeadLociWork *dlWork = NULL
+    cdef long long[::1] evalValidIdxView = None
+    cdef uint8_t[::1] deadLocusEvalValidView = None
+    cdef uint8_t[::1] deadLocusDilView = None
+    cdef uint8_t[::1] dlUYRowView = None
+    cdef uint8_t[::1] dlAuxRowView = None
+    cdef unsigned char[::1] tileMaskU8View = None
+    cdef uint8_t[::1] probeOmitView = None
+    cdef const unsigned char *tileMaskPtr = NULL
+    cdef const uint8_t *omitFullPtr = NULL
+    cdef const uint8_t *probeOmitPtr = NULL
     cdef MovMedianWork *movMedWork = movMedianAlloc(<size_t>maxTileWindow)
     if movMedWork == NULL:
         raise MemoryError("Failed to allocate moving-median workspace")
 
-    # pass 1: compute replicate medians, scales, and sampled moments
-    with nogil:
-        for activePos in range(numActiveReps):
-            repIdx = <int>activeIdxView[activePos]
-            if isFloat32:
-                status = _loadRowF32C(trackF32View, &validMaskU8View[0], repIdx, applyLog2p1, invLogDivisor, &rowView[0])
-            else:
-                status = _loadRowF64C(trackF64View, &validMaskU8View[0], repIdx, applyLog2p1, invLogDivisor, &rowView[0])
-            if status != 0:
-                break
-
-            fallbackBaseline = 0.0
-            hasValidTiles = _tileMedianCenterRowC(
-                &rowView[0], &validMaskU8View[0], numLoci, evalStart, evalEnd, numEvalValid,
-                tileBins, numTiles, minValidPerTile, smoothTileLow, smoothTileHigh, smoothTileAlpha,
-                &tileBufView[0], &tileValsView[0], &tileValidView[0],
-                &interpTilesView[0], &smoothTilesView[0], &auxSmoothTilesView[0],
-                movMedWork, &scratchView[0],
-                0, 0.0, &fallbackBaseline,
-            )
-
-            if smoothBins > 1:
-                _uniformFilter1dNearestC(&rowView[0], &scratchView[0], numEvalValid, smoothBins)
-                for validIdx in range(numEvalValid):
-                    rowView[validIdx] = scratchView[validIdx]
-
-            # check variation across all valid loci
-            if hasVariation == 0:
-                firstVal = rowView[0]
-                for validIdx in range(1, numEvalValid):
-                    if fabs(rowView[validIdx] - firstVal) > 1.0e-12:
-                        hasVariation = 1
-                        break
-
-            # store floor differences in scratchView for moving-average shifts
-            if returnSubsampled != 0 and applyBaselineFloor != 0 and hasValidTiles != 0 and smoothBins > 1:
-                _fillFloorDeficitC(
-                    &smoothTilesView[0], numTiles, invTileBins, &validMaskU8View[0],
-                    evalStart, evalEnd, effBaselineFloor, &scratchView[0],
+    deadLocusDilU8Vec = None
+    try:
+        # pass 0: collect or detect dead-locus mask over valid loci
+        if deadLocusInU8Vec is not None:
+            deadLocusEvalValidU8Vec = np.zeros(numEvalValid, dtype=np.uint8)
+            deadLocusEvalValidView = deadLocusEvalValidU8Vec
+            with nogil:
+                validIdx = 0
+                for locusIdx in range(evalStart, evalEnd):
+                    if validMaskU8View[locusIdx] != 0:
+                        if deadLocusInU8View[locusIdx] != 0:
+                            deadLocusEvalValidView[validIdx] = 1
+                            nDeadLoci += 1
+                        validIdx += 1
+        elif computeDeadLociIfMissing != 0 and numActiveReps >= 2 and numEvalValid >= 256:
+            evalValidIdxVec = np.empty(numEvalValid, dtype=np.int64)
+            deadLocusEvalValidU8Vec = np.zeros(numEvalValid, dtype=np.uint8)
+            dlUYRowVec = np.empty(numEvalValid, dtype=np.uint8)
+            dlAuxRowVec = np.empty(numEvalValid, dtype=np.uint8)
+            evalValidIdxView = evalValidIdxVec
+            deadLocusEvalValidView = deadLocusEvalValidU8Vec
+            dlUYRowView = dlUYRowVec
+            dlAuxRowView = dlAuxRowVec
+            with nogil:
+                validIdx = 0
+                for locusIdx in range(evalStart, evalEnd):
+                    if validMaskU8View[locusIdx] != 0:
+                        evalValidIdxView[validIdx] = locusIdx
+                        validIdx += 1
+                dlWork = deadLociAlloc(
+                    <const int64_t *>&evalValidIdxView[0],
+                    <int64_t>numEvalValid,
+                    numActiveReps,
+                    stepBP,
+                    1,
                 )
-
-            # update sampled mean and variance via Welford recurrence
-            invSampleCount = 1.0 / <double>(activePos + 1)
-            subIdx = 0
-            validIdx = 0
-            while validIdx < numEvalValid:
-                curVal = rowView[validIdx]
-                if returnSubsampled != 0:
-                    if applyBaselineFloor != 0:
-                        if hasValidTiles == 0:
-                            shiftVal = effBaselineFloor - fallbackBaseline if fallbackBaseline < effBaselineFloor else 0.0
-                        elif smoothBins > 1:
-                            shiftVal = _boxcarMeanAtC(
-                                &scratchView[0], numEvalValid, validIdx,
-                                smoothLeftRadius, smoothRightRadius, invSmoothBins,
-                            )
+            if dlWork == NULL:
+                raise MemoryError("Failed to allocate dead-locus workspace")
+            try:
+                with nogil:
+                    for activePos in range(numActiveReps):
+                        repIdx = <int>activeIdxView[activePos]
+                        if isFloat32:
+                            status = _loadRowF32C(trackF32View, &validMaskU8View[0], repIdx, applyLog2p1, invLogDivisor, &rowView[0])
                         else:
-                            baseVal = _interpTileCenterC(
-                                &smoothTilesView[0],
-                                numTiles,
-                                invTileBins,
-                                <Py_ssize_t>subLocusIdxView[subIdx],
-                            )
-                            shiftVal = effBaselineFloor - baseVal if baseVal < effBaselineFloor else 0.0
-                        smoothedSubView[activePos, subIdx] = <float>(curVal - shiftVal)
-                    else:
-                        smoothedSubView[activePos, subIdx] = <float>curVal
-                welfordDelta = curVal - meanSmSubView[subIdx]
-                meanSmSubView[subIdx] += welfordDelta * invSampleCount
-                empCrossVarSubView[subIdx] += welfordDelta * (curVal - meanSmSubView[subIdx])
-                subIdx += 1
-                validIdx += stride
-
-            _summarizeRowLowerBulkC(
-                &rowView[0], numEvalValid, &scratchView[0],
-                &medianVal, &sLowVal, &tieFracVal,
-            )
-            medsView[activePos] = medianVal
-            sLowView[activePos] = sLowVal
-            tieFracView[activePos] = tieFracVal
-
-            # record single-replicate positive residuals for sparse scale
-            repPosCount = 0
-            subIdx = 0
-            validIdx = 0
-            while validIdx < numEvalValid:
-                curVal = rowView[validIdx]
-                if curVal > medianVal + 1.0e-12:
-                    repPosCount += 1
-                    if posCountSubView[subIdx] == 0:
-                        soloRepSubView[subIdx] = activePos
-                        soloValSubView[subIdx] = curVal - medianVal
-                    posCountSubView[subIdx] += 1
-                subIdx += 1
-                validIdx += stride
-            posFracView[activePos] = <double>repPosCount / <double>numSubLoci
-
-            # compute spatial-block scales from centered rowView
-            if numBlocks > 0:
-                for blockIdx in range(numBlocks):
-                    bStart = (<Py_ssize_t>blockIdx * numEvalValid) // numBlocks
-                    bEnd = (<Py_ssize_t>(blockIdx + 1) * numEvalValid) // numBlocks
-                    bLen = bEnd - bStart
-                    if bLen < 64:
-                        blockSLowView[blockIdx, activePos] = 0.0
-                        blockTieFracView[blockIdx, activePos] = 0.0
-                        blockPosFracView[blockIdx, activePos] = 0.0
-                        continue
-                    _summarizeRowLowerBulkC(
-                        &rowView[bStart], bLen, &scratchView[0],
-                        &bMedianVal, &bSLowVal, &bTieFracVal,
-                    )
-                    blockSLowView[blockIdx, activePos] = bSLowVal
-                    blockTieFracView[blockIdx, activePos] = bTieFracVal
-
-                    bSubStart = blockSubEdgesView[blockIdx]
-                    bSubEnd = blockSubEdgesView[blockIdx + 1]
-                    bSubLen = bSubEnd - bSubStart
-                    if bSubLen > 0:
-                        bPosCount = 0
-                        for subIdx in range(bSubStart, bSubEnd):
-                            if rowView[subIdx * stride] > medianVal + 1.0e-12:
-                                bPosCount += 1
-                        blockPosFracView[blockIdx, activePos] = <double>bPosCount / <double>bSubLen
-                    else:
-                        blockPosFracView[blockIdx, activePos] = 0.0
-
-            # shift centered track by b_0 - b_w for each probe window
-            if numProbes > 0:
-                for probeIdx in range(numProbes):
-                    probeKLow = probeTileLowView[probeIdx]
-                    probeKHigh = probeTileHighView[probeIdx]
-                    probeAlpha = probeTileAlphaView[probeIdx]
-                    probeEffTiles = probeEffTilesView[probeIdx]
-                    if hasValidTiles == 0 or fabs(probeEffTiles - smoothEffTiles) <= 1.0e-12:
-                        if applyBaselineFloor != 0 and hasValidTiles != 0 and smoothBins > 1:
-                            _fillFloorDeficitC(
-                                &smoothTilesView[0], numTiles, invTileBins, &validMaskU8View[0],
-                                evalStart, evalEnd, effBaselineFloor, &scratchView[0],
-                            )
-                        for probePos in range(numProbeSubLoci):
-                            curVal = rowView[<Py_ssize_t>probeValidPosView[probePos]]
-                            probeRowTmpView[probePos] = curVal
-                            if applyBaselineFloor != 0:
-                                if hasValidTiles == 0:
-                                    shiftVal = effBaselineFloor - fallbackBaseline if fallbackBaseline < effBaselineFloor else 0.0
-                                elif smoothBins > 1:
-                                    shiftVal = _boxcarMeanAtC(
-                                        &scratchView[0], numEvalValid, <Py_ssize_t>probeValidPosView[probePos],
-                                        smoothLeftRadius, smoothRightRadius, invSmoothBins,
-                                    )
-                                else:
-                                    baseVal = _interpTileCenterC(
-                                        &smoothTilesView[0],
-                                        numTiles,
-                                        invTileBins,
-                                        <Py_ssize_t>probeLocusIdxView[probePos],
-                                    )
-                                    shiftVal = effBaselineFloor - baseVal if baseVal < effBaselineFloor else 0.0
-                                probeSubView[probeIdx, activePos, probePos] = <float>(curVal - shiftVal)
-                            else:
-                                probeSubView[probeIdx, activePos, probePos] = <float>curVal
-                            welfordDelta = curVal - probeMeanSubView[probeIdx, probePos]
-                            probeMeanSubView[probeIdx, probePos] += welfordDelta * invSampleCount
-                            probeCrossVarSubView[probeIdx, probePos] += (
-                                welfordDelta * (curVal - probeMeanSubView[probeIdx, probePos])
-                            )
-                    else:
-                        # compute probe baseline b_w and delta = b_0 - b_w
-                        _smoothTilesInterpC(
-                            &interpTilesView[0],
-                            &probeSmoothTilesView[0],
-                            &auxSmoothTilesView[0],
-                            numTiles,
-                            probeKLow,
-                            probeKHigh,
-                            probeAlpha,
-                            movMedWork,
+                            status = _loadRowF64C(trackF64View, &validMaskU8View[0], repIdx, applyLog2p1, invLogDivisor, &rowView[0])
+                        if status != 0:
+                            break
+                        for validIdx in range(numEvalValid):
+                            dlUYRowView[validIdx] = 1 if fabs(rowView[<Py_ssize_t>evalValidIdxView[validIdx]]) <= 1.0e-8 else 0
+                        _tileMedianCenterRowC(
+                            &rowView[0], &validMaskU8View[0], numLoci, evalStart, evalEnd, numEvalValid,
+                            tileBins, numTiles, minValidPerTile, smoothTileLow, smoothTileHigh, smoothTileAlpha,
+                            &tileBufView[0], &tileValsView[0], &tileValidView[0],
+                            &interpTilesView[0], &smoothTilesView[0], &auxSmoothTilesView[0],
+                            movMedWork, &scratchView[0],
+                            0, 0.0, NULL, NULL,
                         )
-                        for tileIdx in range(numTiles):
-                            probeDeltaTilesView[tileIdx] = smoothTilesView[tileIdx] - probeSmoothTilesView[tileIdx]
-                        if applyBaselineFloor != 0 and smoothBins > 1:
-                            _fillFloorDeficitC(
-                                &probeSmoothTilesView[0], numTiles, invTileBins, &validMaskU8View[0],
-                                evalStart, evalEnd, effBaselineFloor, &scratchView[0],
-                            )
-                        for probePos in range(numProbeSubLoci):
-                            deltaVal = _interpTileCenterC(
-                                &probeDeltaTilesView[0],
-                                numTiles,
-                                invTileBins,
-                                <Py_ssize_t>probeLocusIdxView[probePos],
-                            )
-                            curVal = rowView[<Py_ssize_t>probeValidPosView[probePos]] + deltaVal
-                            probeRowTmpView[probePos] = curVal
-                            if applyBaselineFloor != 0:
-                                if smoothBins > 1:
-                                    shiftVal = _boxcarMeanAtC(
-                                        &scratchView[0], numEvalValid, <Py_ssize_t>probeValidPosView[probePos],
-                                        smoothLeftRadius, smoothRightRadius, invSmoothBins,
-                                    )
+                        for validIdx in range(numEvalValid):
+                            dlAuxRowView[validIdx] = 1 if fabs(rowView[validIdx]) <= 1.0e-8 else 0
+                        deadLociPass1Row(dlWork, &dlUYRowView[0], &dlAuxRowView[0])
+                    if status == 0:
+                        prepStatus = deadLociPreparePass2(dlWork)
+                        if prepStatus > 0:
+                            for activePos in range(numActiveReps):
+                                repIdx = <int>activeIdxView[activePos]
+                                if isFloat32:
+                                    status = _loadRowF32C(trackF32View, &validMaskU8View[0], repIdx, applyLog2p1, invLogDivisor, &rowView[0])
                                 else:
-                                    baseVal = _interpTileCenterC(
-                                        &probeSmoothTilesView[0],
-                                        numTiles,
-                                        invTileBins,
-                                        <Py_ssize_t>probeLocusIdxView[probePos],
-                                    )
-                                    shiftVal = effBaselineFloor - baseVal if baseVal < effBaselineFloor else 0.0
-                                probeSubView[probeIdx, activePos, probePos] = <float>(curVal - shiftVal)
-                            else:
-                                probeSubView[probeIdx, activePos, probePos] = <float>curVal
-                            welfordDelta = curVal - probeMeanSubView[probeIdx, probePos]
-                            probeMeanSubView[probeIdx, probePos] += welfordDelta * invSampleCount
-                            probeCrossVarSubView[probeIdx, probePos] += (
-                                welfordDelta * (curVal - probeMeanSubView[probeIdx, probePos])
-                            )
+                                    status = _loadRowF64C(trackF64View, &validMaskU8View[0], repIdx, applyLog2p1, invLogDivisor, &rowView[0])
+                                if status != 0:
+                                    break
+                                for validIdx in range(numEvalValid):
+                                    dlUYRowView[validIdx] = 1 if fabs(rowView[<Py_ssize_t>evalValidIdxView[validIdx]]) <= 1.0e-8 else 0
+                                _tileMedianCenterRowC(
+                                    &rowView[0], &validMaskU8View[0], numLoci, evalStart, evalEnd, numEvalValid,
+                                    tileBins, numTiles, minValidPerTile, smoothTileLow, smoothTileHigh, smoothTileAlpha,
+                                    &tileBufView[0], &tileValsView[0], &tileValidView[0],
+                                    &interpTilesView[0], &smoothTilesView[0], &auxSmoothTilesView[0],
+                                    movMedWork, &scratchView[0],
+                                    0, 0.0, NULL, NULL,
+                                )
+                                for validIdx in range(numEvalValid):
+                                    dlAuxRowView[validIdx] = 1 if rowView[validIdx] < -1.0e-8 else 0
+                                deadLociPass2Row(dlWork, activePos, &dlUYRowView[0], &dlAuxRowView[0])
+                            if status == 0:
+                                nDeadLoci = deadLociFinalize(dlWork, &deadLocusEvalValidView[0])
+            finally:
+                deadLociFree(dlWork)
+                dlWork = NULL
+            if status != 0:
+                raise ValueError("`trackMat` contains non-finite values on valid loci")
+            if prepStatus < 0:
+                raise MemoryError("Failed to allocate dead-locus pass-2 work arrays")
 
-                    _summarizeRowLowerBulkC(
-                        &probeRowTmpView[0], numProbeSubLoci, &scratchView[0],
-                        &pMedianVal, &pSLowVal, &pTieFracVal,
-                    )
-                    probeMedsView[probeIdx, activePos] = pMedianVal
-                    probeSLowView[probeIdx, activePos] = pSLowVal
-                    probeTieFracView[probeIdx, activePos] = pTieFracVal
-
-                    pRepPosCount = 0
-                    for probePos in range(numProbeSubLoci):
-                        curVal = probeRowTmpView[probePos]
-                        if curVal > pMedianVal + 1.0e-12:
-                            pRepPosCount += 1
-                            if probePosCountSubView[probeIdx, probePos] == 0:
-                                probeSoloRepSubView[probeIdx, probePos] = activePos
-                                probeSoloValSubView[probeIdx, probePos] = curVal - pMedianVal
-                            probePosCountSubView[probeIdx, probePos] += 1
-                    probePosFracView[probeIdx, activePos] = <double>pRepPosCount / <double>numProbeSubLoci
-
-        if status == 0:
-            invActiveDof = 1.0 / <double>(numActiveReps - 1)
-            for subIdx in range(numSubLoci):
-                crossVarVal = empCrossVarSubView[subIdx] * invActiveDof
-                empCrossVarSubView[subIdx] = crossVarVal if crossVarVal > 0.0 else 0.0
-            if numProbes > 0:
-                for probeIdx in range(numProbes):
-                    for probePos in range(numProbeSubLoci):
-                        crossVarVal = probeCrossVarSubView[probeIdx, probePos] * invActiveDof
-                        probeCrossVarSubView[probeIdx, probePos] = crossVarVal if crossVarVal > 0.0 else 0.0
-
-            for activePos in range(numActiveReps):
-                sSparseView[activePos] = _computeSparseScaleC(
-                    tieFracView[activePos],
-                    posFracView[activePos],
-                    soloTailZ,
-                    soloTailAlpha,
-                    &posCountSubView[0],
-                    &soloRepSubView[0],
-                    &soloValSubView[0],
-                    0,
-                    numSubLoci,
-                    activePos,
-                    32,
-                    &scratchView[0],
+        if nDeadLoci > 0:
+            deadLocusDilU8Vec = np.empty(numEvalValid, dtype=np.uint8)
+            deadLocusDilView = deadLocusDilU8Vec
+            with nogil:
+                dilateBoolMask(
+                    &deadLocusEvalValidView[0],
+                    &deadLocusDilView[0],
+                    <int64_t>numEvalValid,
+                    smoothLeftRadius,
+                    smoothRightRadius,
                 )
+            omitFullPtr = &deadLocusDilView[0]
+            if numProbes > 0:
+                probeOmitU8Vec = np.empty(numProbeSubLoci, dtype=np.uint8)
+                probeOmitView = probeOmitU8Vec
+                with nogil:
+                    for probePos in range(numProbeSubLoci):
+                        probeOmitView[probePos] = deadLocusDilView[<Py_ssize_t>probeValidPosView[probePos]]
+                probeOmitPtr = &probeOmitView[0]
+            effectiveMaskTiling = 1 if (maskDeadLociInTiling != 0 or logDivisor != 1.0) else 0
+            if effectiveMaskTiling != 0:
+                tileMaskU8Vec = np.array(validMaskU8Vec, dtype=np.uint8, copy=True)
+                tileMaskU8View = tileMaskU8Vec
+                with nogil:
+                    validIdx = 0
+                    for locusIdx in range(evalStart, evalEnd):
+                        if validMaskU8View[locusIdx] != 0:
+                            if deadLocusEvalValidView[validIdx] != 0:
+                                tileMaskU8View[locusIdx] = 0
+                            validIdx += 1
+                tileMaskPtr = &tileMaskU8View[0]
+
+        # pass 1: compute replicate medians, scales, and sampled moments
+        with nogil:
+            for activePos in range(numActiveReps):
+                repIdx = <int>activeIdxView[activePos]
+                if isFloat32:
+                    status = _loadRowF32C(trackF32View, &validMaskU8View[0], repIdx, applyLog2p1, invLogDivisor, &rowView[0])
+                else:
+                    status = _loadRowF64C(trackF64View, &validMaskU8View[0], repIdx, applyLog2p1, invLogDivisor, &rowView[0])
+                if status != 0:
+                    break
+
+                fallbackBaseline = 0.0
+                hasValidTiles = _tileMedianCenterRowC(
+                    &rowView[0], &validMaskU8View[0], numLoci, evalStart, evalEnd, numEvalValid,
+                    tileBins, numTiles, minValidPerTile, smoothTileLow, smoothTileHigh, smoothTileAlpha,
+                    &tileBufView[0], &tileValsView[0], &tileValidView[0],
+                    &interpTilesView[0], &smoothTilesView[0], &auxSmoothTilesView[0],
+                    movMedWork, &scratchView[0],
+                    0, 0.0, &fallbackBaseline, tileMaskPtr,
+                )
+
+                if smoothBins > 1:
+                    _uniformFilter1dNearestC(&rowView[0], &scratchView[0], numEvalValid, smoothBins)
+                    for validIdx in range(numEvalValid):
+                        rowView[validIdx] = scratchView[validIdx]
+
+                # check variation across all valid loci
+                if hasVariation == 0:
+                    firstVal = rowView[0]
+                    for validIdx in range(1, numEvalValid):
+                        if fabs(rowView[validIdx] - firstVal) > 1.0e-12:
+                            hasVariation = 1
+                            break
+
+                # store floor differences in scratchView for moving-average shifts
+                if returnSubsampled != 0 and applyBaselineFloor != 0 and hasValidTiles != 0 and smoothBins > 1:
+                    _fillFloorDeficitC(
+                        &smoothTilesView[0], numTiles, invTileBins, &validMaskU8View[0],
+                        evalStart, evalEnd, effBaselineFloor, &scratchView[0],
+                    )
+
+                # update sampled mean and variance via Welford recurrence
+                invSampleCount = 1.0 / <double>(activePos + 1)
+                subIdx = 0
+                validIdx = 0
+                while validIdx < numEvalValid:
+                    curVal = rowView[validIdx]
+                    if returnSubsampled != 0:
+                        if applyBaselineFloor != 0:
+                            if hasValidTiles == 0:
+                                shiftVal = effBaselineFloor - fallbackBaseline if fallbackBaseline < effBaselineFloor else 0.0
+                            elif smoothBins > 1:
+                                shiftVal = _boxcarMeanAtC(
+                                    &scratchView[0], numEvalValid, validIdx,
+                                    smoothLeftRadius, smoothRightRadius, invSmoothBins,
+                                )
+                            else:
+                                baseVal = _interpTileCenterC(
+                                    &smoothTilesView[0],
+                                    numTiles,
+                                    invTileBins,
+                                    <Py_ssize_t>subLocusIdxView[subIdx],
+                                )
+                                shiftVal = effBaselineFloor - baseVal if baseVal < effBaselineFloor else 0.0
+                            smoothedSubView[activePos, subIdx] = <float>(curVal - shiftVal)
+                        else:
+                            smoothedSubView[activePos, subIdx] = <float>curVal
+                    welfordDelta = curVal - meanSmSubView[subIdx]
+                    meanSmSubView[subIdx] += welfordDelta * invSampleCount
+                    empCrossVarSubView[subIdx] += welfordDelta * (curVal - meanSmSubView[subIdx])
+                    subIdx += 1
+                    validIdx += stride
+
+                _summarizeRowLowerBulkC(
+                    &rowView[0], numEvalValid, &scratchView[0],
+                    &medianVal, &sLowVal, &tieFracVal, omitFullPtr,
+                    &tieCountVal, &tieDenomVal,
+                )
+                medsView[activePos] = medianVal
+                sLowView[activePos] = sLowVal
+                tieFracView[activePos] = tieFracVal
+                if returnSparseStats != 0:
+                    tieCountView[activePos] = tieCountVal
+                    tieDenomView[activePos] = tieDenomVal
+
+                # record single-replicate positive residuals for sparse scale
+                repPosCount = 0
+                repDenom = 0
+                subIdx = 0
+                validIdx = 0
+                while validIdx < numEvalValid:
+                    if omitFullPtr == NULL or omitFullPtr[validIdx] == 0:
+                        repDenom += 1
+                        curVal = rowView[validIdx]
+                        if curVal > medianVal + 1.0e-12:
+                            repPosCount += 1
+                            if posCountSubView[subIdx] == 0:
+                                soloRepSubView[subIdx] = activePos
+                                soloValSubView[subIdx] = curVal - medianVal
+                            posCountSubView[subIdx] += 1
+                    subIdx += 1
+                    validIdx += stride
+                posFracView[activePos] = (
+                    <double>repPosCount / <double>repDenom if repDenom > 0 else 0.0
+                )
+                if returnSparseStats != 0:
+                    posCountView[activePos] = repPosCount
+                    posDenomView[activePos] = repDenom
+
+                # compute spatial-block scales from centered rowView
                 if numBlocks > 0:
                     for blockIdx in range(numBlocks):
-                        blockSSparseView[blockIdx, activePos] = _computeSparseScaleC(
-                            blockTieFracView[blockIdx, activePos],
-                            blockPosFracView[blockIdx, activePos],
-                            soloTailZ,
-                            soloTailAlpha,
-                            &posCountSubView[0],
-                            &soloRepSubView[0],
-                            &soloValSubView[0],
-                            blockSubEdgesView[blockIdx],
-                            blockSubEdgesView[blockIdx + 1],
-                            activePos,
-                            16,
-                            &scratchView[0],
+                        bStart = (<Py_ssize_t>blockIdx * numEvalValid) // numBlocks
+                        bEnd = (<Py_ssize_t>(blockIdx + 1) * numEvalValid) // numBlocks
+                        bLen = bEnd - bStart
+                        if bLen < 64:
+                            blockSLowView[blockIdx, activePos] = 0.0
+                            blockTieFracView[blockIdx, activePos] = 0.0
+                            blockPosFracView[blockIdx, activePos] = 0.0
+                            continue
+                        _summarizeRowLowerBulkC(
+                            &rowView[bStart], bLen, &scratchView[0],
+                            &bMedianVal, &bSLowVal, &bTieFracVal,
+                            omitFullPtr + bStart if omitFullPtr != NULL else NULL,
                         )
+                        blockSLowView[blockIdx, activePos] = bSLowVal
+                        blockTieFracView[blockIdx, activePos] = bTieFracVal
+
+                        bSubStart = blockSubEdgesView[blockIdx]
+                        bSubEnd = blockSubEdgesView[blockIdx + 1]
+                        bSubLen = bSubEnd - bSubStart
+                        if bSubLen > 0:
+                            bPosCount = 0
+                            bDenom = 0
+                            for subIdx in range(bSubStart, bSubEnd):
+                                validIdx = subIdx * stride
+                                if omitFullPtr == NULL or omitFullPtr[validIdx] == 0:
+                                    bDenom += 1
+                                    if rowView[validIdx] > medianVal + 1.0e-12:
+                                        bPosCount += 1
+                            blockPosFracView[blockIdx, activePos] = (
+                                <double>bPosCount / <double>bDenom if bDenom > 0 else 0.0
+                            )
+                        else:
+                            blockPosFracView[blockIdx, activePos] = 0.0
+
+                # shift centered track by b_0 - b_w for each probe window
                 if numProbes > 0:
                     for probeIdx in range(numProbes):
-                        probeSSparseView[probeIdx, activePos] = _computeSparseScaleC(
-                            probeTieFracView[probeIdx, activePos],
-                            probePosFracView[probeIdx, activePos],
-                            soloTailZ,
-                            soloTailAlpha,
-                            &probePosCountSubView[probeIdx, 0],
-                            &probeSoloRepSubView[probeIdx, 0],
-                            &probeSoloValSubView[probeIdx, 0],
-                            0,
-                            numProbeSubLoci,
-                            activePos,
-                            32,
-                            &scratchView[0],
+                        probeKLow = probeTileLowView[probeIdx]
+                        probeKHigh = probeTileHighView[probeIdx]
+                        probeAlpha = probeTileAlphaView[probeIdx]
+                        probeEffTiles = probeEffTilesView[probeIdx]
+                        if hasValidTiles == 0 or fabs(probeEffTiles - smoothEffTiles) <= 1.0e-12:
+                            if applyBaselineFloor != 0 and hasValidTiles != 0 and smoothBins > 1:
+                                _fillFloorDeficitC(
+                                    &smoothTilesView[0], numTiles, invTileBins, &validMaskU8View[0],
+                                    evalStart, evalEnd, effBaselineFloor, &scratchView[0],
+                                )
+                            for probePos in range(numProbeSubLoci):
+                                curVal = rowView[<Py_ssize_t>probeValidPosView[probePos]]
+                                probeRowTmpView[probePos] = curVal
+                                if applyBaselineFloor != 0:
+                                    if hasValidTiles == 0:
+                                        shiftVal = effBaselineFloor - fallbackBaseline if fallbackBaseline < effBaselineFloor else 0.0
+                                    elif smoothBins > 1:
+                                        shiftVal = _boxcarMeanAtC(
+                                            &scratchView[0], numEvalValid, <Py_ssize_t>probeValidPosView[probePos],
+                                            smoothLeftRadius, smoothRightRadius, invSmoothBins,
+                                        )
+                                    else:
+                                        baseVal = _interpTileCenterC(
+                                            &smoothTilesView[0],
+                                            numTiles,
+                                            invTileBins,
+                                            <Py_ssize_t>probeLocusIdxView[probePos],
+                                        )
+                                        shiftVal = effBaselineFloor - baseVal if baseVal < effBaselineFloor else 0.0
+                                    probeSubView[probeIdx, activePos, probePos] = <float>(curVal - shiftVal)
+                                else:
+                                    probeSubView[probeIdx, activePos, probePos] = <float>curVal
+                                welfordDelta = curVal - probeMeanSubView[probeIdx, probePos]
+                                probeMeanSubView[probeIdx, probePos] += welfordDelta * invSampleCount
+                                probeCrossVarSubView[probeIdx, probePos] += (
+                                    welfordDelta * (curVal - probeMeanSubView[probeIdx, probePos])
+                                )
+                        else:
+                            # compute probe baseline b_w and delta = b_0 - b_w
+                            _smoothTilesInterpC(
+                                &interpTilesView[0],
+                                &probeSmoothTilesView[0],
+                                &auxSmoothTilesView[0],
+                                numTiles,
+                                probeKLow,
+                                probeKHigh,
+                                probeAlpha,
+                                movMedWork,
+                            )
+                            for tileIdx in range(numTiles):
+                                probeDeltaTilesView[tileIdx] = smoothTilesView[tileIdx] - probeSmoothTilesView[tileIdx]
+                            if applyBaselineFloor != 0 and smoothBins > 1:
+                                _fillFloorDeficitC(
+                                    &probeSmoothTilesView[0], numTiles, invTileBins, &validMaskU8View[0],
+                                    evalStart, evalEnd, effBaselineFloor, &scratchView[0],
+                                )
+                            for probePos in range(numProbeSubLoci):
+                                deltaVal = _interpTileCenterC(
+                                    &probeDeltaTilesView[0],
+                                    numTiles,
+                                    invTileBins,
+                                    <Py_ssize_t>probeLocusIdxView[probePos],
+                                )
+                                curVal = rowView[<Py_ssize_t>probeValidPosView[probePos]] + deltaVal
+                                probeRowTmpView[probePos] = curVal
+                                if applyBaselineFloor != 0:
+                                    if smoothBins > 1:
+                                        shiftVal = _boxcarMeanAtC(
+                                            &scratchView[0], numEvalValid, <Py_ssize_t>probeValidPosView[probePos],
+                                            smoothLeftRadius, smoothRightRadius, invSmoothBins,
+                                        )
+                                    else:
+                                        baseVal = _interpTileCenterC(
+                                            &probeSmoothTilesView[0],
+                                            numTiles,
+                                            invTileBins,
+                                            <Py_ssize_t>probeLocusIdxView[probePos],
+                                        )
+                                        shiftVal = effBaselineFloor - baseVal if baseVal < effBaselineFloor else 0.0
+                                    probeSubView[probeIdx, activePos, probePos] = <float>(curVal - shiftVal)
+                                else:
+                                    probeSubView[probeIdx, activePos, probePos] = <float>curVal
+                                welfordDelta = curVal - probeMeanSubView[probeIdx, probePos]
+                                probeMeanSubView[probeIdx, probePos] += welfordDelta * invSampleCount
+                                probeCrossVarSubView[probeIdx, probePos] += (
+                                    welfordDelta * (curVal - probeMeanSubView[probeIdx, probePos])
+                                )
+
+                        _summarizeRowLowerBulkC(
+                            &probeRowTmpView[0], numProbeSubLoci, &scratchView[0],
+                            &pMedianVal, &pSLowVal, &pTieFracVal, probeOmitPtr,
+                        )
+                        probeMedsView[probeIdx, activePos] = pMedianVal
+                        probeSLowView[probeIdx, activePos] = pSLowVal
+                        probeTieFracView[probeIdx, activePos] = pTieFracVal
+
+                        pRepPosCount = 0
+                        pDenom = 0
+                        for probePos in range(numProbeSubLoci):
+                            if probeOmitPtr == NULL or probeOmitPtr[probePos] == 0:
+                                pDenom += 1
+                                curVal = probeRowTmpView[probePos]
+                                if curVal > pMedianVal + 1.0e-12:
+                                    pRepPosCount += 1
+                                    if probePosCountSubView[probeIdx, probePos] == 0:
+                                        probeSoloRepSubView[probeIdx, probePos] = activePos
+                                        probeSoloValSubView[probeIdx, probePos] = curVal - pMedianVal
+                                    probePosCountSubView[probeIdx, probePos] += 1
+                        probePosFracView[probeIdx, activePos] = (
+                            <double>pRepPosCount / <double>pDenom if pDenom > 0 else 0.0
                         )
 
-    movMedianFree(movMedWork)
+            if status == 0:
+                invActiveDof = 1.0 / <double>(numActiveReps - 1)
+                for subIdx in range(numSubLoci):
+                    crossVarVal = empCrossVarSubView[subIdx] * invActiveDof
+                    empCrossVarSubView[subIdx] = crossVarVal if crossVarVal > 0.0 else 0.0
+                if numProbes > 0:
+                    for probeIdx in range(numProbes):
+                        for probePos in range(numProbeSubLoci):
+                            crossVarVal = probeCrossVarSubView[probeIdx, probePos] * invActiveDof
+                            probeCrossVarSubView[probeIdx, probePos] = crossVarVal if crossVarVal > 0.0 else 0.0
+
+                for activePos in range(numActiveReps):
+                    sSparseView[activePos] = _computeSparseScaleC(
+                        tieFracView[activePos],
+                        posFracView[activePos],
+                        soloTailZ,
+                        soloTailAlpha,
+                        &posCountSubView[0],
+                        &soloRepSubView[0],
+                        &soloValSubView[0],
+                        0,
+                        numSubLoci,
+                        activePos,
+                        32,
+                        &scratchView[0],
+                    )
+                    if numBlocks > 0:
+                        for blockIdx in range(numBlocks):
+                            blockSSparseView[blockIdx, activePos] = _computeSparseScaleC(
+                                blockTieFracView[blockIdx, activePos],
+                                blockPosFracView[blockIdx, activePos],
+                                soloTailZ,
+                                soloTailAlpha,
+                                &posCountSubView[0],
+                                &soloRepSubView[0],
+                                &soloValSubView[0],
+                                blockSubEdgesView[blockIdx],
+                                blockSubEdgesView[blockIdx + 1],
+                                activePos,
+                                16,
+                                &scratchView[0],
+                            )
+                    if numProbes > 0:
+                        for probeIdx in range(numProbes):
+                            probeSSparseView[probeIdx, activePos] = _computeSparseScaleC(
+                                probeTieFracView[probeIdx, activePos],
+                                probePosFracView[probeIdx, activePos],
+                                soloTailZ,
+                                soloTailAlpha,
+                                &probePosCountSubView[probeIdx, 0],
+                                &probeSoloRepSubView[probeIdx, 0],
+                                &probeSoloValSubView[probeIdx, 0],
+                                0,
+                                numProbeSubLoci,
+                                activePos,
+                                32,
+                                &scratchView[0],
+                            )
+    finally:
+        movMedianFree(movMedWork)
     if status != 0:
         raise ValueError("`trackMat` contains non-finite values on valid loci")
 
@@ -1519,7 +1785,42 @@ def summarizeDawidSkeneNullC(
         "sLowVec": sLowVec,
         "sSparseVec": sSparseVec,
         "tieFracVec": tieFracVec,
+        "deadLocusDilatedEvalValidMask": (
+            np.asarray(deadLocusDilU8Vec, dtype=bool) if deadLocusDilU8Vec is not None else None
+        ),
     }
+    cdef long long[::1] soloCountsView = None
+    cdef double[::1] repSoloView = None
+    if returnSparseStats != 0:
+        # collect single-replicate positive residuals for block pooling
+        soloCountsVec = np.zeros(numActiveReps, dtype=np.int64)
+        soloCountsView = soloCountsVec
+        with nogil:
+            for subIdx in range(numSubLoci):
+                if posCountSubView[subIdx] == 1:
+                    repPos = soloRepSubView[subIdx]
+                    if 0 <= repPos < numActiveReps:
+                        soloCountsView[repPos] += 1
+        soloValsList = []
+        for activePos in range(numActiveReps):
+            repSoloCount = soloCountsView[activePos]
+            if repSoloCount > 0:
+                repSoloVec = np.empty(repSoloCount, dtype=np.float64)
+                repSoloView = repSoloVec
+                with nogil:
+                    writeIdx = 0
+                    for subIdx in range(numSubLoci):
+                        if posCountSubView[subIdx] == 1 and soloRepSubView[subIdx] == activePos:
+                            repSoloView[writeIdx] = soloValSubView[subIdx]
+                            writeIdx += 1
+                soloValsList.append(repSoloVec)
+            else:
+                soloValsList.append(np.empty(0, dtype=np.float64))
+        outDict["tieCountVec"] = tieCountVec
+        outDict["tieDenomVec"] = tieDenomVec
+        outDict["posCountVec"] = posCountVec
+        outDict["posDenomVec"] = posDenomVec
+        outDict["soloValsByRep"] = tuple(soloValsList)
     if returnSubsampled != 0:
         outDict["smoothedSubMat"] = smoothedSubMat
     if numBlocks > 0:

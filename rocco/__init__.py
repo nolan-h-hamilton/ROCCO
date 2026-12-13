@@ -2,6 +2,8 @@ import importlib as _importlib
 
 from ._version import __version__
 from .config import (
+    SingleCellConfig,
+    SingleCellFitConfig,
     applyConfigOverrides,
     loadConfig,
     resolveConfig,
@@ -55,10 +57,13 @@ _SUBMODULES = {
     "readtracks",
     "rocco",
     "scores",
+    "singlecell",
 }
 
 __all__ = [
     "DEFAULT_EFFECTIVE_GENOME_SIZES",
+    "SingleCellConfig",
+    "SingleCellFitConfig",
     "__version__",
     "applyConfigOverrides",
     "buildNormalization",

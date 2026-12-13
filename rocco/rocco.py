@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 import logging
 import math
 import os
@@ -66,6 +67,7 @@ from rocco.constants import (
 )
 from rocco.dp import resolveDpGamma, solve_chrom_exact
 from rocco.inference import (
+    _LogDivisorAccumulator,
     _resolveBaselineWindowDetails,
     aggregateBlockPrior,
     computeAutoBaselineFloor,
@@ -86,6 +88,7 @@ from rocco.readtracks import (
     sampleCalibrationBlocks,
 )
 import rocco.scores as posthoc_scores
+from rocco.singlecell import executeSingleCellFits
 
 
 logger = logging.getLogger(__name__)
@@ -626,6 +629,8 @@ def _build_chrom_cache(
     config: RoccoConfig,
     *,
     prefixSpoolDir: str | None = None,
+    reader: Any | None = None,
+    precomputedTotals: Any | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     genomeCfg = config.genomeParams
     inputCfg = config.inputParams
@@ -635,13 +640,22 @@ def _build_chrom_cache(
     chrom_cache: dict[str, dict[str, Any]] = {}
     lowMemory = bool(countingCfg.lowMemory)
     retainGlsForPeaks = peakCfg.peakMode is not None
+    activeSampleIDs = tuple(sample.name for sample in inputCfg.samples) + tuple(
+        sample.name for sample in inputCfg.uniqueControlSamples
+    )
+    readerCtx = (
+        nullcontext(reader)
+        if reader is not None
+        else openCcountsReader(config, chromSizes=genomeCfg.chromSizes)
+    )
 
-    with openCcountsReader(config, chromSizes=genomeCfg.chromSizes) as reader:
+    with readerCtx as activeReader:
         normalization, normMeta = buildNormalization(
-            reader,
+            activeReader,
             config,
             genomeCfg.chromSizes,
             genomeCfg.blacklistRanges,
+            precomputedTotals=precomputedTotals,
         )
         logger.info("Normalization: %s", _formatNormSummary(normMeta))
         logger.debug("Normalization metadata: %s", normMeta)
@@ -651,7 +665,7 @@ def _build_chrom_cache(
 
         # estimate length scale ahead of the track loop so count tracks run Dawid-Skene inline
         lengthScaleMeta = estimateLengthScale(
-            reader,
+            activeReader,
             config,
             genomeCfg.chromSizes,
             genomeCfg.blacklistRanges,
@@ -660,7 +674,7 @@ def _build_chrom_cache(
         windowDetails = _resolveBaselineWindowDetails(
             float(lengthScaleMeta["scaleBP"]),
             peakCfg.scaleMultiplier,
-            stepBP=int(reader.grid.binSizeBP),
+            stepBP=int(activeReader.grid.binSizeBP),
         )
         baselineWindowBP = int(windowDetails["windowBP"])
         lengthScaleMeta = {
@@ -679,7 +693,7 @@ def _build_chrom_cache(
                 baselineWindowBP,
                 lengthScaleMeta=lengthScaleMeta,
                 scaleMultiplier=peakCfg.scaleMultiplier,
-                stepBP=int(reader.grid.binSizeBP),
+                stepBP=int(activeReader.grid.binSizeBP),
             )
             if (config.outputParams.writeSensitivity and not bypassBudgetCalibration)
             else None
@@ -688,7 +702,7 @@ def _build_chrom_cache(
         # floor control-free local baselines post-GLS to prevent closed-chromatin desert bump leakage
         def _iterCalibrationBlocks():
             return sampleCalibrationBlocks(
-                reader,
+                activeReader,
                 normalization,
                 config,
                 baselineWindowBP,
@@ -699,6 +713,15 @@ def _build_chrom_cache(
                 lowMemory=lowMemory,
             )
 
+        logDivAcc = (
+            _LogDivisorAccumulator()
+            if (
+                len(inputCfg.samples) >= 3
+                and not bypassBudgetCalibration
+                and not inputCfg.hasControls
+            )
+            else None
+        )
         baselineFloor, baselineFloorSource, cachedBlocks, nSampledBlocks = (
             computeAutoBaselineFloor(
                 hasControls=inputCfg.hasControls,
@@ -708,15 +731,14 @@ def _build_chrom_cache(
                     _iterCalibrationBlocks if len(inputCfg.samples) >= 3 else None
                 ),
                 cacheBlocks=(not lowMemory) and (not bypassBudgetCalibration),
+                onBlock=logDivAcc.update if logDivAcc is not None else None,
             )
         )
 
         blockSummaries: list[dict[str, Any]] = []
+        chromLogDivisor: float | None = None
         if len(inputCfg.samples) >= 3 and not bypassBudgetCalibration:
-            def _summarizeCalBlock(
-                calBlock: Mapping[str, Any],
-                floorVal: float | None,
-            ) -> dict[str, Any]:
+            def _summarizeCalBlock(calBlock: Mapping[str, Any]) -> dict[str, Any]:
                 blockControlsApplied = bool(calBlock.get("controlsApplied", False))
                 return summarizeCalibrationBlock(
                     calBlock["normMatrix"],
@@ -729,7 +751,7 @@ def _build_chrom_cache(
                     priorDf=peakCfg.scorePriorDF,
                     minEffect=peakCfg.scoreMinEffect,
                     applyLog2p1=not blockControlsApplied,
-                    baselineFloor=None if blockControlsApplied else floorVal,
+                    baselineFloor=None if blockControlsApplied else baselineFloor,
                     scoreMode=peakCfg.scoreMode,
                     sampleMultipliers=(
                         None
@@ -737,22 +759,32 @@ def _build_chrom_cache(
                         else calBlock.get("sampleMultipliers")
                     ),
                     useShotNoise=peakCfg.scoreShotNoise,
+                    logDivisor=None if blockControlsApplied else chromLogDivisor,
                 )
 
-            if cachedBlocks:
-                for blkIdx in range(len(cachedBlocks)):
-                    calBlock = cachedBlocks[blkIdx]
-                    cachedBlocks[blkIdx] = None
-                    blockSummaries.append(
-                        _summarizeCalBlock(calBlock, baselineFloor)
-                    )
-                cachedBlocks.clear()
-            elif (
-                baselineFloorSource in ("disabled_controls", "rpgc_scale_factor")
+            needBlocks = (
+                bool(cachedBlocks)
+                or baselineFloorSource in ("disabled_controls", "rpgc_scale_factor")
                 or (lowMemory and nSampledBlocks > 0)
-            ):
-                for calBlock in _iterCalibrationBlocks():
-                    blockSummaries.append(_summarizeCalBlock(calBlock, baselineFloor))
+            )
+            if needBlocks:
+                if not cachedBlocks and not lowMemory and not inputCfg.hasControls:
+                    cachedBlocks = list(_iterCalibrationBlocks())
+                if logDivAcc is not None:
+                    if logDivAcc.numBlocks == 0:
+                        for calBlock in (cachedBlocks or _iterCalibrationBlocks()):
+                            logDivAcc.update(calBlock)
+                    if logDivAcc.numBlocks > 0:
+                        chromLogDivisor = logDivAcc.resolve()
+                if cachedBlocks:
+                    for blkIdx in range(len(cachedBlocks)):
+                        calBlock = cachedBlocks[blkIdx]
+                        cachedBlocks[blkIdx] = None
+                        blockSummaries.append(_summarizeCalBlock(calBlock))
+                    cachedBlocks.clear()
+                else:
+                    for calBlock in _iterCalibrationBlocks():
+                        blockSummaries.append(_summarizeCalBlock(calBlock))
 
         if baselineFloor is not None:
             logger.info(
@@ -771,16 +803,18 @@ def _build_chrom_cache(
                 "blockDispersion": 0.0,
                 "sharedBackgroundIcc": None,
                 "sharedBackgroundSdMedian": 0.0,
+                "logDivisor": 1.0,
                 "baselineWindowBP": None,
             }
         else:
             blockPrior = aggregateBlockPrior(blockSummaries)
         if blockPrior["valid"]:
             logger.info(
-                "Genome-wide 4w block prior (w=%d bp, %d/%d valid blocks): blockDisp=%.4f, rhoBg=%.4f, gwNullSds=%s",
+                "Genome-wide 4w block prior (w=%d bp, %d/%d valid blocks, logDiv=%.3g): blockDisp=%.4f, rhoBg=%.4f, gwNullSds=%s",
                 baselineWindowBP,
                 int(blockPrior["numValidBlocks"]),
                 int(blockPrior["numBlocks"]),
+                float(blockPrior.get("logDivisor", 1.0)),
                 float(blockPrior["blockDispersion"]),
                 float(blockPrior["sharedBackgroundIcc"]),
                 [round(x, 4) for x in blockPrior["gwNullSds"]],
@@ -799,7 +833,7 @@ def _build_chrom_cache(
         for chromIndex, chrom in enumerate(genomeCfg.chromosomes):
             logger.debug("Reading chromosome track: %s", chrom)
             track = readChromosomeTrack(
-                reader,
+                activeReader,
                 normalization,
                 chrom,
                 genomeCfg.chromSizes,
@@ -807,6 +841,7 @@ def _build_chrom_cache(
                 scaleFactor=readScaleFactor,
                 lowMemory=lowMemory,
                 retainRawCounts=False,
+                sampleIDs=activeSampleIDs,
             )
             if track is None:
                 logger.warning("Skipping chromosome %s: no data found", chrom)
@@ -901,6 +936,8 @@ def _build_chrom_cache(
                         _DEFAULT_PROBE_MAX_SUBSAMPLE, budgetMaxSubsample
                     ),
                     baselineFloor=chromBaselineFloor,
+                    deadLocusMask=scoreDetails["deadLocusMask"],
+                    logDivisor=None if controlsApplied else chromLogDivisor,
                 )
                 budgetSummaries[chrom] = chromSumm
                 if (
@@ -1993,11 +2030,12 @@ def _write_sensitivity_tsv(
     firstEntry = chrom_cache[chromKeys[0]]
     sensitivityPlan = firstEntry.get("sensitivityPlan")
     probeBudgetsByWindow = firstEntry.get("probeBudgetsByWindow") or {}
+    fallbackWindowBP = int(round(_FALLBACK_LENGTH_SCALE_BP * float(peakCfg.scaleMultiplier)))
     if skipInvariantAxes:
-        chosenWindowBP = int(chrom_budgets[chromKeys[0]].get("baselineWindowBP", 30_000))
+        chosenWindowBP = int(chrom_budgets[chromKeys[0]].get("baselineWindowBP", fallbackWindowBP))
     else:
         if sensitivityPlan is None:
-            chosenBP = int(chrom_budgets[chromKeys[0]].get("baselineWindowBP", 30_000))
+            chosenBP = int(chrom_budgets[chromKeys[0]].get("baselineWindowBP", fallbackWindowBP))
             sensitivityPlan = resolveSensitivityWindowsBP(
                 chosenBP,
                 lengthScaleMeta=firstEntry.get("lengthScale"),
@@ -2378,12 +2416,12 @@ def _write_sensitivity_tsv(
     return sensitivityPath
 
 
-def run_rocco(
-    config: RoccoConfig | str | Path | Mapping[str, Any],
-    overrides: Sequence[str] | None = None,
+def _run_single_rocco(
+    resolvedConfig: RoccoConfig,
+    *,
+    reader: Any | None = None,
+    precomputedTotals: Any | None = None,
 ) -> dict[str, Any]:
-    """Execute the full ROCCO consensus peak calling pipeline from a YAML config."""
-    resolvedConfig = resolveConfig(config, overrides=overrides)
     run_id = str(int(uuid.uuid4().hex[:5], base=16))
     chromList = list(resolvedConfig.genomeParams.chromosomes)
     chromLabel = (
@@ -2424,6 +2462,8 @@ def run_rocco(
         chrom_cache, normMeta = _build_chrom_cache(
             resolvedConfig,
             prefixSpoolDir=runTempDir,
+            reader=reader,
+            precomputedTotals=precomputedTotals,
         )
         chrom_budgets, resolutionMeta = _resolve_budgets(chrom_cache, resolvedConfig)
         tmp_chrom_bed_files = _solve_cached_chromosomes(
@@ -2477,6 +2517,17 @@ def run_rocco(
         "lengthScale": lengthScaleMeta,
         "blockPrior": blockPriorMeta,
     }
+
+
+def run_rocco(
+    config: RoccoConfig | str | Path | Mapping[str, Any],
+    overrides: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Run consensus peak calling from a YAML configuration across one or more fits."""
+    resolvedConfig = resolveConfig(config, overrides=overrides)
+    if resolvedConfig.scParams.hasMultiFits:
+        return executeSingleCellFits(resolvedConfig, _run_single_rocco)
+    return _run_single_rocco(resolvedConfig)
 
 
 class _CLIArgumentParser(argparse.ArgumentParser):

@@ -1,6 +1,8 @@
 import gzip
 import importlib
 import itertools
+import json
+import logging
 import math
 import os
 import sys
@@ -270,7 +272,7 @@ def test_score_loci_wls_log_scales_input():
     assert details["input_scale"] == "log2p1"
     assert details["centeringMethod"] == "rollingMedian"
     assert np.allclose(details["mean"], np.array([-1.0, 0.0, 2.0]))
-    assert details["centeringWindowBP"] == 30_000
+    assert details["centeringWindowBP"] == 24_000
     assert details["centeringWindowBins"] == 3
     expectedZ = details["mean"] / np.sqrt(
         details["standard_error"] ** 2 + details["bgSharedVar"]
@@ -423,8 +425,8 @@ def test_rolling_median_baseline_exact_parity_and_ties(n_loci, interval_bp):
             expectedMasked[rowIdx, n_loci - half :] = rowMeds[-1]
     assert np.allclose(maskedBaseline, expectedMasked, rtol=0.0, atol=1.0e-13)
 
-    assert ROCCO_INFERENCE._resolve_centering_window_bins(30000, 50) == 601
-    assert ROCCO_INFERENCE._resolve_centering_window_bins(20000, 100) == 301
+    assert ROCCO_INFERENCE._resolve_centering_window_bins(30000, 50) == 481
+    assert ROCCO_INFERENCE._resolve_centering_window_bins(20000, 100) == 241
     assert (
         ROCCO_INFERENCE._resolve_centering_window_bins(
             30000, 50, baseline_window_bp=500_000
@@ -3811,7 +3813,7 @@ def test_minority_unmappable_zero_atom_preserves_gls_null_scale_and_eb_shift():
 
 
 @pytest.mark.correctness
-def test_adaptive_flat_zero_run_filter_sparse_immunity_and_large_desert_recovery():
+def test_adaptive_flat_zero_run_filter_sparse_immunity_and_large_dead_locus_recovery():
     rng = np.random.default_rng(20261235)
     stepBP = 100
 
@@ -4147,4 +4149,1151 @@ def test_cOrderStats_moving_median_modes_masks_and_gls_strata_parity():
             assert np.allclose(innerVec, refInner, rtol=1.0e-12, atol=1.0e-12)
             assert np.array_equal(stSubVec, refSt)
             assert np.allclose(centersVec, refCenters, rtol=1.0e-12, atol=1.0e-12)
+
+
+@pytest.mark.correctness
+def test_causal_dead_locus_detector_sparse_wide_fragments_and_narrow_runs():
+    from rocco import _gls
+
+    rng = np.random.default_rng(20261213)
+
+    # verify 0% false dead-locus masking on clean sparse broad-domain tracks
+    for m in (4, 8, 16):
+        n = 24_000
+        rawMat = rng.poisson(0.005, size=(m, n)).astype(np.float64)
+        for start in range(0, n - 40, 100):
+            rawMat[:, start : start + 35] += rng.poisson(2.5, size=(m, 35))
+        yMat = np.log2(rawMat + 1.0)
+        baseMat = np.zeros_like(yMat)
+        deadMask = _gls.detectDeadLociC(yMat - baseMat, baselinesMat=baseMat, stepBP=50)
+        assert not np.any(deadMask)
+
+    # verify 0% false masking on zero-background tracks with 50-bin peaks
+    for m in (2, 4):
+        n = 24_000
+        rawZero = np.zeros((m, n), dtype=np.float64)
+        for start in range(500, n - 50, 1000):
+            rawZero[:, start : start + 50] = 3.0 + rng.exponential(1.0, size=(m, 50))
+        _, detZero = score_loci_wls(rawZero, interval_bp=50, return_details=True)
+        assert not np.any(detZero["deadLocusMask"])
+
+    # verify wide fragments stay clean without dead runs and recover 15 kb dead loci
+    for fragWidth in (3, 6):
+        n = 32_000
+        m = 4
+        rawWide = np.zeros((m, n), dtype=np.float64)
+        for r in range(m):
+            starts = rng.poisson(0.10, size=n)
+            cs = np.cumsum(np.concatenate([[0], starts]))
+            rawWide[r] = cs[1:] - np.concatenate(
+                [np.zeros(fragWidth - 1, dtype=cs.dtype), cs[:-fragWidth]]
+            )
+        yWide = np.log2(rawWide + 1.0)
+        baseWide = np.zeros_like(yWide)
+        deadClean = _gls.detectDeadLociC(yWide - baseWide, baselinesMat=baseWide, stepBP=50)
+        assert not np.any(deadClean)
+
+        rawWideDead = rawWide.copy()
+        truthDead = np.zeros(n, dtype=bool)
+        for k in range(25):
+            st = (k + 1) * (n // 26) - 150
+            en = min(n, st + 300)
+            truthDead[st:en] = True
+            rawWideDead[:, st:en] = 0.0
+        yWideDead = np.log2(rawWideDead + 1.0)
+        deadWide = _gls.detectDeadLociC(yWideDead - baseWide, baselinesMat=baseWide, stepBP=50)
+        assert float(np.mean(deadWide[truthDead])) >= 0.99
+        assert float(np.mean(deadWide[~truthDead])) < 0.01
+
+    # verify narrow 5 kb dead runs recover unbiased variance when z < 0 inside run
+    nNar = 32_000
+    rawNarClean = rng.poisson(2.2, size=(6, nNar)).astype(np.float64)
+    rawNarDead = rawNarClean.copy()
+    truthNar = np.zeros(nNar, dtype=bool)
+    for st in range(3000, nNar - 3000, 3500):
+        truthNar[st : st + 100] = True
+        rawNarDead[:, st : st + 100] = 0.0
+    _, detNarClean = score_loci_wls(
+        rawNarClean, interval_bp=50, baseline_window_bp=25_000, return_details=True
+    )
+    _, detNarDead = score_loci_wls(
+        rawNarDead, interval_bp=50, baseline_window_bp=25_000, return_details=True
+    )
+    assert float(np.mean(detNarDead["deadLocusMask"][truthNar])) == 1.0
+    assert float(np.mean(detNarDead["deadLocusMask"][~truthNar])) == 0.0
+    sdNarClean = float(np.median(detNarClean["bgReplicateVarVec"])) ** 0.5
+    sdNarDead = float(np.median(detNarDead["bgReplicateVarVec"])) ** 0.5
+    assert abs(sdNarDead - sdNarClean) / sdNarClean < 0.05
+    assert detNarDead["bgSharedVar"] < 0.03
+
+    # verify correlated domain tracks stay clean at coarse bin widths
+    for stepBP in (100, 250):
+        nDom = 24_000
+        stateVec = np.zeros(nDom, dtype=bool)
+        for t in range(1, nDom):
+            stateVec[t] = (rng.random() < 0.90) if stateVec[t - 1] else (rng.random() < 0.10)
+        rawDom = np.zeros((5, nDom), dtype=np.float64)
+        rawDom[:, stateVec] = rng.poisson(3.0, size=(5, int(np.count_nonzero(stateVec))))
+        rawDom[:, ~stateVec] = rng.poisson(0.05, size=(5, int(np.count_nonzero(~stateVec))))
+        _, detDom = score_loci_wls(rawDom, interval_bp=stepBP, return_details=True)
+        assert float(np.mean(detDom["deadLocusMask"])) < 0.01
+
+    # verify continuity across lambda = ln 2 with 45% dead loci
+    nCont = 24_000
+    truthCont = np.zeros(nCont, dtype=bool)
+    for k in range(9):
+        truthCont[k * 2500 + 400 : k * 2500 + 1600] = True
+    bgSdList = []
+    for lam in (0.65, 0.69, 0.70, 0.75):
+        rawCont = rng.poisson(lam, size=(6, nCont)).astype(np.float64)
+        rawCont[:, truthCont] = 0.0
+        _, detCont = score_loci_wls(rawCont, interval_bp=50, return_details=True)
+        assert float(np.mean(detCont["deadLocusMask"][truthCont])) >= 0.99
+        assert float(np.mean(detCont["deadLocusMask"][~truthCont])) < 0.005
+        bgSdList.append(float(np.median(detCont["bgReplicateVarVec"])) ** 0.5)
+    assert abs(bgSdList[2] - bgSdList[1]) / bgSdList[1] < 0.12
+
+    # verify paired signed ratios stay clean on sparse tracks and mark true dead loci
+    nPair = 24_000
+    tMat = rng.poisson(0.15, size=(5, nPair)).astype(np.float64)
+    cMat = rng.poisson(0.15, size=(5, nPair)).astype(np.float64)
+    for st in range(400, nPair - 400, 900):
+        tMat[:, st : st + 20] += rng.poisson(4.0, size=(5, 20))
+    ratioClean = np.log2((tMat + 1.0) / (cMat + 1.0))
+    _, detPairClean = score_loci_wls(
+        ratioClean, interval_bp=50, applyLog2p1=False, return_details=True
+    )
+    assert float(np.mean(detPairClean["deadLocusMask"])) < 0.005
+    tDead = tMat.copy()
+    cDead = cMat.copy()
+    truthPair = np.zeros(nPair, dtype=bool)
+    for st in range(2400, nPair - 2400, 4800):
+        truthPair[st : st + 1000] = True
+        tDead[:, st : st + 1000] = 0.0
+        cDead[:, st : st + 1000] = 0.0
+    ratioDead = np.log2((tDead + 1.0) / (cDead + 1.0))
+    _, detPairDead = score_loci_wls(
+        ratioDead, interval_bp=50, applyLog2p1=False, return_details=True
+    )
+    assert float(np.mean(detPairDead["deadLocusMask"][truthPair])) >= 0.99
+    assert float(np.mean(detPairDead["deadLocusMask"][~truthPair])) < 0.01
+
+    # verify dead replicates do not alter dead-locus mask
+    rawActive = rng.poisson(1.2, size=(3, 24_000)).astype(np.float64)
+    rawActive[:, 4000:4400] = 0.0
+    rawActive[:, 14000:14500] = 0.0
+    rawWithDead = np.vstack([rawActive, np.zeros((1, 24_000), dtype=np.float64)])
+    _, detActive = score_loci_wls(rawActive, interval_bp=50, return_details=True)
+    _, detWithDead = score_loci_wls(rawWithDead, interval_bp=50, return_details=True)
+    assert bool(detWithDead["dead_replicates"][3])
+    assert np.array_equal(detActive["deadLocusMask"], detWithDead["deadLocusMask"])
+
+
+@pytest.mark.correctness
+def test_dead_locus_budget_streaming_parity_and_sparse_smoothed_invariance():
+    from rocco import _budget
+
+    rng = np.random.default_rng(20261214)
+
+    # verify two-pass row-wise _budget dead-locus mask matches 2D GLS mask with valid gaps
+    n = 30_000
+    rawGap = rng.poisson(0.8, size=(5, n)).astype(np.float64)
+    rawGap[:, 4000:4500] = 0.0
+    rawGap[:, 14000:14800] = 0.0
+    validMask = np.ones(n, dtype=bool)
+    validMask[9000:9100] = False
+    _, detGap = score_loci_wls(
+        rawGap, interval_bp=50, valid_mask=validMask, baseline_window_bp=25_000, return_details=True
+    )
+    nullStream = _budget.summarizeDawidSkeneNullC(
+        rawGap,
+        validMask,
+        np.arange(5, dtype=np.int64),
+        50,
+        50.0,
+        1,
+        25_000,
+        2.326347874,
+        0.01,
+        maxSubsample=100_000,
+        nSpatialBlocks=0,
+        returnSubsampled=0,
+        deadLocusMaskVec=None,
+        computeDeadLociIfMissing=1,
+        maskDeadLociInTiling=1,
+    )
+    assert np.array_equal(
+        detGap["deadLocusMask"][validMask],
+        nullStream["deadLocusDilatedEvalValidMask"],
+    )
+
+    # verify direct summarizeChromosomeNullScale stays invariant on 45% dead loci
+    rawNorm = np.clip(rng.normal(3.0, 0.8, size=(6, 36_000)), 0.0, None)
+    rawNormDead = rawNorm.copy()
+    for k in range(8):
+        st = k * 4200 + 800
+        rawNormDead[:, st : st + 2000] = 0.0
+    for scaleBP in (50.0, 5000.0):
+        summClean = summarizeChromosomeNullScale(
+            rawNorm, stepBP=50, scaleBP=scaleBP, scaleMultiplier=1.0, nSpatialBlocks=0
+        )
+        summDead = summarizeChromosomeNullScale(
+            rawNormDead, stepBP=50, scaleBP=scaleBP, scaleMultiplier=1.0, nSpatialBlocks=0
+        )
+        sdRat = float(np.median(summDead["sigOutVec"] / summClean["sigOutVec"]))
+        assert abs(sdRat - 1.0) < 0.08
+
+    # verify GLS + sparse smoothed tracks omit dead loci from tieFrac and sSparse
+    rawSp = rng.poisson(0.15, size=(6, 36_000)).astype(np.float64)
+    rawSpDead = rawSp.copy()
+    for k in range(5):
+        st = k * 6500 + 1000
+        rawSpDead[:, st : st + 2000] = 0.0
+    _, detSpClean = score_loci_wls(rawSp, interval_bp=50, return_details=True)
+    _, detSpDead = score_loci_wls(rawSpDead, interval_bp=50, return_details=True)
+    summSpClean = summarizeChromosomeNullScale(
+        rawSp,
+        stepBP=50,
+        scaleBP=5000.0,
+        scaleMultiplier=1.0,
+        nSpatialBlocks=0,
+        sampleScales=detSpClean["sample_scales"],
+        deadReplicates=detSpClean["dead_replicates"],
+        bgReplicateVar=detSpClean["bgReplicateVarVec"],
+        bgSharedVar=detSpClean["bgSharedVar"],
+        glsMean=detSpClean["mean_unfloored"],
+        glsStandardError=detSpClean["standard_error"],
+        deadLocusMask=detSpClean["deadLocusMask"],
+    )
+    summSpDead = summarizeChromosomeNullScale(
+        rawSpDead,
+        stepBP=50,
+        scaleBP=5000.0,
+        scaleMultiplier=1.0,
+        nSpatialBlocks=0,
+        sampleScales=detSpDead["sample_scales"],
+        deadReplicates=detSpDead["dead_replicates"],
+        bgReplicateVar=detSpDead["bgReplicateVarVec"],
+        bgSharedVar=detSpDead["bgSharedVar"],
+        glsMean=detSpDead["mean_unfloored"],
+        glsStandardError=detSpDead["standard_error"],
+        deadLocusMask=detSpDead["deadLocusMask"],
+    )
+    assert summSpClean["smoothBins"] > 1
+    spRat = float(np.median(summSpDead["sigOutVec"] / summSpClean["sigOutVec"]))
+    assert abs(spRat - 1.0) < 0.10
+
+
+@pytest.mark.correctness
+def test_sc_params_schema_aliases_and_ignore_warn_precedence(tmp_path, caplog):
+    sizesFile = tmp_path / "sc.sizes"
+    sizesFile.write_text("chr1\t200000\n", encoding="utf-8")
+    cfgDir = tmp_path / "cfgdir"
+    cfgDir.mkdir()
+    yamlMeta = cfgDir / "meta.tsv"
+    yamlMeta.write_text("barcode\tdonor\tct\nBC1\td0\tT\n", encoding="utf-8")
+    cwdMeta = tmp_path / "override_meta.tsv"
+    cwdMeta.write_text("barcode\tdonor\tct\nBC1\td0\tT\n", encoding="utf-8")
+
+    # verify Consenrich format alias, scParams precedence warnings, and ignore-and-warn behavior
+    yamlPath = cfgDir / "sc_run.yaml"
+    yamlPath.write_text(
+        yaml.safe_dump(
+            {
+                "experimentName": "sc_alias_demo",
+                "genomeParams": {"chromSizesFile": str(sizesFile), "useBlacklist": False},
+                "inputParams": {
+                    "samples": [
+                        {
+                            "name": "d0",
+                            "path": str(tmp_path / "d0.bed.gz"),
+                            "format": "FRAGMENTS",
+                            "selectGroups": ["Legacy"],
+                        },
+                        {
+                            "name": "d1",
+                            "path": str(tmp_path / "d1.bed.gz"),
+                            "sourceKind": "FRAGMENTS",
+                            "format": "BAM",
+                        },
+                        {
+                            "name": "d2",
+                            "path": str(tmp_path / "d2.bed.gz"),
+                            "format": "FRAGMENTS",
+                        },
+                    ]
+                },
+                "countingParams": {
+                    "normMethod": "CPM",
+                    "countMode": "coverage",
+                    "barcodeTag": "XC",
+                    "fragmentsUseReadSupport": False,
+                    "selectGroups": ["Legacy"],
+                    "cellMetadata": {
+                        "path": str(cwdMeta),
+                        "barcodeColumn": "barcode",
+                        "sampleColumn": "donor",
+                        "groupColumn": "ct",
+                    },
+                },
+                "scParams": {
+                    "barcodeTag": "CB",
+                    "defaultCountMode": "center",
+                    "fragmentsUseReadSupport": True,
+                    "cellMetadata": {
+                        "path": "meta.tsv",
+                        "barcodeColumn": "barcode",
+                        "sampleColumn": "donor",
+                        "groupColumn": "ct",
+                    },
+                    "fits": [{"name": "T_cells", "selectGroups": ["T"]}],
+                    "includeGroups": ["T"],
+                },
+                "outputParams": {"outputFile": str(tmp_path / "ignored.bed")},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with caplog.at_level(logging.WARNING, logger="rocco.config"):
+        cfg = resolveConfig(yamlPath)
+
+    assert all(sample.sourceKind == "FRAGMENTS" for sample in cfg.inputParams.samples)
+    assert cfg.scParams.barcodeTag == "CB"
+    assert cfg.countingParams.barcodeTag == "CB"
+    assert cfg.scParams.defaultCountMode == "center"
+    assert cfg.scParams.fragmentsUseReadSupport is True
+    assert cfg.countingParams.fragmentsUseReadSupport is True
+    assert cfg.scParams.cellMetadata["path"] == str(yamlMeta.resolve())
+    assert cfg.countingParams.selectGroups is None
+    assert cfg.scParams.includeGroups is None
+    assert cfg.scParams.hasMultiFits is True
+    assert cfg.outputParams.outputPrefix.endswith("sc_alias_demo")
+    warnText = "\n".join(caplog.messages)
+    assert "format" in warnText
+    assert "countingParams.barcodeTag" in warnText
+    assert "countingParams.cellMetadata" in warnText
+    assert "countingParams.selectGroups" in warnText
+    assert "outputParams.outputFile" in warnText
+    assert "includeGroups" in warnText
+
+    # verify --set scParams.cellMetadata.path resolves against cwd and mixed BAM+FRAGMENTS countMode dispatch
+    prevCwd = os.getcwd()
+    try:
+        os.chdir(tmp_path)
+        overrideCfg = resolveConfig(
+            yamlPath,
+            overrides=["scParams.cellMetadata.path=override_meta.tsv"],
+        )
+    finally:
+        os.chdir(prevCwd)
+    assert overrideCfg.scParams.cellMetadata["path"] == str(cwdMeta.resolve())
+
+    mixedCfg = resolveConfig(
+        {
+            "genomeParams": {"chromSizesFile": str(sizesFile), "useBlacklist": False},
+            "inputParams": {
+                "samples": [
+                    {"name": "b0", "path": str(tmp_path / "b0.bam")},
+                    {"name": "b1", "path": str(tmp_path / "b1.bam")},
+                    {"name": "f0", "path": str(tmp_path / "f0.bed.gz")},
+                ]
+            },
+            "countingParams": {"normMethod": "CPM", "countMode": "ffp"},
+            "scParams": {"defaultCountMode": "center"},
+        }
+    )
+    specs = {spec.sampleID: spec for spec in buildSourceSpecs(mixedCfg)}
+    assert specs["b0"].countOptions.countMode == "ffp"
+    assert specs["f0"].countOptions.countMode == "center"
+
+    # verify structural validation errors for malformed fits and missing group metadata
+    baseValid = {
+        "genomeParams": {"chromSizesFile": str(sizesFile), "useBlacklist": False},
+        "inputParams": {
+            "samples": [
+                {"name": "d0", "path": str(tmp_path / "d0.bed.gz")},
+                {"name": "d1", "path": str(tmp_path / "d1.bed.gz")},
+                {"name": "d2", "path": str(tmp_path / "d2.bed.gz")},
+            ]
+        },
+        "scParams": {
+            "cellMetadata": {
+                "path": str(yamlMeta),
+                "barcodeColumn": "barcode",
+                "sampleColumn": "donor",
+                "groupColumn": "ct",
+            },
+        },
+    }
+    with pytest.raises(ValueError, match="Duplicate fit name"):
+        resolveConfig(
+            {
+                **baseValid,
+                "scParams": {
+                    **baseValid["scParams"],
+                    "fits": [
+                        {"name": "B_cells", "selectGroups": ["A"]},
+                        {"name": "b_cells", "selectGroups": ["B"]},
+                    ],
+                },
+            }
+        )
+    with pytest.raises(ValueError, match="Fit names must use"):
+        resolveConfig(
+            {
+                **baseValid,
+                "scParams": {
+                    **baseValid["scParams"],
+                    "fits": [{"name": "bad/name", "selectGroups": ["A"]}],
+                },
+            }
+        )
+    with pytest.raises(ValueError, match="requires `cellMetadata.groupColumn`"):
+        resolveConfig(
+            {
+                "genomeParams": {"chromSizesFile": str(sizesFile), "useBlacklist": False},
+                "inputParams": baseValid["inputParams"],
+                "scParams": {"fits": "auto"},
+            }
+        )
+
+
+@pytest.mark.correctness
+def test_sc_multi_fit_fragments_screening_and_zero_rescan(tmp_path, monkeypatch):
+    chromLen = 160_000
+    sizesFile = tmp_path / "multi_fit.sizes"
+    sizesFile.write_text(f"chr1\t{chromLen}\n", encoding="utf-8")
+
+    rng = np.random.default_rng(20261213)
+    immCenters = [20_000, 50_000, 80_000]
+    matCenters = [35_000, 65_000, 110_000]
+    plaCenters = [95_000, 125_000, 145_000]
+
+    fragPaths: list[Path] = []
+    metaRows = ["barcode\tdonor_lot\tct2"]
+    for idx in range(4):
+        donor = f"donor{idx}"
+        records: list[tuple[str, int, int, str, int]] = []
+        bcImm = f"IMM_{idx}"
+        bcMat1 = f"MAT1_{idx}"
+        bcMat2 = f"MAT2_{idx}"
+        bcPla = f"PLA_{idx}"
+        bcRare = f"RARE_{idx}"
+
+        metaRows.append(f"{bcImm}\t{donor}\tImmature B cells")
+        # omit donor3 from Mature B metadata to test pass-1 screening
+        if idx < 3:
+            metaRows.append(f"{bcMat1}\t{donor}\tMature B cells1")
+            metaRows.append(f"{bcMat2}\t{donor}\tMature B cells2")
+        # keep donor3 in Plasma metadata with zero fragments to test pass-2 screening
+        metaRows.append(f"{bcPla}\t{donor}\tPlasma cells")
+        # keep only 2 donors for Rare_Pop to test m >= 3 fit skipping
+        if idx < 2:
+            metaRows.append(f"{bcRare}\t{donor}\tRare Pop")
+
+        for center in immCenters:
+            for _ in range(180):
+                s = int(center + rng.normal(0.0, 100.0)) - 75
+                records.append(("chr1", max(0, s), min(chromLen, s + 150), bcImm, 1))
+        for bgPos in range(500, chromLen - 500, 250):
+            records.append(("chr1", bgPos, bgPos + 150, bcImm, 1))
+
+        if idx < 3:
+            for center in matCenters:
+                for bc in (bcMat1, bcMat2):
+                    for _ in range(100):
+                        s = int(center + rng.normal(0.0, 100.0)) - 75
+                        records.append(("chr1", max(0, s), min(chromLen, s + 150), bc, 1))
+            for bgPos in range(500, chromLen - 500, 250):
+                records.append(("chr1", bgPos, bgPos + 150, bcMat1, 1))
+
+        if idx < 3:
+            for center in plaCenters:
+                for _ in range(180):
+                    s = int(center + rng.normal(0.0, 100.0)) - 75
+                    records.append(("chr1", max(0, s), min(chromLen, s + 150), bcPla, 1))
+            for bgPos in range(500, chromLen - 500, 250):
+                records.append(("chr1", bgPos, bgPos + 150, bcPla, 1))
+
+        if idx < 2:
+            for bgPos in range(1000, chromLen - 1000, 500):
+                records.append(("chr1", bgPos, bgPos + 150, bcRare, 1))
+
+        fragPath = tmp_path / f"{donor}.bed.gz"
+        _write_fragments_file(fragPath, records)
+        fragPaths.append(fragPath)
+
+    metaTsv = tmp_path / "bmmc_meta.tsv"
+    metaTsv.write_text("\n".join(metaRows) + "\n", encoding="utf-8")
+
+    # track libraryTotals invocations to verify pass-1 short-circuit and zero rescan
+    totalsCalls: list[tuple[str, ...]] = []
+    origLibraryTotals = ccounts.Reader.libraryTotals
+
+    def _spyLibraryTotals(self, *, chromosomes, sampleIDs=None):
+        totalsCalls.append(tuple(sampleIDs) if sampleIDs is not None else tuple(self.sampleIDs))
+        return origLibraryTotals(self, chromosomes=chromosomes, sampleIDs=sampleIDs)
+
+    monkeypatch.setattr(ccounts.Reader, "libraryTotals", _spyLibraryTotals)
+
+    outPrefix = tmp_path / "flat_out" / "bmmc_H3K4me3"
+    result = run_rocco(
+        {
+            "experimentName": "bmmc_H3K4me3",
+            "genomeParams": {
+                "chromSizesFile": str(sizesFile),
+                "useBlacklist": False,
+                "excludeForNorm": [],
+            },
+            "inputParams": {
+                "samples": [
+                    {"name": f"donor{i}", "path": str(fragPaths[i])} for i in range(4)
+                ]
+            },
+            "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC", "threads": 1},
+            "scParams": {
+                "cellMetadata": {
+                    "path": str(metaTsv),
+                    "barcodeColumn": "barcode",
+                    "sampleColumn": "donor_lot",
+                    "groupColumn": "ct2",
+                },
+                "fits": [
+                    {"name": "Immature_B", "selectGroups": ["Immature B cells"]},
+                    {
+                        "name": "Mature_B",
+                        "selectGroups": ["Mature B cells1", "Mature B cells2"],
+                    },
+                    {"name": "Plasma", "selectGroups": ["Plasma cells"]},
+                    {"name": "Rare_Pop", "selectGroups": ["Rare Pop"]},
+                ],
+            },
+            "peakParams": {"budget": 0.06, "lengthScaleBP": 500},
+            "outputParams": {"outputPrefix": str(outPrefix)},
+        }
+    )
+
+    summaryPath = Path(result["summaryFile"])
+    assert summaryPath == Path(f"{outPrefix}_singleCellFits.json")
+    assert summaryPath.is_file()
+    manifest = json.loads(summaryPath.read_text(encoding="utf-8"))
+    byFit = {entry["fit"]: entry for entry in manifest}
+
+    assert byFit["Immature_B"]["status"] == "completed"
+    assert byFit["Immature_B"]["retainedDonors"] == ["donor0", "donor1", "donor2", "donor3"]
+    assert byFit["Immature_B"]["omittedDonors"] == []
+
+    assert byFit["Mature_B"]["status"] == "completed"
+    assert byFit["Mature_B"]["retainedDonors"] == ["donor0", "donor1", "donor2"]
+    assert byFit["Mature_B"]["omittedDonors"] == [
+        {"donor": "donor3", "reason": "empty cell selection"}
+    ]
+    assert byFit["Mature_B"]["cellCounts"]["donor0"] == 2
+    assert byFit["Mature_B"]["cellCounts"]["donor3"] == 0
+
+    assert byFit["Plasma"]["status"] == "completed"
+    assert byFit["Plasma"]["retainedDonors"] == ["donor0", "donor1", "donor2"]
+    assert byFit["Plasma"]["omittedDonors"] == [
+        {"donor": "donor3", "reason": "zero usable events"}
+    ]
+
+    assert byFit["Rare_Pop"]["status"] == "skipped"
+    assert byFit["Rare_Pop"]["retainedDonors"] == ["donor0", "donor1"]
+    assert "fewer than 3 retained donors" in byFit["Rare_Pop"]["reason"]
+
+    # 3 completed fits each call libraryTotals once and Rare_Pop short-circuits before pass 2
+    assert len(totalsCalls) == 3
+
+    # confirm flat layout with no nested fit subdirectories and cell-type-specific peak recovery
+    outDir = outPrefix.parent
+    assert not any(child.is_dir() for child in outDir.iterdir())
+    for fitName, targetCenters, otherCenters in (
+        ("Immature_B", immCenters, matCenters + plaCenters),
+        ("Mature_B", matCenters, immCenters + plaCenters),
+        ("Plasma", plaCenters, immCenters + matCenters),
+    ):
+        bedPath = Path(f"{outPrefix}_{fitName}.bed")
+        assert bedPath.is_file()
+        assert Path(f"{outPrefix}_{fitName}.narrowPeak").is_file()
+        assert Path(f"{outPrefix}_{fitName}.sensitivity.tsv").is_file()
+        peaks = _load_bed_records(bedPath)
+        assert sum(any(s <= c < e for _, s, e in peaks) for c in targetCenters) == len(
+            targetCenters
+        )
+        assert not any(any(s <= c < e for _, s, e in peaks) for c in otherCenters)
+
+
+@pytest.mark.correctness
+def test_sc_auto_fits_h5ad_and_pseudobulks_screening(tmp_path):
+    chromLen = 120_000
+    binSize = 100
+    nBins = chromLen // binSize
+    sizesFile = tmp_path / "h5_auto.sizes"
+    sizesFile.write_text(f"chr1\t{chromLen}\n", encoding="utf-8")
+
+    rng = np.random.default_rng(7711)
+    binIdx = np.arange(nBins, dtype=np.float64)
+    peaksA = [200, 500, 800]
+    peaksB = [350, 650, 950]
+
+    h5CellPaths: list[Path] = []
+    h5PbPaths: list[Path] = []
+    for idx in range(4):
+        rows = []
+        obsRecords = []
+        # include punctuation/case collisions to test fit name formatting
+        for gIdx, (groupLabel, centers) in enumerate(
+            (
+                ("CD4+ T/naive", peaksA),
+                ("CD4_T_naive", peaksB),
+                ("Drop Me", [100]),
+            )
+        ):
+            for cIdx in range(2):
+                vec = rng.poisson(0.5, size=nBins).astype(np.float64)
+                for center in centers:
+                    vec += np.rint(
+                        45.0 * np.exp(-0.5 * ((binIdx - center) / 3.0) ** 2)
+                    )
+                rows.append(vec.astype(np.int32))
+                obsRecords.append({"cellType": groupLabel, "barcode": f"CELL_{gIdx}_{idx}_{cIdx}"})
+        obsDf = pd.DataFrame(obsRecords).set_index("barcode")
+        cellPath = tmp_path / f"donor{idx}_cells.h5ad"
+        _write_h5ad_file(cellPath, {"chr1": chromLen}, binSize, {"chr1": np.vstack(rows)}, obsDf)
+        h5CellPaths.append(cellPath)
+
+        # pseudobulk H5AD: donor3 lacks group "B" to verify empty selectedBarcodes pass-1 screening
+        pbRows = []
+        pbObs = []
+        for grp, centers in (("A", peaksA), ("B", peaksB)):
+            if idx == 3 and grp == "B":
+                continue
+            vec = rng.poisson(1.0, size=nBins).astype(np.float64)
+            for center in centers:
+                vec += np.rint(60.0 * np.exp(-0.5 * ((binIdx - center) / 3.0) ** 2))
+            pbRows.append(vec.astype(np.int32))
+            pbObs.append({"grp": grp, "rowId": f"{grp}_{idx}"})
+        pbPath = tmp_path / f"donor{idx}_pb.h5ad"
+        _write_h5ad_file(
+            pbPath,
+            {"chr1": chromLen},
+            binSize,
+            {"chr1": np.vstack(pbRows)},
+            pd.DataFrame(pbObs).set_index("rowId"),
+        )
+        h5PbPaths.append(pbPath)
+
+    autoPrefix = tmp_path / "h5_auto"
+    autoRes = run_rocco(
+        {
+            "experimentName": "h5_auto",
+            "genomeParams": {
+                "chromSizesFile": str(sizesFile),
+                "useBlacklist": False,
+                "excludeForNorm": [],
+            },
+            "inputParams": {
+                "samples": [
+                    {"name": f"d{i}", "path": str(h5CellPaths[i])} for i in range(4)
+                ]
+            },
+            "countingParams": {"intervalSizeBP": binSize, "threads": 1},
+            "scParams": {
+                "cellMetadata": {"groupColumn": "cellType"},
+                "fits": "auto",
+                "excludeGroups": ["Drop Me"],
+            },
+            "peakParams": {"budget": 0.06, "lengthScaleBP": 400, "peakMode": None},
+            "outputParams": {"outputPrefix": str(autoPrefix), "writeSensitivity": False},
+        }
+    )
+    fitEntries = autoRes["fits"]
+    assert [entry["selectGroups"] for entry in fitEntries] == [
+        ["CD4+ T/naive"],
+        ["CD4_T_naive"],
+    ]
+    assert [entry["fit"] for entry in fitEntries] == ["CD4_T_naive", "CD4_T_naive_2"]
+    assert all(entry["status"] == "completed" for entry in fitEntries)
+    assert all(entry["normalization"]["method"] == "CPM" for entry in fitEntries)
+
+    # verify pseudobulk empty-selection screening (selectedCellCount is None, selectedBarcodes empty)
+    pbPrefix = tmp_path / "h5_pb"
+    pbRes = run_rocco(
+        {
+            "experimentName": "h5_pb",
+            "genomeParams": {
+                "chromSizesFile": str(sizesFile),
+                "useBlacklist": False,
+                "excludeForNorm": [],
+            },
+            "inputParams": {
+                "samples": [
+                    {
+                        "name": f"d{i}",
+                        "path": str(h5PbPaths[i]),
+                        "matrixRows": "pseudobulks",
+                    }
+                    for i in range(4)
+                ]
+            },
+            "countingParams": {"intervalSizeBP": binSize, "threads": 1},
+            "scParams": {
+                "cellMetadata": {"groupColumn": "grp"},
+                "fits": "auto",
+                "includeGroups": ["B", "MissingGroup"],
+            },
+            "peakParams": {"budget": 0.06, "lengthScaleBP": 400, "peakMode": None},
+            "outputParams": {"outputPrefix": str(pbPrefix), "writeSensitivity": False},
+        }
+    )
+    assert len(pbRes["fits"]) == 1
+    bFit = pbRes["fits"][0]
+    assert bFit["fit"] == "B"
+    assert bFit["status"] == "completed"
+    assert bFit["retainedDonors"] == ["d0", "d1", "d2"]
+    assert bFit["omittedDonors"] == [{"donor": "d3", "reason": "empty cell selection"}]
+
+
+@pytest.mark.correctness
+def test_sc_multi_fit_controls_extend_slicing_and_failure_manifest(tmp_path, monkeypatch):
+    chromLen = 120_000
+    sizesFile = tmp_path / "bam_ctrl.sizes"
+    sizesFile.write_text(f"chr1\t{chromLen}\n", encoding="utf-8")
+
+    rng = np.random.default_rng(4242)
+    centers = [25_000, 60_000, 95_000]
+    treatBams: list[Path] = []
+    metaRows = ["bc\tsample\tgrp"]
+
+    for idx in range(4):
+        reads: list[tuple[int, bool, int, str | None]] = []
+        bcA = f"A_{idx}"
+        # drop donor2 from group A to exercise per-sample extendFrom5pBP slicing
+        if idx != 2:
+            metaRows.append(f"{bcA}\td{idx}\tGrpA")
+        for center in centers:
+            for _ in range(140):
+                pos = int(center + rng.normal(0.0, 90.0)) - 80
+                reads.append((max(0, pos), False, 60, bcA))
+        for pos in range(500, chromLen - 500, 200):
+            reads.append((pos, False, 60, bcA))
+        bamPath = tmp_path / f"treat_{idx}.bam"
+        _write_single_end_bam(bamPath, {"chr1": chromLen}, {"chr1": reads})
+        treatBams.append(bamPath)
+
+    ctrlReads = [(pos, False, 60, "CTRL_BC") for pos in range(500, chromLen - 500, 200)]
+    metaRows.append("CTRL_BC\tctrl0\tGrpA")
+    ctrlBam = tmp_path / "ctrl0.bam"
+    _write_single_end_bam(ctrlBam, {"chr1": chromLen}, {"chr1": ctrlReads})
+
+    metaTsv = tmp_path / "bam_meta.tsv"
+    metaTsv.write_text("\n".join(metaRows) + "\n", encoding="utf-8")
+
+    outPrefix = tmp_path / "bam_ctrl_multi"
+    res = run_rocco(
+        {
+            "experimentName": "bam_ctrl_multi",
+            "genomeParams": {
+                "chromSizesFile": str(sizesFile),
+                "useBlacklist": False,
+                "excludeForNorm": [],
+            },
+            "inputParams": {
+                "samples": [
+                    *({"name": f"d{i}", "path": str(treatBams[i])} for i in range(4)),
+                    {"name": "ctrl0", "path": str(ctrlBam), "role": "control"},
+                ]
+            },
+            "countingParams": {
+                "intervalSizeBP": 100,
+                "normMethod": "CPM",
+                "bamInputMode": "reads",
+                "extendFrom5pBP": [160, 170, 180, 190],
+                "threads": 1,
+            },
+            "scParams": {
+                "cellMetadata": {
+                    "path": str(metaTsv),
+                    "barcodeColumn": "bc",
+                    "sampleColumn": "sample",
+                    "groupColumn": "grp",
+                },
+                "fits": [{"name": "GrpA", "selectGroups": ["GrpA"]}],
+            },
+            "peakParams": {"budget": 0.06, "lengthScaleBP": 400, "peakMode": None},
+            "outputParams": {"outputPrefix": str(outPrefix), "writeSensitivity": False},
+        }
+    )
+    fitA = res["fits"][0]
+    assert fitA["status"] == "completed"
+    assert fitA["retainedDonors"] == ["d0", "d1", "d3"]
+    assert fitA["omittedDonors"] == [{"donor": "d2", "reason": "empty cell selection"}]
+    peaks = _load_bed_records(fitA["outputFile"])
+    assert sum(any(s <= c < e for _, s, e in peaks) for c in centers) == len(centers)
+
+    # verify failed fit flushes status="failed" and error message to singleCellFits.json
+    def _boom(*args, **kwargs):
+        raise RuntimeError("injected fit failure")
+
+    monkeypatch.setattr(ROCCO_IMPL, "_run_single_rocco", _boom)
+    failPrefix = tmp_path / "bam_fail"
+    with pytest.raises(RuntimeError, match="injected fit failure"):
+        run_rocco(
+            {
+                "experimentName": "bam_fail",
+                "genomeParams": {
+                    "chromSizesFile": str(sizesFile),
+                    "useBlacklist": False,
+                    "excludeForNorm": [],
+                },
+                "inputParams": {
+                    "samples": [
+                        *({"name": f"d{i}", "path": str(treatBams[i])} for i in range(4)),
+                        {"name": "ctrl0", "path": str(ctrlBam), "role": "control"},
+                    ]
+                },
+                "countingParams": {"intervalSizeBP": 100, "normMethod": "CPM", "threads": 1},
+                "scParams": {
+                    "cellMetadata": {
+                        "path": str(metaTsv),
+                        "barcodeColumn": "bc",
+                        "sampleColumn": "sample",
+                        "groupColumn": "grp",
+                    },
+                    "fits": [{"name": "GrpA", "selectGroups": ["GrpA"]}],
+                },
+                "outputParams": {"outputPrefix": str(failPrefix), "writeSensitivity": False},
+            }
+        )
+    failManifest = json.loads(
+        Path(f"{failPrefix}_singleCellFits.json").read_text(encoding="utf-8")
+    )
+    assert failManifest[0]["status"] == "failed"
+    assert "injected fit failure" in failManifest[0]["error"]
+
+
+@pytest.mark.correctness
+def test_sparse_block_prior_pools_log_divisor_and_sparse_scale():
+    import warnings
+    from rocco.inference import (
+        aggregateBlockPrior,
+        resolveCalibrationLogDivisor,
+        summarizeCalibrationBlock,
+    )
+
+    rng = np.random.default_rng(20261236)
+    m, stepBP, scaleBP, winBP = 4, 100, 3500.0, 28_000
+    nBlocks, blockBins, trimBins = 48, 1120, 140
+    nFull = nBlocks * blockBins
+
+    # build sparse RPGC-scaled matrix with q10(pos) > 2 and consensus peaks
+    rawCountsMat = rng.poisson(0.012, size=(m, nFull)).astype(np.float64)
+    for pos in range(250, nFull - 250, 900):
+        rawCountsMat[:, pos : pos + 8] += rng.poisson(2.4, size=(m, 8))
+    rpgcScaleVec = np.array([26.0, 22.0, 38.0, 20.0], dtype=np.float64)
+    fullMat = rawCountsMat * rpgcScaleVec[:, None]
+
+    calBlocks = [
+        {
+            "normMatrix": fullMat[:, b * blockBins : (b + 1) * blockBins],
+            "validMask": np.ones(blockBins, dtype=bool),
+            "interiorStart": trimBins,
+            "interiorEnd": blockBins - trimBins,
+            "controlsApplied": False,
+        }
+        for b in range(nBlocks)
+    ]
+    pooledLogDiv = resolveCalibrationLogDivisor(calBlocks)
+    assert pooledLogDiv > 15.0
+
+    # globally dead replicate on a dense track must not trigger logDivisor > 1
+    denseMat = np.maximum(0.5, rng.normal(12.0, 1.2, size=(m, 8 * blockBins)))
+    denseMat[3, :] = 0.0
+    denseBlocks = [
+        {
+            "normMatrix": denseMat[:, b * blockBins : (b + 1) * blockBins],
+            "validMask": np.ones(blockBins, dtype=bool),
+            "interiorStart": trimBins,
+            "interiorEnd": blockBins - trimBins,
+            "controlsApplied": False,
+        }
+        for b in range(8)
+    ]
+    assert resolveCalibrationLogDivisor(denseBlocks) == pytest.approx(1.0, abs=1.0e-12)
+
+    # compare full-chromosome null scales against pooled 4w calibration blocks
+    _, detFull = score_loci_wls(
+        fullMat,
+        interval_bp=stepBP,
+        baseline_window_bp=winBP,
+        applyLog2p1=True,
+        sampleMultipliers=rpgcScaleVec,
+        useShotNoise=True,
+        return_details=True,
+    )
+    summFull = summarizeChromosomeNullScale(
+        fullMat,
+        stepBP=stepBP,
+        scaleBP=scaleBP,
+        baselineWindowBP=winBP,
+        applyLog2p1=True,
+        sampleScales=detFull["sample_scales"],
+        deadReplicates=detFull["dead_replicates"],
+        bgReplicateVar=detFull["bgReplicateVarVec"],
+        bgSharedVar=detFull["bgSharedVar"],
+        glsMean=detFull["mean_unfloored"],
+        glsStandardError=detFull["standard_error"],
+        nSpatialBlocks=0,
+        deadLocusMask=detFull["deadLocusMask"],
+    )
+    assert abs(pooledLogDiv - summFull["logDivisor"]) / summFull["logDivisor"] < 0.15
+
+    blkSums = [
+        summarizeCalibrationBlock(
+            blk["normMatrix"],
+            stepBP=stepBP,
+            scaleBP=scaleBP,
+            baselineWindowBP=winBP,
+            validMask=blk["validMask"],
+            interiorStart=blk["interiorStart"],
+            interiorEnd=blk["interiorEnd"],
+            applyLog2p1=True,
+            sampleMultipliers=rpgcScaleVec,
+            useShotNoise=True,
+            logDivisor=pooledLogDiv,
+        )
+        for blk in calBlocks
+    ]
+    floorCollapsed = sum(
+        int(np.count_nonzero(np.isclose(st["sigOutVec"], 1.0e-3, atol=1.0e-6)))
+        for st in blkSums
+        if st["valid"]
+    )
+    totalEntries = sum(int(st["sigOutVec"].size) for st in blkSums if st["valid"])
+    assert floorCollapsed > 0.60 * totalEntries
+
+    bp = aggregateBlockPrior(blkSums)
+    assert bp["valid"] is True
+    assert bp["logDivisor"] == pytest.approx(pooledLogDiv, rel=1.0e-12)
+    gwSdsVec = np.asarray(bp["gwNullSds"], dtype=np.float64)
+    assert float(np.max(np.abs(gwSdsVec - summFull["sigOutVec"]) / summFull["sigOutVec"])) < 0.20
+    assert float(bp["sharedBackgroundIcc"]) < 0.05
+
+    # locally and globally dead replicates stay finite without RuntimeWarning
+    deadBlkSums = []
+    for bIdx, blk in enumerate(calBlocks):
+        blkMat = blk["normMatrix"].copy()
+        blkMat[3, :] = 0.0
+        if bIdx < 10:
+            blkMat[0, :] = 0.0
+        deadBlkSums.append(
+            summarizeCalibrationBlock(
+                blkMat,
+                stepBP=stepBP,
+                scaleBP=scaleBP,
+                baselineWindowBP=winBP,
+                validMask=blk["validMask"],
+                interiorStart=blk["interiorStart"],
+                interiorEnd=blk["interiorEnd"],
+                applyLog2p1=True,
+                sampleMultipliers=rpgcScaleVec,
+                useShotNoise=True,
+                logDivisor=pooledLogDiv,
+            )
+        )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        bpDead = aggregateBlockPrior(deadBlkSums)
+    assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+    assert bpDead["valid"] is True and np.isnan(bpDead["gwLogSigVec"][3])
+    assert np.all(np.asarray(bpDead["gwNullSds"][:3], dtype=np.float64) > 0.10)
+
+    # dense continuous tracks match legacy sigOutVec aggregation
+    denseSums = [
+        summarizeCalibrationBlock(
+            np.maximum(0.0, rng.normal(4.0, 0.55, size=(m, blockBins))),
+            stepBP=stepBP,
+            scaleBP=1500.0,
+            baselineWindowBP=winBP,
+            interiorStart=trimBins,
+            interiorEnd=blockBins - trimBins,
+            logDivisor=1.0,
+        )
+        for _ in range(8)
+    ]
+    legacyDenseSums = [{k: v for k, v in st.items() if k != "soloValsByRep"} for st in denseSums]
+    bpDense = aggregateBlockPrior(denseSums)
+    bpLegacy = aggregateBlockPrior(legacyDenseSums)
+    assert np.allclose(bpDense["gwLogSigVec"], bpLegacy["gwLogSigVec"], atol=1.0e-12)
+    assert bpDense["blockDispersion"] == pytest.approx(bpLegacy["blockDispersion"], abs=1.0e-12)
+
+
+@pytest.mark.correctness
+def test_r3_gw_null_scale_baseline_shared_log_divisor_and_subset_invariance(tmp_path, monkeypatch):
+    rng = np.random.default_rng(20261237)
+    m, stepBP = 4, 100
+
+    def _makeChromSumm(scaleMult: float, nBins: int) -> dict:
+        mat = np.maximum(0.0, 2.5 + rng.normal(0.0, 0.45 * scaleMult, size=(m, nBins)))
+        for pos in range(150, nBins - 150, 420):
+            mat[:, pos : pos + 10] += 5.5 * scaleMult
+        _, det = score_loci_wls(mat, interval_bp=stepBP, baseline_window_bp=20_000, return_details=True)
+        return summarizeChromosomeNullScale(
+            mat,
+            stepBP=stepBP,
+            scaleBP=2000.0,
+            baselineWindowBP=20_000,
+            sampleScales=det["sample_scales"],
+            deadReplicates=det["dead_replicates"],
+            bgReplicateVar=det["bgReplicateVarVec"],
+            bgSharedVar=det["bgSharedVar"],
+            glsMean=det["mean_unfloored"],
+            glsStandardError=det["standard_error"],
+            nSpatialBlocks=4,
+            probeWindowsBP=(20_000, 22_000),
+        )
+
+    autoSums = {f"chr{i}": _makeChromSumm(1.0, 12_000 - 800 * i) for i in range(1, 6)}
+    allSums = {**autoSums, "chrX": _makeChromSumm(0.45, 9_000)}
+    corruptedPrior = {
+        "valid": True,
+        "gwLogSigVec": np.full(m, np.log(1.0e-3), dtype=np.float64),
+        "blockDispersion": 0.0,
+        "sharedBackgroundIcc": 0.98,
+    }
+
+    # >= 4 active chromosomes ignore blockPrior and preserve chrX shift
+    finMulti = finalizeChromosomeBudgets(
+        allSums, blockPrior=corruptedPrior, normChroms=tuple(autoSums.keys())
+    )
+    assert finMulti["chr1"]["ebUsedBlockPrior"] is False
+    assert min(finMulti["chr1"]["replicateNullSds"]) > 0.15
+    assert finMulti["chr1"]["sharedBackgroundIccSource"] == "chrom_autosomal_median"
+    assert finMulti["chrX"]["ebLogNullShiftPost"] < -0.30
+
+    probeMulti = ROCCO_INFERENCE.finalizeProbeWindowBudgets(
+        allSums,
+        (20_000, 22_000),
+        primaryBlockPrior=corruptedPrior,
+        primaryWindowBP=20_000,
+        normChroms=tuple(autoSums.keys()),
+    )
+    assert min(probeMulti[22_000]["chr1"]["replicateNullSds"]) > 0.15
+
+    # < 4 active chromosomes retain blockPrior
+    healthyLogVec = np.log(np.median([s["sigOutVec"] for s in autoSums.values()], axis=0)) + 0.12
+    healthyPrior = {
+        "valid": True,
+        "gwLogSigVec": healthyLogVec,
+        "blockDispersion": 0.07,
+        "sharedBackgroundIcc": 0.11,
+    }
+    for kChroms in (1, 3):
+        subSums = {f"chr{i}": autoSums[f"chr{i}"] for i in range(1, kChroms + 1)}
+        finSub = finalizeChromosomeBudgets(subSums, blockPrior=healthyPrior)
+        assert finSub["chr1"]["ebUsedBlockPrior"] is True
+        assert finSub["chr1"]["sharedBackgroundIccSource"] == "block_prior"
+
+    # end-to-end sparse BAM check: shared logDivisor, subset parity, and CPM scan count
+    chromSizes = {f"chr{i}": 240_000 for i in range(1, 6)}
+    sizesFile = tmp_path / "sparse_rpgc.sizes"
+    sizesFile.write_text("".join(f"{c}\t{sz}\n" for c, sz in chromSizes.items()), encoding="utf-8")
+    bamPaths = []
+    for rep in range(4):
+        fragsByChrom = {}
+        for chrom, cLen in chromSizes.items():
+            frags = [(int(pos), 150, 60, 0) for pos in rng.integers(500, cLen - 500, size=30)]
+            for center in range(25_000, cLen - 20_000, 30_000):
+                for _ in range(int(rng.poisson(6)) + 3):
+                    frags.append((int(center + rng.normal(0.0, 90.0)) - 75, 150, 60, 0))
+            fragsByChrom[chrom] = frags
+        bpPath = tmp_path / f"sp_{rep}.bam"
+        _write_paired_bam(bpPath, chromSizes, fragsByChrom)
+        bamPaths.append(str(bpPath))
+
+    baseCfg = {
+        "genomeParams": {
+            "chromSizesFile": str(sizesFile),
+            "useBlacklist": False,
+            "excludeForNorm": [],
+            "effectiveGenomeSizeBP": 100_000_000,
+        },
+        "inputParams": {"bamFiles": bamPaths},
+        "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC", "threads": 1},
+        "peakParams": {"lengthScaleBP": 2000, "peakMode": None},
+    }
+    resFull = run_rocco(
+        {
+            **baseCfg,
+            "outputParams": {"outputFile": str(tmp_path / "sp_full.bed"), "writeSensitivity": True},
+        }
+    )
+    resSub = run_rocco(
+        {
+            **baseCfg,
+            "genomeParams": {**baseCfg["genomeParams"], "chromosomes": ["chr1"]},
+            "outputParams": {"outputFile": str(tmp_path / "sp_chr1.bed"), "writeSensitivity": True},
+        }
+    )
+    assert resFull["blockPrior"]["logDivisor"] > 2.0 and min(resFull["blockPrior"]["gwNullSds"]) > 0.10
+    assert resSub["blockPrior"]["logDivisor"] > 2.0 and min(resSub["blockPrior"]["gwNullSds"]) > 0.10
+
+    def _chr1DefaultRow(sensPath):
+        df = pd.read_csv(sensPath, sep="\t")
+        return df[
+            (df["chrom"] == "chr1")
+            & (df["axis"] == "baselineWindowBP")
+            & (df["isDefault"].astype(str).str.lower() == "true")
+        ].iloc[0]
+
+    rFull = _chr1DefaultRow(resFull["sensitivityFile"])
+    rSub = _chr1DefaultRow(resSub["sensitivityFile"])
+    assert float(rFull["shBgToNull"]) < 0.50 and float(rSub["shBgToNull"]) < 0.50
+    assert abs(float(rFull["budgetPct"]) - float(rSub["budgetPct"])) < 1.5
+
+    # verify shared logDivisor forwarding and 2-pass (lowMemory=True) vs 1-pass (False) CPM scans
+    seenLogDivs: list[float | None] = []
+    sampleCalls = 0
+    origSumm = ROCCO_IMPL.summarizeChromosomeNullScale
+    origSample = ROCCO_IMPL.sampleCalibrationBlocks
+
+    def _spySumm(*args, **kwargs):
+        seenLogDivs.append(kwargs.get("logDivisor"))
+        return origSumm(*args, **kwargs)
+
+    def _spySample(*args, **kwargs):
+        nonlocal sampleCalls
+        sampleCalls += 1
+        return origSample(*args, **kwargs)
+
+    monkeypatch.setattr(ROCCO_IMPL, "summarizeChromosomeNullScale", _spySumm)
+    monkeypatch.setattr(ROCCO_IMPL, "sampleCalibrationBlocks", _spySample)
+
+    for lowMem, expectedScans in ((True, 2), (False, 1)):
+        sampleCalls = 0
+        seenLogDivs.clear()
+        cpmRes = run_rocco(
+            {
+                **baseCfg,
+                "countingParams": {
+                    "intervalSizeBP": 100,
+                    "normMethod": "CPM",
+                    "lowMemory": lowMem,
+                    "threads": 1,
+                },
+                "outputParams": {
+                    "outputFile": str(tmp_path / f"cpm_{lowMem}.bed"),
+                    "writeSensitivity": False,
+                },
+            }
+        )
+        assert sampleCalls == expectedScans
+        bpDiv = float(cpmRes["blockPrior"]["logDivisor"])
+        assert bpDiv > 2.0 and len(seenLogDivs) == 5
+        assert all(ld == pytest.approx(bpDiv, rel=1.0e-12) for ld in seenLogDivs)
+
+
+
+
 

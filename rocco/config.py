@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 import logging
 import os
 from pathlib import Path
@@ -40,6 +40,16 @@ from .constants import (
     resolveEffectiveGenomeSizeBP,
     resolveGenomeSizes,
 )
+from .singlecell import (
+    _SC_DEFAULT_BARCODE_TAG,
+    _SC_DEFAULT_COUNT_MODE,
+    _SC_DEFAULT_FRAGMENTS_USE_READ_SUPPORT,
+    _VALID_SC_COUNT_MODES,
+    SingleCellConfig,
+    SingleCellFitConfig,
+    parseExactGroupList,
+    parseFitSpecs,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -68,6 +78,7 @@ _SAMPLE_DICT_KEYS: frozenset[str] = frozenset(
         "name",
         "path",
         "sourceKind",
+        "format",
         "role",
         "countMode",
         "bamInputMode",
@@ -84,7 +95,11 @@ _SAMPLE_DICT_KEYS: frozenset[str] = frozenset(
 )
 
 _configOverrideMappings: frozenset[str] = frozenset(
-    {"countingParams.cellMetadata", "peakParams.lengthScaleOptions"}
+    {
+        "countingParams.cellMetadata",
+        "scParams.cellMetadata",
+        "peakParams.lengthScaleOptions",
+    }
 )
 
 _LENGTH_SCALE_OPTION_KEYS: frozenset[str] = frozenset(
@@ -133,6 +148,16 @@ _configOverrideKeys: frozenset[str] = (
             "countingParams.selectGroups",
             "countingParams.threads",
             "countingParams.lowMemory",
+            "scParams.barcodeTag",
+            "scParams.defaultCountMode",
+            "scParams.fragmentsUseReadSupport",
+            "scParams.cellMetadata.path",
+            "scParams.cellMetadata.barcodeColumn",
+            "scParams.cellMetadata.sampleColumn",
+            "scParams.cellMetadata.groupColumn",
+            "scParams.fits",
+            "scParams.includeGroups",
+            "scParams.excludeGroups",
             "peakParams.budget",
             "peakParams.budgetMode",
             "peakParams.scaleChromBudgets",
@@ -167,6 +192,7 @@ _SCALAR_PATH_KEYS: frozenset[str] = frozenset(
         "genomeParams.chromSizesFile",
         "genomeParams.blacklistFile",
         "countingParams.cellMetadata.path",
+        "scParams.cellMetadata.path",
         "outputParams.outputFile",
         "outputParams.outputPrefix",
     }
@@ -301,7 +327,7 @@ class OutputConfig:
 
 @dataclass(frozen=True)
 class RoccoConfig(Mapping[str, Any]):
-    """Complete validated 5-section ROCCO configuration."""
+    """Complete validated ROCCO configuration."""
 
     experimentName: str
     genomeParams: GenomeConfig
@@ -309,6 +335,7 @@ class RoccoConfig(Mapping[str, Any]):
     countingParams: CountingConfig
     peakParams: PeakConfig
     outputParams: OutputConfig
+    scParams: SingleCellConfig = field(default_factory=SingleCellConfig)
 
     _FIELDS = (
         "experimentName",
@@ -317,6 +344,7 @@ class RoccoConfig(Mapping[str, Any]):
         "countingParams",
         "peakParams",
         "outputParams",
+        "scParams",
     )
 
     def __getitem__(self, key: str) -> Any:
@@ -402,11 +430,12 @@ def _resolveConfigPathsInPlace(configData: dict[str, Any], baseDir: Path) -> Non
     for key in _SCALAR_PATH_KEYS:
         if key in configData:
             configData[key] = _resolveRelativePath(configData[key], baseDir)
-    if isinstance(configData.get("countingParams.cellMetadata"), Mapping):
-        meta = dict(configData["countingParams.cellMetadata"])
-        if "path" in meta:
-            meta["path"] = _resolveRelativePath(meta["path"], baseDir)
-        configData["countingParams.cellMetadata"] = meta
+    for metaKey in ("countingParams.cellMetadata", "scParams.cellMetadata"):
+        if isinstance(configData.get(metaKey), Mapping):
+            meta = dict(configData[metaKey])
+            if "path" in meta:
+                meta["path"] = _resolveRelativePath(meta["path"], baseDir)
+            configData[metaKey] = meta
     for listKey in (
         "inputParams.files",
         "inputParams.bamFiles",
@@ -442,14 +471,15 @@ def _resolveConfigPathsInPlace(configData: dict[str, Any], baseDir: Path) -> Non
                 for item in inputSection["samples"]
             ]
 
-    countingSection = configData.get("countingParams")
-    if isinstance(countingSection, dict) and isinstance(
-        countingSection.get("cellMetadata"), dict
-    ):
-        if "path" in countingSection["cellMetadata"]:
-            countingSection["cellMetadata"]["path"] = _resolveRelativePath(
-                countingSection["cellMetadata"]["path"], baseDir
-            )
+    for sectionKey in ("countingParams", "scParams"):
+        metaSection = configData.get(sectionKey)
+        if isinstance(metaSection, dict) and isinstance(
+            metaSection.get("cellMetadata"), dict
+        ):
+            if "path" in metaSection["cellMetadata"]:
+                metaSection["cellMetadata"]["path"] = _resolveRelativePath(
+                    metaSection["cellMetadata"]["path"], baseDir
+                )
 
     outputSection = configData.get("outputParams")
     if isinstance(outputSection, dict):
@@ -540,7 +570,7 @@ def applyConfigOverrides(
                         f"Unknown config override key {key + '.' + str(field)!r}"
                     )
             value = dict(value)
-            if key == "countingParams.cellMetadata" and "path" in value:
+            if key in {"countingParams.cellMetadata", "scParams.cellMetadata"} and "path" in value:
                 value["path"] = _resolveRelativePath(value["path"], cwd)
         elif key in _SCALAR_PATH_KEYS:
             value = _resolveRelativePath(value, cwd)
@@ -872,8 +902,20 @@ def _parseSamples(
             entryMap.get("sourceKind"),
             f"{entryLabel}.sourceKind",
         )
+        formatKind = _normalizeSourceKind(
+            entryMap.get("format"),
+            f"{entryLabel}.format",
+        )
+        if sampleKind is not None and formatKind is not None and sampleKind != formatKind:
+            logger.warning(
+                "`%s.format` (%s) is ignored because `%s.sourceKind` (%s) is also set",
+                entryLabel,
+                formatKind,
+                entryLabel,
+                sampleKind,
+            )
         if sampleKind is None:
-            sampleKind = globalSourceKind or _detectSourceKind(pathStr)
+            sampleKind = formatKind or globalSourceKind or _detectSourceKind(pathStr)
 
         if isAnonPathControl and (pathStr, sampleKind) in anonControlByKey:
             # reuse identical control file descriptor so shared paths open once in ccounts
@@ -1211,11 +1253,32 @@ def _parseGenomeConfig(
     )
 
 
-def _parseCountingConfig(
+def _collectCellMetadataRaw(
+    configMap: Mapping[str, Any],
+    section: str,
+) -> tuple[bool, Any]:
+    prefix = f"{section}.cellMetadata"
+    hasRoot = _cfgHas(configMap, prefix)
+    rootVal = _cfgGet(configMap, prefix, None) if hasRoot else None
+    dottedSubkeys = {
+        fieldName: _cfgGet(configMap, f"{prefix}.{fieldName}")
+        for fieldName in _CELL_METADATA_KEYS
+        if _cfgHas(configMap, f"{prefix}.{fieldName}")
+    }
+    if not hasRoot and not dottedSubkeys:
+        return False, None
+    if rootVal is not None and not isinstance(rootVal, Mapping):
+        return True, rootVal
+    merged: dict[str, Any] = dict(rootVal or {})
+    merged.update(dottedSubkeys)
+    return True, (merged or None)
+
+
+def _parseCountingAndSingleCellConfig(
     configMap: Mapping[str, Any],
     inputCfg: InputConfig,
     baseDir: Path,
-) -> CountingConfig:
+) -> tuple[CountingConfig, SingleCellConfig]:
     intervalSizeBP = checkInt(
         _cfgGet(configMap, "countingParams.intervalSizeBP", 100),
         "countingParams.intervalSizeBP",
@@ -1257,12 +1320,43 @@ def _parseCountingConfig(
         minStrict=True,
     )
 
+    hasCountMode = _cfgHas(configMap, "countingParams.countMode") and (
+        _cfgGet(configMap, "countingParams.countMode") is not None
+    )
     countMode = checkChoice(
-        _cfgGet(configMap, "countingParams.countMode", "conservedFractionalOverlap"),
+        _cfgGet(configMap, "countingParams.countMode", _SC_DEFAULT_COUNT_MODE),
         "countingParams.countMode",
         _VALID_COUNT_MODES,
     )
     assert countMode is not None
+
+    hasScDefaultCountMode = _cfgHas(configMap, "scParams.defaultCountMode") and (
+        _cfgGet(configMap, "scParams.defaultCountMode") is not None
+    )
+    if hasScDefaultCountMode:
+        scDefaultCountMode = checkChoice(
+            _cfgGet(configMap, "scParams.defaultCountMode"),
+            "scParams.defaultCountMode",
+            _VALID_SC_COUNT_MODES,
+        )
+        assert scDefaultCountMode is not None
+        if not hasFragments:
+            logger.warning(
+                "`scParams.defaultCountMode=%r` is ignored without FRAGMENTS inputs",
+                scDefaultCountMode,
+            )
+        elif not hasBAM and hasCountMode and countMode != scDefaultCountMode:
+            logger.warning(
+                "`countingParams.countMode=%r` is ignored for FRAGMENTS inputs because `scParams.defaultCountMode=%r` is set",
+                countMode,
+                scDefaultCountMode,
+            )
+    else:
+        scDefaultCountMode = (
+            countMode
+            if countMode in _VALID_SC_COUNT_MODES
+            else _SC_DEFAULT_COUNT_MODE
+        )
 
     bamInputMode = checkChoice(
         _cfgGet(configMap, "countingParams.bamInputMode", "auto"),
@@ -1344,24 +1438,123 @@ def _parseCountingConfig(
         _cfgGet(configMap, "countingParams.inferFragmentLength", False),
         "countingParams.inferFragmentLength",
     )
-    fragmentsUseReadSupport = checkBool(
-        _cfgGet(configMap, "countingParams.fragmentsUseReadSupport", False),
-        "countingParams.fragmentsUseReadSupport",
+
+    hasScReadSupport = _cfgHas(configMap, "scParams.fragmentsUseReadSupport")
+    hasCountReadSupport = _cfgHas(configMap, "countingParams.fragmentsUseReadSupport")
+    if hasScReadSupport:
+        fragmentsUseReadSupport = checkBool(
+            _cfgGet(
+                configMap,
+                "scParams.fragmentsUseReadSupport",
+                _SC_DEFAULT_FRAGMENTS_USE_READ_SUPPORT,
+            ),
+            "scParams.fragmentsUseReadSupport",
+        )
+        if hasCountReadSupport:
+            countReadSupport = checkBool(
+                _cfgGet(
+                    configMap,
+                    "countingParams.fragmentsUseReadSupport",
+                    _SC_DEFAULT_FRAGMENTS_USE_READ_SUPPORT,
+                ),
+                "countingParams.fragmentsUseReadSupport",
+            )
+            if countReadSupport != fragmentsUseReadSupport:
+                logger.warning(
+                    "`countingParams.fragmentsUseReadSupport` is ignored because `scParams.fragmentsUseReadSupport` is set"
+                )
+    else:
+        fragmentsUseReadSupport = checkBool(
+            _cfgGet(
+                configMap,
+                "countingParams.fragmentsUseReadSupport",
+                _SC_DEFAULT_FRAGMENTS_USE_READ_SUPPORT,
+            ),
+            "countingParams.fragmentsUseReadSupport",
+        )
+
+    hasScBarcodeTag = _cfgHas(configMap, "scParams.barcodeTag")
+    hasCountBarcodeTag = _cfgHas(configMap, "countingParams.barcodeTag")
+    if hasScBarcodeTag:
+        barcodeTag = _checkBarcodeTag(
+            _cfgGet(configMap, "scParams.barcodeTag", _SC_DEFAULT_BARCODE_TAG),
+            "scParams.barcodeTag",
+        )
+        if hasCountBarcodeTag:
+            countBarcodeTag = _checkBarcodeTag(
+                _cfgGet(configMap, "countingParams.barcodeTag", _SC_DEFAULT_BARCODE_TAG),
+                "countingParams.barcodeTag",
+            )
+            if countBarcodeTag != barcodeTag:
+                logger.warning(
+                    "`countingParams.barcodeTag` (%s) is ignored because `scParams.barcodeTag` (%s) is set",
+                    countBarcodeTag,
+                    barcodeTag,
+                )
+    else:
+        barcodeTag = _checkBarcodeTag(
+            _cfgGet(configMap, "countingParams.barcodeTag", _SC_DEFAULT_BARCODE_TAG),
+            "countingParams.barcodeTag",
+        )
+
+    hasScMeta, rawScMeta = _collectCellMetadataRaw(configMap, "scParams")
+    hasCountMeta, rawCountMeta = _collectCellMetadataRaw(configMap, "countingParams")
+    scMeta = (
+        _validateCellMetadata(rawScMeta, "scParams.cellMetadata", baseDir)
+        if hasScMeta
+        else None
     )
-    barcodeTag = _checkBarcodeTag(
-        _cfgGet(configMap, "countingParams.barcodeTag", "CB"),
-        "countingParams.barcodeTag",
+    countMeta = (
+        _validateCellMetadata(rawCountMeta, "countingParams.cellMetadata", baseDir)
+        if hasCountMeta
+        else None
     )
-    cellMetadata = _validateCellMetadata(
-        _cfgGet(configMap, "countingParams.cellMetadata", None),
-        "countingParams.cellMetadata",
-        baseDir,
+    if scMeta is not None and countMeta is not None and scMeta != countMeta:
+        logger.warning(
+            "`countingParams.cellMetadata` is ignored because `scParams.cellMetadata` is set"
+        )
+    cellMetadata = scMeta if scMeta is not None else countMeta
+
+    fits, autoFits = parseFitSpecs(_cfgGet(configMap, "scParams.fits", None))
+    rawIncludeGroups = parseExactGroupList(
+        _cfgGet(configMap, "scParams.includeGroups", None),
+        "scParams.includeGroups",
+        allowNone=True,
     )
+    rawExcludeGroups = (
+        parseExactGroupList(
+            _cfgGet(configMap, "scParams.excludeGroups", None),
+            "scParams.excludeGroups",
+            allowNone=False,
+        )
+        or ()
+    )
+    if (rawIncludeGroups is not None or rawExcludeGroups) and not autoFits:
+        logger.warning(
+            "`scParams.includeGroups` / `scParams.excludeGroups` are ignored unless `scParams.fits='auto'`"
+        )
+        includeGroups: tuple[str, ...] | None = None
+        excludeGroups: tuple[str, ...] = ()
+    else:
+        includeGroups = rawIncludeGroups
+        excludeGroups = rawExcludeGroups
+
+    hasMultiFits = bool(autoFits or fits is not None)
     selectGroups = _parseCommaSafeStrList(
         _cfgGet(configMap, "countingParams.selectGroups", None),
         "countingParams.selectGroups",
         allowNone=True,
     )
+    if hasMultiFits:
+        if selectGroups is not None:
+            logger.warning(
+                "`countingParams.selectGroups` is ignored because `scParams.fits` is set"
+            )
+            selectGroups = None
+        if any(sample.selectGroups is not None for sample in allUniqueSamples):
+            logger.warning(
+                "Per-sample `selectGroups` entries are ignored because `scParams.fits` is set"
+            )
 
     rawThreads = _cfgGet(configMap, "countingParams.threads", "auto")
     if isinstance(rawThreads, str):
@@ -1383,13 +1576,20 @@ def _parseCountingConfig(
         "countingParams.lowMemory",
     )
 
+    def _effectiveCountMode(sample: SampleConfig) -> str:
+        if sample.countMode is not None:
+            return sample.countMode
+        if sample.sourceKind == "FRAGMENTS":
+            return scDefaultCountMode if hasScDefaultCountMode else countMode
+        return countMode
+
     if normMethod == "RPGC":
         if hasH5AD:
             raise ValueError(
                 "RPGC normalization is not supported for H5AD inputs; use `CPM` or `RPKM`"
             )
         for sample in allUniqueSamples:
-            effectiveMode = sample.countMode or countMode
+            effectiveMode = _effectiveCountMode(sample)
             if effectiveMode not in _RPGC_COUNT_MODES:
                 raise ValueError(
                     f"RPGC normalization requires countMode in {sorted(_RPGC_COUNT_MODES)}, "
@@ -1416,15 +1616,16 @@ def _parseCountingConfig(
                 )
 
     if fragmentsUseReadSupport and not hasFragments:
-        raise ValueError(
-            "`countingParams.fragmentsUseReadSupport=true` requires at least one FRAGMENTS sample"
+        logger.warning(
+            "`fragmentsUseReadSupport=true` is ignored without FRAGMENTS inputs"
         )
+        fragmentsUseReadSupport = False
 
     if hasFragments:
         for sample in allUniqueSamples:
             if sample.sourceKind != "FRAGMENTS":
                 continue
-            effectiveMode = sample.countMode or countMode
+            effectiveMode = _effectiveCountMode(sample)
             if effectiveMode == "ffp":
                 raise ValueError(
                     f"`countMode='ffp'` is BAM-only and cannot be used for FRAGMENTS sample {sample.name!r}"
@@ -1456,7 +1657,7 @@ def _parseCountingConfig(
                 f"{bamOnlyViolations}"
             )
 
-    if not hasBAM and not hasFragments and countMode != "conservedFractionalOverlap":
+    if not hasBAM and not hasFragments and countMode != _SC_DEFAULT_COUNT_MODE:
         raise ValueError(
             f"`countingParams.countMode={countMode!r}` applies only to BAM or FRAGMENTS inputs"
         )
@@ -1464,7 +1665,13 @@ def _parseCountingConfig(
     for sample in allUniqueSamples:
         effectiveMeta = sample.cellMetadata or cellMetadata
         effectiveGroups = (
-            sample.selectGroups if sample.selectGroups is not None else selectGroups
+            None
+            if hasMultiFits
+            else (
+                sample.selectGroups
+                if sample.selectGroups is not None
+                else selectGroups
+            )
         )
         if effectiveMeta is not None:
             metaPath = effectiveMeta.get("path")
@@ -1483,17 +1690,18 @@ def _parseCountingConfig(
                 raise ValueError(
                     f"`cellMetadata.path` is required for {sample.sourceKind} sample {sample.name!r}"
                 )
-        if effectiveGroups is not None:
+        if hasMultiFits or effectiveGroups is not None:
             hasGroupColumn = (
                 effectiveMeta is not None and effectiveMeta.get("groupColumn") is not None
             )
             if not hasGroupColumn and sample.barcodeGroupMapFile is None:
+                sourceLabel = "`scParams.fits`" if hasMultiFits else "`selectGroups`"
                 raise ValueError(
-                    f"`selectGroups` for sample {sample.name!r} requires "
+                    f"{sourceLabel} for sample {sample.name!r} requires "
                     "`cellMetadata.groupColumn` or `barcodeGroupMapFile`"
                 )
 
-    return CountingConfig(
+    countingCfg = CountingConfig(
         intervalSizeBP=intervalSizeBP,
         normMethod=normMethod,
         scaleFactor=scaleFactor,
@@ -1516,6 +1724,17 @@ def _parseCountingConfig(
         fixControl=fixControl,
         pseudocount=pseudocount,
     )
+    scCfg = SingleCellConfig(
+        barcodeTag=barcodeTag,
+        defaultCountMode=scDefaultCountMode,
+        fragmentsUseReadSupport=fragmentsUseReadSupport,
+        cellMetadata=cellMetadata,
+        fits=fits,
+        autoFits=autoFits,
+        includeGroups=includeGroups,
+        excludeGroups=excludeGroups,
+    )
+    return countingCfg, scCfg
 
 
 def _parsePeakConfig(
@@ -1812,7 +2031,7 @@ def _parsePeakConfig(
     )
 
 
-def _experimentOutputStem(experimentName: str) -> str:
+def _safeExperimentName(experimentName: str) -> str:
     # collapse whitespace and unsafe path characters so derived filenames stay one component
     safeName = re.sub(r"[^A-Za-z0-9._-]+", "_", experimentName).strip("._-")
     if not safeName:
@@ -1821,7 +2040,11 @@ def _experimentOutputStem(experimentName: str) -> str:
             "to derive default output filenames; set `outputParams.outputPrefix` "
             "or `outputParams.outputFile` explicitly"
         )
-    return f"{safeName}_peaks"
+    return safeName
+
+
+def _experimentOutputStem(experimentName: str) -> str:
+    return f"{_safeExperimentName(experimentName)}_peaks"
 
 
 def _parseOutputConfig(
@@ -1829,6 +2052,7 @@ def _parseOutputConfig(
     baseDir: Path,
     *,
     experimentName: str = "rocco",
+    hasMultiFits: bool = False,
 ) -> OutputConfig:
     prefixRaw = checkStr(
         _cfgGet(configMap, "outputParams.outputPrefix", None),
@@ -1848,7 +2072,18 @@ def _parseOutputConfig(
         "outputParams.outputFile",
         allowNone=True,
     )
-    if outputFileRaw is not None:
+    if hasMultiFits:
+        if outputPrefix is None:
+            outputPrefix = _resolveRelativePath(
+                _safeExperimentName(experimentName), baseDir
+            )
+        if outputFileRaw is not None:
+            logger.warning(
+                "`outputParams.outputFile` is ignored when `scParams.fits` is set; using prefix %s",
+                outputPrefix,
+            )
+        outputFile = f"{outputPrefix}.bed"
+    elif outputFileRaw is not None:
         outputFile = _resolveRelativePath(outputFileRaw, baseDir)
     elif outputPrefix is not None:
         outputFile = f"{outputPrefix}.bed"
@@ -1873,7 +2108,7 @@ def resolveConfig(
     *,
     baseDir: str | Path | None = None,
 ) -> RoccoConfig:
-    """Load, override, and validate a complete 5-section ROCCO configuration."""
+    """Load, override, and validate a complete ROCCO configuration."""
     if isinstance(configSource, RoccoConfig):
         if overrides:
             raise ValueError("Cannot apply `--set` overrides to an already-resolved RoccoConfig")
@@ -1894,7 +2129,9 @@ def resolveConfig(
     )
     genomeParams = _parseGenomeConfig(rawConfig, resolvedBaseDir)
     inputParams = _parseSamples(rawConfig, resolvedBaseDir)
-    countingParams = _parseCountingConfig(rawConfig, inputParams, resolvedBaseDir)
+    countingParams, scParams = _parseCountingAndSingleCellConfig(
+        rawConfig, inputParams, resolvedBaseDir
+    )
     if (
         countingParams.normMethod != "NONE"
         and not genomeParams.normalizationChromosomes
@@ -1907,6 +2144,7 @@ def resolveConfig(
         rawConfig,
         resolvedBaseDir,
         experimentName=experimentName,
+        hasMultiFits=scParams.hasMultiFits,
     )
 
     return RoccoConfig(
@@ -1916,6 +2154,7 @@ def resolveConfig(
         countingParams=countingParams,
         peakParams=peakParams,
         outputParams=outputParams,
+        scParams=scParams,
     )
 
 
@@ -1927,6 +2166,8 @@ __all__ = [
     "PeakConfig",
     "RoccoConfig",
     "SampleConfig",
+    "SingleCellConfig",
+    "SingleCellFitConfig",
     "_configOverrideKeys",
     "_configOverrideMappings",
     "applyConfigOverrides",
