@@ -2971,3 +2971,175 @@ def detectDeadLociC(
                 if deadLocusValidView[vPos] != 0:
                     outView[validIdxView[vPos]] = 1
     return deadLocusMaskVec
+
+
+def estimateBgScoreAutocorrC(
+    meanVec,
+    seVec,
+    scoresVec,
+    validMaskVec=None,
+    double tauBgSq=0.0,
+    double minEffect=0.0,
+    int stepBP=50,
+    int maxFitLoci=200000,
+    acfMaxLagBP=None,
+    bint recomputeScores=False,
+):
+    """Estimate background score lag autocorrelation, center, and scale for a 1D track."""
+    meanArrVec = checkContig1dF64C(
+        meanVec, "meanVec", allowEmpty=True, requireFinite=True
+    )
+    seArrVec = checkContig1dF64C(
+        seVec, "seVec", allowEmpty=True, requireFinite=True
+    )
+    scoreArrVec = checkContig1dF64C(
+        scoresVec, "scoresVec", allowEmpty=True, requireFinite=True
+    )
+    cdef Py_ssize_t n = meanArrVec.shape[0]
+    if seArrVec.shape[0] != n or scoreArrVec.shape[0] != n:
+        raise ValueError("`meanVec`, `seVec`, and `scoresVec` must have equal length")
+    checkNonNegFiniteF64C(tauBgSq, "tauBgSq")
+    checkFiniteF64C(minEffect, "minEffect")
+    checkPosIntC(stepBP, "stepBP")
+    checkPosIntC(maxFitLoci, "maxFitLoci")
+
+    cdef int maxLagCapBP = <int>_DEFAULT_ACF_MAX_LAG_BP
+    cdef int maxLagBP = 4000
+    cdef double acfLagVal
+    if acfMaxLagBP is not None:
+        if isinstance(acfMaxLagBP, (bool, np.bool_)):
+            raise ValueError("`acfMaxLagBP` must be a finite positive number")
+        acfLagVal = float(acfMaxLagBP)
+        checkPosFiniteF64C(acfLagVal, "acfMaxLagBP")
+        if acfLagVal > <double>maxLagCapBP:
+            maxLagBP = maxLagCapBP
+        elif acfLagVal > 4000.0:
+            maxLagBP = <int>(acfLagVal + 0.5)
+    cdef int dMax = maxLagBP // stepBP
+    if dMax < 24:
+        dMax = 24
+    elif dMax > 500:
+        dMax = 500
+
+    bgAutocorrVec = np.zeros(dMax, dtype=np.float64)
+    if n < 4:
+        return {
+            "bgScoreAutocorrVec": bgAutocorrVec,
+            "bgScoreSampleCount": 0,
+            "bgNullCenter": 0.0,
+            "bgNullScale": 1.0,
+        }
+
+    cdef Py_ssize_t nMaskValid
+    maskU8Vec, nMaskValid = checkValidMaskU8C(
+        validMaskVec,
+        n,
+        "validMaskVec",
+        materializeIfNone=False,
+    )
+    if maskU8Vec is not None:
+        validIdxVec = (
+            np.ascontiguousarray(np.flatnonzero(maskU8Vec), dtype=np.int64)
+            if nMaskValid >= 32
+            else np.empty(0, dtype=np.int64)
+        )
+    else:
+        validIdxVec = np.arange(n, dtype=np.int64)
+
+    cdef Py_ssize_t nValid = validIdxVec.shape[0]
+    if nValid < 32:
+        return {
+            "bgScoreAutocorrVec": bgAutocorrVec,
+            "bgScoreSampleCount": 0,
+            "bgNullCenter": 0.0,
+            "bgNullScale": 1.0,
+        }
+
+    cdef const unsigned char[::1] maskU8View
+    cdef const unsigned char *maskPtr = NULL
+    if maskU8Vec is not None:
+        maskU8View = maskU8Vec
+        maskPtr = &maskU8View[0]
+
+    cdef Py_ssize_t acMaxPairs = maxFitLoci if maxFitLoci < 50000 else 50000
+    cdef Py_ssize_t acCutStride = nValid // acMaxPairs if nValid > acMaxPairs else 1
+    acCutIdxVec = np.ascontiguousarray(validIdxVec[::acCutStride], dtype=np.int64)
+
+    cdef double acMinEff = minEffect if minEffect > 0.0 else 0.0
+    cdef Py_ssize_t acPairBudget = 2000000 if recomputeScores else 10000000
+    cdef Py_ssize_t acLagFloor = 4096 if recomputeScores else 8192
+    cdef Py_ssize_t acLagPairs = acPairBudget // dMax
+    if acLagPairs < acLagFloor:
+        acLagPairs = acLagFloor
+    if acLagPairs > acMaxPairs:
+        acLagPairs = acMaxPairs
+
+    cdef double[::1] meanView = meanArrVec
+    cdef double[::1] seView = seArrVec
+    cdef double[::1] scoreView = scoreArrVec
+    cdef long long[::1] validIdxView = validIdxVec
+    cdef long long[::1] acCutIdxView = acCutIdxVec
+    stratumDfVec = np.array([np.inf], dtype=np.float64)
+    cdef double[::1] stratumDfView = stratumDfVec
+    cdef double[::1] acScoreSubView
+    cdef double bgScoreCut = 2.5
+
+    if recomputeScores:
+        acScoreSubVec = np.empty(acCutIdxVec.shape[0], dtype=np.float64)
+        acScoreSubView = acScoreSubVec
+        with nogil:
+            _evalUnflooredScoreSubC(
+                acCutIdxView,
+                meanView,
+                seView,
+                NULL,
+                stratumDfView,
+                tauBgSq,
+                acMinEff,
+                _SCORE_MODE_WALD,
+                acScoreSubView,
+            )
+        bgScoreCut = _estimateBgScoreCut(acScoreSubVec)
+    else:
+        bgScoreCut = _estimateBgScoreCut(scoreArrVec[acCutIdxVec])
+
+    cdef double[::1] bgAutocorrView = bgAutocorrVec
+    cdef double[::1] acSxxView = np.empty(dMax, dtype=np.float64)
+    cdef double[::1] acSyyView = np.empty(dMax, dtype=np.float64)
+    cdef double[::1] acSxyView = np.empty(dMax, dtype=np.float64)
+    cdef double[::1] acPairCntView = np.empty(dMax, dtype=np.float64)
+    cdef Py_ssize_t bgSampleCount = 0
+    cdef double bgNullCenter = 0.0, bgNullScale = 1.0
+
+    with nogil:
+        _bgScoreAutocorrC(
+            maskPtr,
+            validIdxView,
+            meanView,
+            scoreView,
+            seView,
+            NULL,
+            stratumDfView,
+            tauBgSq,
+            acMinEff,
+            _SCORE_MODE_WALD,
+            1 if recomputeScores else 0,
+            bgScoreCut,
+            dMax,
+            acLagPairs,
+            acSxxView,
+            acSyyView,
+            acSxyView,
+            acPairCntView,
+            bgAutocorrView,
+            &bgSampleCount,
+            &bgNullCenter,
+            &bgNullScale,
+        )
+
+    return {
+        "bgScoreAutocorrVec": bgAutocorrVec,
+        "bgScoreSampleCount": int(bgSampleCount),
+        "bgNullCenter": float(bgNullCenter),
+        "bgNullScale": float(bgNullScale),
+    }

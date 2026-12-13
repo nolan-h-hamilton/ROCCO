@@ -412,6 +412,21 @@ def _bhAdjustLogPValues(
     return logQVec
 
 
+def _resolveBgSampleCount(track: Mapping[str, Any]) -> int | None:
+    rawCount = track.get("bgScoreSampleCount")
+    if rawCount is not None:
+        return int(rawCount)
+    for key, val in track.items():
+        if (
+            isinstance(key, str)
+            and key.startswith("bgScore")
+            and key.endswith("Count")
+            and val is not None
+        ):
+            return int(val)
+    return None
+
+
 def score_peaks_from_gls(
     peaks: str | Path | Sequence[tuple[Any, ...]],
     chromTracks: Mapping[str, Mapping[str, Any]],
@@ -532,13 +547,13 @@ def score_peaks_from_gls(
             validMaskVec = np.ones(nBins, dtype=bool)
 
         rawAcf = track.get("bgScoreAutocorrVec")
-        rawAnchors = track.get("bgScoreAnchorCount")
-        anchorCount = int(rawAnchors) if rawAnchors is not None else 0
+        rawBgCount = _resolveBgSampleCount(track)
+        bgCount = int(rawBgCount) if rawBgCount is not None else 0
         rawNullCenter = track.get("bgNullCenter")
         rawNullScale = track.get("bgNullScale")
         nullCenter = 0.0
         nullScale = 1.0
-        if rawAnchors is None or anchorCount >= 32:
+        if rawBgCount is None or bgCount >= 32:
             if rawNullCenter is not None:
                 mu0 = float(rawNullCenter)
                 if math.isfinite(mu0):
@@ -551,7 +566,7 @@ def score_peaks_from_gls(
         acfPrefixVec: np.ndarray | None = None
         lagAcfPrefixVec: np.ndarray | None = None
         sumTaperRho = 0.0
-        if rawAcf is not None and anchorCount >= 32:
+        if rawAcf is not None and bgCount >= 32:
             acfVec = check1dArray(
                 rawAcf,
                 f"bgScoreAutocorrVec[{chrom}]",

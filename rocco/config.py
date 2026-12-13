@@ -124,6 +124,8 @@ _configOverrideKeys: frozenset[str] = (
             "inputParams.bamFilesControl",
             "inputParams.samples",
             "inputParams.sourceKind",
+            "inputParams.signalTrack",
+            "inputParams.sigmaTrack",
             "countingParams.intervalSizeBP",
             "countingParams.normMethod",
             "countingParams.scaleFactor",
@@ -167,6 +169,8 @@ _configOverrideKeys: frozenset[str] = (
             "peakParams.scorePriorDF",
             "peakParams.scoreMinEffect",
             "peakParams.scoreShotNoise",
+            "peakParams.scoreBgSharedVar",
+            "peakParams.signalDetrend",
             "peakParams.scoreCompositeWeights",
             "peakParams.scoreCompositeThreshold",
             "peakParams.scoreProbThreshold",
@@ -191,11 +195,27 @@ _SCALAR_PATH_KEYS: frozenset[str] = frozenset(
     {
         "genomeParams.chromSizesFile",
         "genomeParams.blacklistFile",
+        "inputParams.signalTrack",
+        "inputParams.sigmaTrack",
         "countingParams.cellMetadata.path",
         "scParams.cellMetadata.path",
         "outputParams.outputFile",
         "outputParams.outputPrefix",
     }
+)
+
+_GIVEN_TRACK_SUFFIXES: tuple[str, ...] = (
+    ".bw",
+    ".bigwig",
+    ".bedgraph",
+    ".bg",
+    ".bdg",
+    ".bedgraph.gz",
+    ".bg.gz",
+    ".bdg.gz",
+    ".bedgraph.bgz",
+    ".bg.bgz",
+    ".bdg.bgz",
 )
 
 
@@ -239,15 +259,21 @@ class GenomeConfig:
 
 @dataclass(frozen=True)
 class InputConfig:
-    """Validated input sample collection with optional matched or broadcast controls."""
+    """Validated input sample collection or paired given signal and sigma tracks."""
 
     samples: tuple[SampleConfig, ...]
     sourceKind: str | None
     controlSamples: tuple[SampleConfig, ...] = ()
+    signalTrack: str | None = None
+    sigmaTrack: str | None = None
 
     @property
     def hasControls(self) -> bool:
         return len(self.controlSamples) > 0
+
+    @property
+    def hasGivenTracks(self) -> bool:
+        return self.signalTrack is not None and self.sigmaTrack is not None
 
     @property
     def uniqueControlSamples(self) -> tuple[SampleConfig, ...]:
@@ -314,6 +340,8 @@ class PeakConfig:
     scoreProbThreshold: float = _DEFAULT_SCORE_PROB_THRESHOLD
     broadUnseededQValue: float | None = _DEFAULT_BROAD_UNSEEDED_QVALUE
     broadWeakZ: float = _DEFAULT_BROAD_WEAK_Z
+    signalDetrend: bool = True
+    scoreBgSharedVar: float | str | None = None
 
 
 @dataclass(frozen=True)
@@ -460,6 +488,11 @@ def _resolveConfigPathsInPlace(configData: dict[str, Any], baseDir: Path) -> Non
 
     inputSection = configData.get("inputParams")
     if isinstance(inputSection, dict):
+        for pathField in ("signalTrack", "sigmaTrack"):
+            if pathField in inputSection:
+                inputSection[pathField] = _resolveRelativePath(
+                    inputSection[pathField], baseDir
+                )
         for listField in ("files", "bamFiles", "bamFilesControl"):
             if isinstance(inputSection.get(listField), list):
                 inputSection[listField] = [
@@ -799,6 +832,19 @@ def resolveBamExtensions(
     )
 
 
+def _checkGivenTrackPath(rawPath: Any, name: str, baseDir: Path) -> str:
+    parsed = checkStr(rawPath, name)
+    assert parsed is not None
+    resolved = _resolveRelativePath(parsed, baseDir)
+    lower = Path(resolved).name.lower()
+    if not lower.endswith(_GIVEN_TRACK_SUFFIXES):
+        raise ValueError(
+            f"Unsupported track format for `{name}` ({parsed!r}); "
+            "expected BigWig (.bw, .bigWig) or bedGraph (.bedGraph, .bg, .bdg[.gz|.bgz])"
+        )
+    return str(resolved)
+
+
 def _parseSamples(
     configMap: Mapping[str, Any],
     baseDir: Path,
@@ -816,6 +862,13 @@ def _parseSamples(
     hasSamples = _cfgHas(configMap, "inputParams.samples") and (
         _cfgGet(configMap, "inputParams.samples") is not None
     )
+    hasSignalTrack = _cfgHas(configMap, "inputParams.signalTrack") and (
+        _cfgGet(configMap, "inputParams.signalTrack") is not None
+    )
+    hasSigmaTrack = _cfgHas(configMap, "inputParams.sigmaTrack") and (
+        _cfgGet(configMap, "inputParams.sigmaTrack") is not None
+    )
+    hasGivenTracks = hasSignalTrack or hasSigmaTrack
     rawControlFiles = _cfgGet(configMap, "inputParams.bamFilesControl", None)
     if rawControlFiles is not None:
         if not isinstance(rawControlFiles, list):
@@ -827,10 +880,43 @@ def _parseSamples(
                 )
     hasBamFilesControl = bool(rawControlFiles)
 
+    if hasGivenTracks:
+        if hasFiles or hasBamFiles or hasSamples or hasBamFilesControl:
+            raise ValueError(
+                "Cannot combine `inputParams.signalTrack`/`sigmaTrack` with "
+                "`samples`, `files`, `bamFiles`, or `bamFilesControl`"
+            )
+        if not (hasSignalTrack and hasSigmaTrack):
+            raise ValueError(
+                "Both `inputParams.signalTrack` and `inputParams.sigmaTrack` must be provided together"
+            )
+        if globalSourceKind is not None:
+            raise ValueError(
+                "`inputParams.sourceKind` cannot be set with `inputParams.signalTrack`/`sigmaTrack`"
+            )
+        signalPath = _checkGivenTrackPath(
+            _cfgGet(configMap, "inputParams.signalTrack"),
+            "inputParams.signalTrack",
+            baseDir,
+        )
+        sigmaPath = _checkGivenTrackPath(
+            _cfgGet(configMap, "inputParams.sigmaTrack"),
+            "inputParams.sigmaTrack",
+            baseDir,
+        )
+        return InputConfig(
+            samples=(),
+            sourceKind=None,
+            controlSamples=(),
+            signalTrack=signalPath,
+            sigmaTrack=sigmaPath,
+        )
+
     presentCount = int(hasFiles) + int(hasBamFiles) + int(hasSamples)
     if presentCount == 0:
         raise ValueError(
-            "inputParams must define one of `samples`, `files`, or `bamFiles`"
+            "inputParams must define one of `samples`, `files`, `bamFiles`, "
+            "or the pair `signalTrack` and `sigmaTrack`"
         )
     if presentCount > 1:
         raise ValueError(
@@ -1291,7 +1377,24 @@ def _parseCountingAndSingleCellConfig(
     hasFragments = any(sample.sourceKind == "FRAGMENTS" for sample in allUniqueSamples)
 
     rawNorm = _cfgGet(configMap, "countingParams.normMethod", None)
-    if rawNorm is None:
+    if inputCfg.hasGivenTracks:
+        if rawNorm is None:
+            normMethod = "NONE"
+        else:
+            parsedNorm = checkChoice(
+                rawNorm,
+                "countingParams.normMethod",
+                _VALID_NORM_METHODS,
+                uppercase=True,
+            )
+            assert parsedNorm is not None
+            if parsedNorm != "NONE":
+                raise ValueError(
+                    "Library normalization (`countingParams.normMethod`) is not supported "
+                    f"for given signal/sigma tracks; got {parsedNorm!r}, expected 'NONE'"
+                )
+            normMethod = parsedNorm
+    elif rawNorm is None:
         normMethod = "CPM" if hasH5AD else "RPGC"
     else:
         parsedNorm = checkChoice(
@@ -1662,6 +1765,36 @@ def _parseCountingAndSingleCellConfig(
             f"`countingParams.countMode={countMode!r}` applies only to BAM or FRAGMENTS inputs"
         )
 
+    if inputCfg.hasGivenTracks:
+        givenViolations: list[str] = []
+        if abs(scaleFactor - 1.0) > 1.0e-12:
+            givenViolations.append("countingParams.scaleFactor")
+        if fixControl:
+            givenViolations.append("countingParams.fixControl")
+        if _cfgHas(configMap, "countingParams.pseudocount") and _cfgGet(
+            configMap, "countingParams.pseudocount"
+        ) is not None:
+            givenViolations.append("countingParams.pseudocount")
+        if hasCountMode:
+            givenViolations.append("countingParams.countMode")
+        if hasScDefaultCountMode:
+            givenViolations.append("scParams.defaultCountMode")
+        if hasMultiFits:
+            givenViolations.append("scParams.fits")
+        if cellMetadata is not None:
+            givenViolations.append("cellMetadata")
+        if selectGroups is not None:
+            givenViolations.append("countingParams.selectGroups")
+        if hasScReadSupport or hasCountReadSupport:
+            givenViolations.append("fragmentsUseReadSupport")
+        if hasScBarcodeTag or hasCountBarcodeTag:
+            givenViolations.append("barcodeTag")
+        if givenViolations:
+            raise ValueError(
+                "Count-mode and single-cell options cannot be used with given "
+                f"signal/sigma tracks: {givenViolations}"
+            )
+
     for sample in allUniqueSamples:
         effectiveMeta = sample.cellMetadata or cellMetadata
         effectiveGroups = (
@@ -1739,6 +1872,8 @@ def _parseCountingAndSingleCellConfig(
 
 def _parsePeakConfig(
     configMap: Mapping[str, Any],
+    *,
+    hasGivenTracks: bool = False,
 ) -> PeakConfig:
     rawBudget = _cfgGet(configMap, "peakParams.budget", None)
     budget = (
@@ -1931,11 +2066,48 @@ def _parsePeakConfig(
         if scoreMinEffect is not None:
             raise ValueError("Broad peak mode requires z-score optimization (`scoreMinEffect: null`)")
 
+    defaultMinPeakScore = 0.0 if hasGivenTracks else _DEFAULT_MIN_PEAK_SCORE
+    rawMinPeakScore = _cfgGet(configMap, "peakParams.minPeakScore", None)
     minPeakScore = checkFloat(
-        _cfgGet(configMap, "peakParams.minPeakScore", _DEFAULT_MIN_PEAK_SCORE),
+        defaultMinPeakScore if rawMinPeakScore is None else rawMinPeakScore,
         "peakParams.minPeakScore",
         minVal=0.0,
     )
+    rawSignalDetrend = _cfgGet(configMap, "peakParams.signalDetrend", None)
+    signalDetrend = (
+        True
+        if rawSignalDetrend is None
+        else checkBool(rawSignalDetrend, "peakParams.signalDetrend")
+    )
+    if not hasGivenTracks and not signalDetrend:
+        raise ValueError(
+            "`peakParams.signalDetrend=false` applies only to given signal/sigma tracks"
+        )
+
+    rawScoreBgSharedVar = _cfgGet(configMap, "peakParams.scoreBgSharedVar", None)
+    scoreBgSharedVar: float | str | None
+    if not hasGivenTracks:
+        if rawScoreBgSharedVar is not None:
+            raise ValueError(
+                "`peakParams.scoreBgSharedVar` applies only to given signal/sigma tracks"
+            )
+        scoreBgSharedVar = None
+    elif rawScoreBgSharedVar is None:
+        scoreBgSharedVar = 0.0
+    elif isinstance(rawScoreBgSharedVar, str):
+        bgModeStr = rawScoreBgSharedVar.strip().lower()
+        if bgModeStr != "empirical":
+            raise ValueError(
+                "`peakParams.scoreBgSharedVar` must be `'empirical'` or a finite non-negative number"
+            )
+        scoreBgSharedVar = "empirical"
+    else:
+        scoreBgSharedVar = checkFloat(
+            rawScoreBgSharedVar,
+            "peakParams.scoreBgSharedVar",
+            minVal=0.0,
+        )
+
     rawBroadMaxGapBP = _cfgGet(configMap, "peakParams.broadMaxGapBP", None)
     broadMaxGapBP = (
         None
@@ -1974,6 +2146,11 @@ def _parsePeakConfig(
         if rawLengthScaleBP is None
         else checkInt(rawLengthScaleBP, "peakParams.lengthScaleBP", minVal=1)
     )
+    if hasGivenTracks and lengthScaleBP is None:
+        raise ValueError(
+            "`peakParams.lengthScaleBP` is required when using "
+            "`inputParams.signalTrack` and `inputParams.sigmaTrack`"
+        )
     scaleMultiplier = checkFloat(
         _cfgGet(configMap, "peakParams.scaleMultiplier", _DEFAULT_SCALE_MULTIPLIER),
         "peakParams.scaleMultiplier",
@@ -1997,6 +2174,24 @@ def _parsePeakConfig(
         dottedKey = f"peakParams.lengthScaleOptions.{optionName}"
         if _cfgHas(configMap, dottedKey):
             lengthScaleOptionValues[optionName] = _cfgGet(configMap, dottedKey)
+    if hasGivenTracks and lengthScaleOptionValues:
+        logger.warning(
+            "`peakParams.lengthScaleOptions` is ignored for given signal/sigma tracks "
+            "because `peakParams.lengthScaleBP` is provided"
+        )
+    if hasGivenTracks:
+        if _cfgHas(configMap, "peakParams.scorePriorDF") and _cfgGet(
+            configMap, "peakParams.scorePriorDF"
+        ) is not None:
+            logger.warning(
+                "`peakParams.scorePriorDF` is ignored for given signal/sigma tracks"
+            )
+        if _cfgHas(configMap, "peakParams.scoreShotNoise") and _cfgGet(
+            configMap, "peakParams.scoreShotNoise"
+        ) is not None:
+            logger.warning(
+                "`peakParams.scoreShotNoise` is ignored for given signal/sigma tracks"
+            )
     rawLengthScaleBinSize = lengthScaleOptionValues.get("binSizeBP")
     if rawLengthScaleBinSize is not None:
         lengthScaleOptionValues["binSizeBP"] = checkInt(
@@ -2028,6 +2223,8 @@ def _parsePeakConfig(
         scoreProbThreshold=scoreProbThreshold,
         broadUnseededQValue=broadUnseededQValue,
         broadWeakZ=broadWeakZ,
+        signalDetrend=signalDetrend,
+        scoreBgSharedVar=scoreBgSharedVar,
     )
 
 
@@ -2139,7 +2336,10 @@ def resolveConfig(
         raise ValueError(
             "No normalization chromosomes remain after applying `genomeParams.excludeForNorm`"
         )
-    peakParams = _parsePeakConfig(rawConfig)
+    peakParams = _parsePeakConfig(
+        rawConfig,
+        hasGivenTracks=inputParams.hasGivenTracks,
+    )
     outputParams = _parseOutputConfig(
         rawConfig,
         resolvedBaseDir,

@@ -21,6 +21,12 @@ from .dp import (
     solve_chrom_exact,
     solve_penalized_chain,
 )
+from .given import (
+    GivenTrackReader,
+    estimateGivenBgSharedVar,
+    estimateGivenTrackBudgets,
+    scoreGivenLoci,
+)
 from .inference import (
     estimateDawidSkeneBudget,
     estimateGaussianEmpiricalNull,
@@ -53,6 +59,7 @@ _SUBMODULES = {
     "config",
     "constants",
     "dp",
+    "given",
     "inference",
     "readtracks",
     "rocco",
@@ -62,6 +69,7 @@ _SUBMODULES = {
 
 __all__ = [
     "DEFAULT_EFFECTIVE_GENOME_SIZES",
+    "GivenTrackReader",
     "SingleCellConfig",
     "SingleCellFitConfig",
     "__version__",
@@ -74,6 +82,8 @@ __all__ = [
     "cscores_quantiles",
     "estimateDawidSkeneBudget",
     "estimateGaussianEmpiricalNull",
+    "estimateGivenBgSharedVar",
+    "estimateGivenTrackBudgets",
     "estimateLengthScale",
     "finalizeChromosomeBudgets",
     "loadConfig",
@@ -89,6 +99,7 @@ __all__ = [
     "resolveEffectiveGenomeSizeBP",
     "resolveGenomeSizes",
     "run_rocco",
+    "scoreGivenLoci",
     "score_loci_wls",
     "score_peaks",
     "score_peaks_from_gls",
