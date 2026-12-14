@@ -56,7 +56,7 @@ from rocco.constants import (
     _DEFAULT_PRIOR_BLOCK_COUNT,
     _DEFAULT_PROBE_MAX_SUBSAMPLE,
     _DEFAULT_SCORE_COMPOSITE_WEIGHTS,
-    _DEFAULT_SPATIAL_BLOCKS,
+    _DEFAULT_NULL_BLOCKS,
     _FALLBACK_LENGTH_SCALE_BP,
     _FALLBACK_WORKING_SPAN_BP,
     _LONG_ZERO_WINDOW_BP,
@@ -1091,6 +1091,8 @@ def _build_chrom_cache(
                 onBlock=logDivAcc.update if logDivAcc is not None else None,
             )
         )
+        if logDivAcc is not None:
+            logDivAcc.setBaselineFloor(baselineFloor)
 
         blockSummaries: list[dict[str, Any]] = []
         chromLogDivisor: float | None = None
@@ -1230,7 +1232,7 @@ def _build_chrom_cache(
                     max(1, _LONG_ZERO_WINDOW_BP // intervalBP),
                 )
             else:
-                # clamp in place when writable to avoid a duplicate (m, n) allocation
+                # floor at zero in place to avoid a copy
                 if normMat.flags.writeable:
                     np.maximum(normMat, 0.0, out=normMat)
                     signalMat = normMat
@@ -1243,6 +1245,7 @@ def _build_chrom_cache(
             applyLog2p1 = not controlsApplied
             chromBaselineFloor = None if controlsApplied else baselineFloor
             mappableMask = (~blacklistMask) & (~longZeroMask)
+            effChromLogDiv = None if controlsApplied else chromLogDivisor
             chromScores, scoreDetails = score_loci_wls(
                 signalMat,
                 interval_bp=intervalBP,
@@ -1262,6 +1265,7 @@ def _build_chrom_cache(
                 compositeThreshold=peakCfg.scoreCompositeThreshold,
                 probThreshold=peakCfg.scoreProbThreshold,
                 acfMaxLagBP=float(lengthScaleMeta["workingSpanBP"]),
+                logDivisor=effChromLogDiv,
             )
             checkArrayFinite(chromScores, f"{chrom}.scores")
             scoreDetails.pop("centered_matrix", None)
@@ -1280,8 +1284,8 @@ def _build_chrom_cache(
                     bgSharedVar=scoreDetails["bgSharedVar"],
                     glsMean=scoreDetails["mean_unfloored"],
                     glsStandardError=scoreDetails["standard_error"],
-                    nSpatialBlocks=(
-                        0 if nActiveBudgetChroms >= 4 else _DEFAULT_SPATIAL_BLOCKS
+                    nBlocks=(
+                        0 if nActiveBudgetChroms >= 4 else _DEFAULT_NULL_BLOCKS
                     ),
                     maxSubsample=budgetMaxSubsample,
                     probeWindowsBP=(

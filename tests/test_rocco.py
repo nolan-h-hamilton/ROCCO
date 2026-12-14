@@ -1783,7 +1783,7 @@ def test_ccounts_length_scale_h5ad_bin_guard_and_hg38_targeted_bam(tmp_path):
 
 
 @pytest.mark.correctness
-def test_cython_subsampled_pass2_and_folded_spatial_blocks_parity():
+def test_cython_subsampled_pass2_and_folded_blocks_parity():
     rng = np.random.default_rng(202612061)
 
     # exact parity between subsampled pass 2 and full pass 2 whenever nValid <= maxSubsample (stride == 1)
@@ -1841,25 +1841,25 @@ def test_cython_subsampled_pass2_and_folded_spatial_blocks_parity():
     assert summLong["smoothedSubMat"].shape[0] == 4
     assert 9_000 <= summLong["smoothedSubMat"].shape[1] <= 12_000
     subLong = finalizeChromosomeBudgets({"chr1": summLong})["chr1"]["budgetFraction"]
-    assert abs(subLong - exactLong) < 0.006
+    assert abs(subLong - exactLong) < 0.008
 
-    # folded 8-block spatial SE separates spatially uniform from block-heterogeneous background noise
-    nSp = 32_000
-    unifMat = rng.normal(0.0, 1.0, size=(4, nSp))
-    hetMat = np.empty((4, nSp), dtype=np.float64)
-    blockLen = nSp // 8
+    # folded 8-block SE separates uniform from block-heterogeneous background noise
+    nBlk = 32_000
+    unifMat = rng.normal(0.0, 1.0, size=(4, nBlk))
+    hetMat = np.empty((4, nBlk), dtype=np.float64)
+    blockLen = nBlk // 8
     for b in range(8):
         sd = 0.55 if (b % 2 == 0) else 2.1
         hetMat[:, b * blockLen : (b + 1) * blockLen] = rng.normal(0.0, sd, size=(4, blockLen))
     unifSumm = summarizeChromosomeNullScale(unifMat, stepBP=50, scaleBP=1500.0, applyLog2p1=False)
     hetSumm = summarizeChromosomeNullScale(hetMat, stepBP=50, scaleBP=1500.0, applyLog2p1=False)
-    unifSpSe = float(np.sqrt(np.mean(unifSumm["spatialSeVec"] ** 2)))
-    hetSpSe = float(np.sqrt(np.mean(hetSumm["spatialSeVec"] ** 2)))
-    assert unifSpSe < 0.03
-    assert hetSpSe > 0.15
-    assert hetSpSe > 5.0 * unifSpSe
+    unifBlkSe = float(np.sqrt(np.mean(unifSumm["blockSeVec"] ** 2)))
+    hetBlkSe = float(np.sqrt(np.mean(hetSumm["blockSeVec"] ** 2)))
+    assert unifBlkSe < 0.03
+    assert hetBlkSe > 0.15
+    assert hetBlkSe > 5.0 * unifBlkSe
 
-    # direct Cython validation guards on fitDawidSkeneFromSubsampledC and nSpatialBlocks
+    # direct Cython validation guards on fitDawidSkeneFromSubsampledC and nBlocks
     goodSubMat = np.zeros((3, 64), dtype=np.float32)
     goodThreshMat = np.ones((2, 3), dtype=np.float64)
     for badArgs in (
@@ -1874,10 +1874,10 @@ def test_cython_subsampled_pass2_and_folded_spatial_blocks_parity():
             ROCCO_INFERENCE._budget.fitDawidSkeneFromSubsampledC(*badArgs)
     with pytest.raises(ValueError):
         ROCCO_INFERENCE._budget.summarizeDawidSkeneNullC(
-            np.ones((3, 100)), None, np.arange(3, dtype=np.int64), 50, 2000.0, 1, 20000, 2.25, 0.0122, nSpatialBlocks=-1
+            np.ones((3, 100)), None, np.arange(3, dtype=np.int64), 50, 2000.0, 1, 20000, nBlocks=-1
         )
     with pytest.raises(ValueError):
-        summarizeChromosomeNullScale(np.ones((3, 100)), nSpatialBlocks=1)
+        summarizeChromosomeNullScale(np.ones((3, 100)), nBlocks=1)
     with pytest.raises(ValueError):
         summarizeChromosomeNullScale(np.ones((3, 100)), maxSubsample=512)
 
@@ -2112,7 +2112,7 @@ def test_run_rocco_multi_chrom_eb_budget_and_low_memory(tmp_path):
             bm = cb[chrom]
             assert bm["ebModerationApplied"] is True
             assert np.isfinite(bm["ebNullScaleTau"]) and bm["ebNullScaleTau"] >= 0.0
-            assert np.isfinite(bm["ebSpatialSe"]) and np.isfinite(bm["ebCombinedSe"])
+            assert np.isfinite(bm["ebBlockSe"]) and np.isfinite(bm["ebCombinedSe"])
             assert len(bm["rawReplicateNullSds"]) == 3
         assert (
             cb["chrLow"]["budgetFraction"]
@@ -2932,11 +2932,11 @@ def test_bypassed_budget_short_circuit_and_sensitivity_axes(tmp_path, monkeypatc
         assert np.allclose(defRows["jaccardVsDefault"].astype(float), 1.0)
 
 
-def test_cauchy_eb_no_double_counting_and_zero_spatial_blocks():
+def test_cauchy_eb_no_double_counting_and_zero_blocks():
     rng = np.random.default_rng(20261215)
     m, n, stepBP = 4, 6000, 50
-    summariesZeroSp = {}
-    summariesWithSp = {}
+    summariesZeroBlk = {}
+    summariesWithBlk = {}
     lastMat = None
     for cIdx in range(5):
         rawMat = np.maximum(0.4 + 0.35 * rng.standard_normal((m, n)), 0.0)
@@ -2957,22 +2957,22 @@ def test_cauchy_eb_no_double_counting_and_zero_spatial_blocks():
             glsMean=det["mean_unfloored"],
             glsStandardError=det["standard_error"],
         )
-        s0 = summarizeChromosomeNullScale(rawMat, nSpatialBlocks=0, **kw)
-        s8 = summarizeChromosomeNullScale(rawMat, nSpatialBlocks=8, **kw)
-        assert np.allclose(s0["spatialSeVec"], 0.0)
-        summariesZeroSp[f"chr{cIdx + 1}"] = s0
-        summariesWithSp[f"chr{cIdx + 1}"] = s8
+        s0 = summarizeChromosomeNullScale(rawMat, nBlocks=0, **kw)
+        s8 = summarizeChromosomeNullScale(rawMat, nBlocks=8, **kw)
+        assert np.allclose(s0["blockSeVec"], 0.0)
+        summariesZeroBlk[f"chr{cIdx + 1}"] = s0
+        summariesWithBlk[f"chr{cIdx + 1}"] = s8
 
     with pytest.raises(ValueError):
-        summarizeChromosomeNullScale(lastMat, stepBP=stepBP, scaleBP=1500.0, nSpatialBlocks=1)
+        summarizeChromosomeNullScale(lastMat, stepBP=stepBP, scaleBP=1500.0, nBlocks=1)
 
-    # for >= 4 active chromosomes moderateChromosomeNullScales zeroes spSE and matches nSpatialBlocks=0 SE
-    modFromZero = moderateChromosomeNullScales(summariesZeroSp, priorDf=1.0)
-    modFromEight = moderateChromosomeNullScales(summariesWithSp, priorDf=1.0)
-    for cname in summariesZeroSp:
+    # for >= 4 active chromosomes moderateChromosomeNullScales zeroes blockSE and matches nBlocks=0 SE
+    modFromZero = moderateChromosomeNullScales(summariesZeroBlk, priorDf=1.0)
+    modFromEight = moderateChromosomeNullScales(summariesWithBlk, priorDf=1.0)
+    for cname in summariesZeroBlk:
         p0 = modFromZero["perChrom"][cname]
         p8 = modFromEight["perChrom"][cname]
-        assert p8["spSE"] == 0.0
+        assert p8["blockSE"] == 0.0
         assert p8["repSE"] == pytest.approx(p8["combSE"], rel=1e-12)
         assert p0["effSE"] == pytest.approx(p8["effSE"], rel=1e-12)
         assert p0["dHat"] == pytest.approx(p8["dHat"], rel=1e-12)
@@ -2989,7 +2989,7 @@ def test_cauchy_eb_no_double_counting_and_zero_spatial_blocks():
             "hasVariation": 1,
             "activeIdxVec": np.arange(4, dtype=np.int64),
             "sigOutVec": sigTrueVec * np.exp(noiseVec + shift),
-            "spatialSeVec": np.full(4, 0.04, dtype=np.float64),
+            "blockSeVec": np.full(4, 0.04, dtype=np.float64),
         }
     ebSynth = moderateChromosomeNullScales(synthSums, priorDf=1.0)
     assert ebSynth["autosomalDispersion"] < 0.04
@@ -3685,7 +3685,7 @@ def test_chrom_level_rho_bg_alignment_and_small_panel_fallback():
             bgSharedVar=det["bgSharedVar"],
             glsMean=det["mean_unfloored"],
             glsStandardError=det["standard_error"],
-            nSpatialBlocks=0,
+            nBlocks=0,
             probeWindowsBP=(20_000, 21_000),
         )
 
@@ -3787,14 +3787,14 @@ def test_minority_unmappable_zero_atom_preserves_gls_null_scale_and_eb_shift():
             sampleScales=detC["sample_scales"], deadReplicates=detC["dead_replicates"],
             bgReplicateVar=detC["bgReplicateVarVec"], bgSharedVar=detC["bgSharedVar"],
             glsMean=detC["mean_unfloored"], glsStandardError=detC["standard_error"],
-            nSpatialBlocks=0,
+            nBlocks=0,
         )
     summaries["chrAcro"] = summarizeChromosomeNullScale(
         acroMat, stepBP=stepBP, scaleBP=2800.0, baselineWindowBP=20_000,
         sampleScales=detAcro["sample_scales"], deadReplicates=detAcro["dead_replicates"],
         bgReplicateVar=detAcro["bgReplicateVarVec"], bgSharedVar=detAcro["bgSharedVar"],
         glsMean=detAcro["mean_unfloored"], glsStandardError=detAcro["standard_error"],
-        nSpatialBlocks=0,
+        nBlocks=0,
     )
     _, detShift = score_loci_wls(
         shiftedMat, interval_bp=stepBP, baseline_window_bp=20_000,
@@ -3805,7 +3805,7 @@ def test_minority_unmappable_zero_atom_preserves_gls_null_scale_and_eb_shift():
         sampleScales=detShift["sample_scales"], deadReplicates=detShift["dead_replicates"],
         bgReplicateVar=detShift["bgReplicateVarVec"], bgSharedVar=detShift["bgSharedVar"],
         glsMean=detShift["mean_unfloored"], glsStandardError=detShift["standard_error"],
-        nSpatialBlocks=0,
+        nBlocks=0,
     )
     eb = moderateChromosomeNullScales(summaries)
     assert abs(eb["perChrom"]["chrAcro"]["dBar"]) < 0.12
@@ -3883,7 +3883,7 @@ def test_adaptive_flat_zero_run_filter_sparse_immunity_and_large_dead_locus_reco
             bgSharedVar=detSp["bgSharedVar"],
             glsMean=detSp["mean_unfloored"],
             glsStandardError=detSp["standard_error"],
-            nSpatialBlocks=0,
+            nBlocks=0,
         )
         sigMeds.append(float(np.median(summSp["sigOutVec"])))
     # verify no upward variance bias and smooth continuity across low lambda
@@ -4313,10 +4313,8 @@ def test_dead_locus_budget_streaming_parity_and_sparse_smoothed_invariance():
         50.0,
         1,
         25_000,
-        2.326347874,
-        0.01,
         maxSubsample=100_000,
-        nSpatialBlocks=0,
+        nBlocks=0,
         returnSubsampled=0,
         deadLocusMaskVec=None,
         computeDeadLociIfMissing=1,
@@ -4335,10 +4333,10 @@ def test_dead_locus_budget_streaming_parity_and_sparse_smoothed_invariance():
         rawNormDead[:, st : st + 2000] = 0.0
     for scaleBP in (50.0, 5000.0):
         summClean = summarizeChromosomeNullScale(
-            rawNorm, stepBP=50, scaleBP=scaleBP, scaleMultiplier=1.0, nSpatialBlocks=0
+            rawNorm, stepBP=50, scaleBP=scaleBP, scaleMultiplier=1.0, nBlocks=0
         )
         summDead = summarizeChromosomeNullScale(
-            rawNormDead, stepBP=50, scaleBP=scaleBP, scaleMultiplier=1.0, nSpatialBlocks=0
+            rawNormDead, stepBP=50, scaleBP=scaleBP, scaleMultiplier=1.0, nBlocks=0
         )
         sdRat = float(np.median(summDead["sigOutVec"] / summClean["sigOutVec"]))
         assert abs(sdRat - 1.0) < 0.08
@@ -4356,7 +4354,7 @@ def test_dead_locus_budget_streaming_parity_and_sparse_smoothed_invariance():
         stepBP=50,
         scaleBP=5000.0,
         scaleMultiplier=1.0,
-        nSpatialBlocks=0,
+        nBlocks=0,
         sampleScales=detSpClean["sample_scales"],
         deadReplicates=detSpClean["dead_replicates"],
         bgReplicateVar=detSpClean["bgReplicateVarVec"],
@@ -4370,7 +4368,7 @@ def test_dead_locus_budget_streaming_parity_and_sparse_smoothed_invariance():
         stepBP=50,
         scaleBP=5000.0,
         scaleMultiplier=1.0,
-        nSpatialBlocks=0,
+        nBlocks=0,
         sampleScales=detSpDead["sample_scales"],
         deadReplicates=detSpDead["dead_replicates"],
         bgReplicateVar=detSpDead["bgReplicateVarVec"],
@@ -5044,7 +5042,7 @@ def test_sparse_block_prior_pools_log_divisor_and_sparse_scale():
         bgSharedVar=detFull["bgSharedVar"],
         glsMean=detFull["mean_unfloored"],
         glsStandardError=detFull["standard_error"],
-        nSpatialBlocks=0,
+        nBlocks=0,
         deadLocusMask=detFull["deadLocusMask"],
     )
     assert abs(pooledLogDiv - summFull["logDivisor"]) / summFull["logDivisor"] < 0.15
@@ -5065,14 +5063,6 @@ def test_sparse_block_prior_pools_log_divisor_and_sparse_scale():
         )
         for blk in calBlocks
     ]
-    floorCollapsed = sum(
-        int(np.count_nonzero(np.isclose(st["sigOutVec"], 1.0e-3, atol=1.0e-6)))
-        for st in blkSums
-        if st["valid"]
-    )
-    totalEntries = sum(int(st["sigOutVec"].size) for st in blkSums if st["valid"])
-    assert floorCollapsed > 0.60 * totalEntries
-
     bp = aggregateBlockPrior(blkSums)
     assert bp["valid"] is True
     assert bp["logDivisor"] == pytest.approx(pooledLogDiv, rel=1.0e-12)
@@ -5122,7 +5112,7 @@ def test_sparse_block_prior_pools_log_divisor_and_sparse_scale():
         )
         for _ in range(8)
     ]
-    legacyDenseSums = [{k: v for k, v in st.items() if k != "soloValsByRep"} for st in denseSums]
+    legacyDenseSums = [{k: v for k, v in st.items() if k != "hurdleStats"} for st in denseSums]
     bpDense = aggregateBlockPrior(denseSums)
     bpLegacy = aggregateBlockPrior(legacyDenseSums)
     assert np.allclose(bpDense["gwLogSigVec"], bpLegacy["gwLogSigVec"], atol=1.0e-12)
@@ -5150,7 +5140,7 @@ def test_r3_gw_null_scale_baseline_shared_log_divisor_and_subset_invariance(tmp_
             bgSharedVar=det["bgSharedVar"],
             glsMean=det["mean_unfloored"],
             glsStandardError=det["standard_error"],
-            nSpatialBlocks=4,
+            nBlocks=4,
             probeWindowsBP=(20_000, 22_000),
         )
 

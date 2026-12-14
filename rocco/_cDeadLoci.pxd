@@ -5,6 +5,9 @@
 from libc.stdint cimport int64_t, uint8_t
 
 cdef extern from "_cDeadLoci.h":
+    enum:
+        DEAD_LOCI_MIN_VALID
+
     ctypedef enum DeadLociStatus:
         DEAD_LOCI_OK = 0
         DEAD_LOCI_ERR_ARG = -1
@@ -35,7 +38,6 @@ cdef extern from "_cDeadLoci.h":
         DeadLociWork *work,
         int repPos,
         const uint8_t *uYRow,
-        const uint8_t *zNegRow,
     ) noexcept nogil
 
     int64_t deadLociFinalize(

@@ -103,7 +103,7 @@ int solvePenalizedChain(
     bt1Vec = backtrackBuf + n;
 
     /* evaluate V_i(0) and V_i(1) forward along i = 1:n-1 */
-    for (i = 1U; i < n; ++i)
+    for (i = 1U; i < n; i++)
     {
         const double switchCost = switchCosts[i - 1U];
         const double stay0Val = prev0Val;
@@ -172,9 +172,16 @@ int solvePenalizedChain(
 
     solutionVec[n - 1U] = (uint8_t)state;
 
-    for (i = n - 1U; i > 0U; --i)
+    for (i = n - 1U; i > 0U; i--)
     {
-        state = (state == 0) ? (int)bt0Vec[i] : (int)bt1Vec[i];
+        if (state == 0)
+        {
+            state = (int)bt0Vec[i];
+        }
+        else
+        {
+            state = (int)bt1Vec[i];
+        }
         solutionVec[i - 1U] = (uint8_t)state;
     }
 

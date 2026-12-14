@@ -21,6 +21,8 @@ extern "C" {
 #endif
 #endif
 
+#define DEAD_LOCI_MIN_VALID 256 /**< minimum valid loci required for dead-locus detection */
+
 /**
  * @brief Status codes returned by dead-locus routines
  */
@@ -84,16 +86,14 @@ DEAD_LOCI_API int deadLociPreparePass2(DeadLociWork *work);
 /**
  * @brief Sum pass-2 transition counts for replicate @p repPos
  *
- * @param[in,out] work     Prepared workspace
- * @param[in]     repPos   Active replicate index in @c [0, mAct - 1]
- * @param[in]     uYRow    Uncentered zero mask (0 or 1) of length @c nValid
- * @param[in]     zNegRow  Indicator for @c z < -1e-8 (0 or 1) of length @c nValid
+ * @param[in,out] work    Prepared workspace
+ * @param[in]     repPos  Active replicate index in @c [0, mAct - 1]
+ * @param[in]     uYRow   Uncentered zero mask (0 or 1) of length @c nValid
  */
 DEAD_LOCI_API void deadLociPass2Row(
     DeadLociWork *work,
     int repPos,
-    const uint8_t *uYRow,
-    const uint8_t *zNegRow);
+    const uint8_t *uYRow);
 
 /**
  * @brief Compute causal independent and geometric run bounds and write @p deadLocusOutVec

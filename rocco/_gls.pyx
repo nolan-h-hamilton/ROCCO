@@ -29,7 +29,7 @@ from ._cOrderStats cimport (
     quantileInPlace,
     quantilesSortedInPlace,
 )
-from ._cDeadLoci cimport detectDeadLoci2d
+from ._cDeadLoci cimport DEAD_LOCI_MIN_VALID, detectDeadLoci2d
 from .constants import (
     _DEFAULT_ACF_MAX_LAG_BP,
     _DEFAULT_SCORE_COMPOSITE_THRESHOLD,
@@ -2529,8 +2529,8 @@ def scoreCenteredGls(
     cdef const double *basePtr = &baseView[0, 0] if hasBaseMat else NULL
     cdef bint canDetectDeadLoci = (
         mAct >= 2
-        and nValid >= 256
-        and (maskU8Vec is None or nMaskValid >= 256)
+        and nValid >= DEAD_LOCI_MIN_VALID
+        and (maskU8Vec is None or nMaskValid >= DEAD_LOCI_MIN_VALID)
     )
     deadLocusValidU8Vec = np.zeros(max(nValid, 1), dtype=np.uint8)
     deadLocusValidView = deadLocusValidU8Vec
@@ -2908,11 +2908,11 @@ def detectDeadLociC(
         materializeIfNone=False,
     )
     if maskU8Vec is not None:
-        if nMaskValid < 256:
+        if nMaskValid < DEAD_LOCI_MIN_VALID:
             return np.zeros(n, dtype=bool)
         validIdxVec = np.ascontiguousarray(np.flatnonzero(maskU8Vec), dtype=np.int64)
     else:
-        if n < 256:
+        if n < DEAD_LOCI_MIN_VALID:
             return np.zeros(n, dtype=bool)
         validIdxVec = np.arange(n, dtype=np.int64)
 

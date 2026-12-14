@@ -56,13 +56,21 @@ static inline double _med3F64(double a, double b, double c)
         {
             return b;
         }
-        return (a < c) ? c : a;
+        if (a < c)
+        {
+            return c;
+        }
+        return a;
     }
     if (a < c)
     {
         return a;
     }
-    return (b < c) ? c : b;
+    if (b < c)
+    {
+        return c;
+    }
+    return b;
 }
 
 static inline double _midpointF64(double lowVal, double highVal)
@@ -101,16 +109,18 @@ static inline double _lerpF64(double lowVal, double highVal, double frac)
     {
         return (1.0 - frac) * lowVal + frac * highVal;
     }
-    return (frac < 0.5)
-        ? (lowVal + frac * diff)
-        : (highVal - (1.0 - frac) * diff);
+    if (frac < 0.5)
+    {
+        return lowVal + frac * diff;
+    }
+    return highVal - (1.0 - frac) * diff;
 }
 
 static inline int _findFirstNan(const double *bufVec, size_t n, double *nanOut)
 {
     size_t i = 0U;
 
-    for (i = 0U; i < n; ++i)
+    for (i = 0U; i < n; i++)
     {
         if (isnan(bufVec[i]))
         {
@@ -138,7 +148,7 @@ static size_t _partitionNansToEnd(double *bufVec, size_t n)
 
     /* move non-NaN entries to bufVec(0:writeIdx-1) */
     writeIdx = i;
-    for (i = writeIdx + 1U; i < n; ++i)
+    for (i = writeIdx + 1U; i < n; i++)
     {
         if (!isnan(bufVec[i]))
         {
@@ -155,7 +165,7 @@ static void _insertionSortRange(double *bufVec, size_t lowIdx, size_t highIdx)
 {
     size_t i = 0U;
 
-    for (i = lowIdx + 1U; i <= highIdx; ++i)
+    for (i = lowIdx + 1U; i <= highIdx; i++)
     {
         const double keyVal = bufVec[i];
         size_t j = i;
@@ -270,12 +280,20 @@ static void _selectRange(
             const double iD = (double)(targetRank - lowIdx);
             const double z = log(nD);
             const double s = 0.5 * exp((2.0 / 3.0) * z);
-            const double sign = (iD - 0.5 * nD < 0.0) ? -1.0 : 1.0;
-            const double sd = 0.5 * sqrt(z * s * (nD - s) / nD) * sign;
-            const double rawLow = (double)targetRank - (iD * s / nD) + sd;
-            const double rawHigh = (double)targetRank + ((nD - iD) * s / nD) + sd;
+            double sign = 1.0;
+            double sd = 0.0;
+            double rawLow = 0.0;
+            double rawHigh = 0.0;
             size_t sampleLow = lowIdx;
             size_t sampleHigh = highIdx;
+
+            if (iD - 0.5 * nD < 0.0)
+            {
+                sign = -1.0;
+            }
+            sd = 0.5 * sqrt(z * s * (nD - s) / nD) * sign;
+            rawLow = (double)targetRank - (iD * s / nD) + sd;
+            rawHigh = (double)targetRank + ((nD - iD) * s / nD) + sd;
 
             if (rawLow >= (double)highIdx)
             {
@@ -453,7 +471,7 @@ double medianInPlace(double *bufVec, size_t n)
 
     /* find max of bufVec(0:midIdx-1) for even n */
     leftMax = bufVec[0];
-    for (i = 1U; i < midIdx; ++i)
+    for (i = 1U; i < midIdx; i++)
     {
         if (bufVec[i] > leftMax)
         {
@@ -483,7 +501,7 @@ double medianMasked(
     }
     else
     {
-        for (i = 0U; i < n; ++i)
+        for (i = 0U; i < n; i++)
         {
             if (validMaskVec[i] != 0U)
             {
@@ -590,7 +608,7 @@ double quantileInPlace(double *bufVec, size_t n, double prob)
     if (prob <= 0.0)
     {
         extVal = bufVec[0];
-        for (i = 1U; i < n; ++i)
+        for (i = 1U; i < n; i++)
         {
             if (bufVec[i] < extVal)
             {
@@ -602,7 +620,7 @@ double quantileInPlace(double *bufVec, size_t n, double prob)
     if (prob >= 1.0)
     {
         extVal = bufVec[0];
-        for (i = 1U; i < n; ++i)
+        for (i = 1U; i < n; i++)
         {
             if (bufVec[i] > extVal)
             {
@@ -630,7 +648,7 @@ double quantileInPlace(double *bufVec, size_t n, double prob)
 
     /* find min of bufVec(low+1:n-1) for upper interpolation point */
     extVal = bufVec[low + 1U];
-    for (i = low + 2U; i < n; ++i)
+    for (i = low + 2U; i < n; i++)
     {
         if (bufVec[i] < extVal)
         {
@@ -712,7 +730,7 @@ static void _multiQuantileSortedRecurse(
         {
             size_t scanIdx = 0U;
             highVal = bufVec[midLow + 1U];
-            for (scanIdx = midLow + 2U; scanIdx <= arrHigh; ++scanIdx)
+            for (scanIdx = midLow + 2U; scanIdx <= arrHigh; scanIdx++)
             {
                 if (bufVec[scanIdx] < highVal)
                 {
@@ -727,7 +745,7 @@ static void _multiQuantileSortedRecurse(
         }
     }
 
-    for (j = groupStart; j < groupEnd; ++j)
+    for (j = groupStart; j < groupEnd; j++)
     {
         size_t jLow = 0U;
         double jFrac = 0.0;
@@ -774,7 +792,7 @@ int quantilesSortedInPlace(
         return ORDER_STATS_ERR_ARG;
     }
 
-    for (j = 0U; j < numProbs; ++j)
+    for (j = 0U; j < numProbs; j++)
     {
         const double p = probsVec[j];
         if (!isfinite(p) || p < 0.0 || p > 1.0)
@@ -789,7 +807,7 @@ int quantilesSortedInPlace(
 
     if (n == 0U)
     {
-        for (j = 0U; j < numProbs; ++j)
+        for (j = 0U; j < numProbs; j++)
         {
             outVec[j] = 0.0;
         }
@@ -797,7 +815,7 @@ int quantilesSortedInPlace(
     }
     if (_findFirstNan(bufVec, n, &nanVal) != 0)
     {
-        for (j = 0U; j < numProbs; ++j)
+        for (j = 0U; j < numProbs; j++)
         {
             outVec[j] = nanVal;
         }
@@ -805,7 +823,7 @@ int quantilesSortedInPlace(
     }
     if (n == 1U)
     {
-        for (j = 0U; j < numProbs; ++j)
+        for (j = 0U; j < numProbs; j++)
         {
             outVec[j] = bufVec[0];
         }
@@ -819,7 +837,7 @@ int quantilesSortedInPlace(
     if (n <= INSERTION_CUTOFF)
     {
         _insertionSortRange(bufVec, 0U, n - 1U);
-        for (j = 0U; j < numProbs; ++j)
+        for (j = 0U; j < numProbs; j++)
         {
             outVec[j] = quantileFromSorted(bufVec, n, probsVec[j]);
         }
@@ -874,13 +892,13 @@ static void _sortProbPairs(double *keysVec, size_t *idxVec, size_t count)
     }
 
     /* build binary max-heap over (keysVec, idxVec) */
-    for (i = count >> 1; i > 0U; --i)
+    for (i = count >> 1; i > 0U; i--)
     {
         _heapSiftDownPairs(keysVec, idxVec, i - 1U, count);
     }
 
     /* extract sorted keys in place */
-    for (i = count - 1U; i > 0U; --i)
+    for (i = count - 1U; i > 0U; i--)
     {
         const double topKey = keysVec[0];
         const size_t topIdx = idxVec[0];
@@ -920,7 +938,7 @@ int quantilesInPlace(
         return ORDER_STATS_ERR_ARG;
     }
 
-    for (j = 0U; j < numProbs; ++j)
+    for (j = 0U; j < numProbs; j++)
     {
         const double p = probsVec[j];
         if (!isfinite(p) || p < 0.0 || p > 1.0)
@@ -935,7 +953,7 @@ int quantilesInPlace(
 
     if (n == 0U)
     {
-        for (j = 0U; j < numProbs; ++j)
+        for (j = 0U; j < numProbs; j++)
         {
             outVec[j] = 0.0;
         }
@@ -943,7 +961,7 @@ int quantilesInPlace(
     }
     if (_findFirstNan(bufVec, n, &nanVal) != 0)
     {
-        for (j = 0U; j < numProbs; ++j)
+        for (j = 0U; j < numProbs; j++)
         {
             outVec[j] = nanVal;
         }
@@ -983,7 +1001,7 @@ int quantilesInPlace(
         orderIdxVec = (size_t *)(heapMem + dblBytes);
     }
 
-    for (j = 0U; j < numProbs; ++j)
+    for (j = 0U; j < numProbs; j++)
     {
         sortedProbsVec[j] = probsVec[j];
         orderIdxVec[j] = j;
@@ -995,7 +1013,7 @@ int quantilesInPlace(
     if (status == ORDER_STATS_OK)
     {
         /* return values in original probability order */
-        for (j = 0U; j < numProbs; ++j)
+        for (j = 0U; j < numProbs; j++)
         {
             outVec[orderIdxVec[j]] = sortedValsVec[j];
         }
@@ -1515,7 +1533,7 @@ static int _movMedian1dWithWork(
                 return ORDER_STATS_OK;
             }
             outVec[0] = srcVec[0];
-            for (i = 1U; i + 1U < n; ++i)
+            for (i = 1U; i + 1U < n; i++)
             {
                 outVec[i] = _med3F64(srcVec[i - 1U], srcVec[i], srcVec[i + 1U]);
             }
@@ -1524,7 +1542,7 @@ static int _movMedian1dWithWork(
         }
         /* edge-extend path for n > 3 */
         outVec[0] = _med3F64(srcVec[0], srcVec[1], srcVec[2]);
-        for (i = 1U; i + 1U < n; ++i)
+        for (i = 1U; i + 1U < n; i++)
         {
             outVec[i] = _med3F64(srcVec[i - 1U], srcVec[i], srcVec[i + 1U]);
         }
@@ -1543,14 +1561,14 @@ static int _movMedian1dWithWork(
         /* initialize dual heap on [0, windowBins) */
         if (validMaskVec == NULL)
         {
-            for (i = 0U; i < windowBins; ++i)
+            for (i = 0U; i < windowBins; i++)
             {
                 _dualHeapInsert(w, (uint32_t)i, srcVec[i]);
             }
         }
         else
         {
-            for (i = 0U; i < windowBins; ++i)
+            for (i = 0U; i < windowBins; i++)
             {
                 if (validMaskVec[i] != 0U)
                 {
@@ -1565,7 +1583,7 @@ static int _movMedian1dWithWork(
         {
             return ORDER_STATS_ERR_NOMEM;
         }
-        for (i = 0U; i <= halfWindow; ++i)
+        for (i = 0U; i <= halfWindow; i++)
         {
             outVec[i] = curMed;
         }
@@ -1574,7 +1592,7 @@ static int _movMedian1dWithWork(
         slot = 0U;
         if (validMaskVec == NULL)
         {
-            for (pos = windowBins; pos < n; ++pos)
+            for (pos = windowBins; pos < n; pos++)
             {
                 _dualHeapReplace(w, slot, srcVec[pos]);
                 curMed = w->lowValVec[0];
@@ -1588,7 +1606,7 @@ static int _movMedian1dWithWork(
         }
         else
         {
-            for (pos = windowBins; pos < n; ++pos)
+            for (pos = windowBins; pos < n; pos++)
             {
                 const int outValid = (w->heapSideVec[slot] != 0U);
                 const int inValid = (validMaskVec[pos] != 0U);
@@ -1622,7 +1640,7 @@ static int _movMedian1dWithWork(
         }
 
         /* repeat last window median to right edge */
-        for (i = n - halfWindow; i < n; ++i)
+        for (i = n - halfWindow; i < n; i++)
         {
             outVec[i] = curMed;
         }
@@ -1630,11 +1648,20 @@ static int _movMedian1dWithWork(
     }
 
     /* initialize PADVALUE dual heap at i = 0 */
-    for (i = 0U; i < windowBins; ++i)
+    for (i = 0U; i < windowBins; i++)
     {
-        const size_t srcIdx = (i <= halfWindow)
-            ? 0U
-            : ((i - halfWindow < n) ? (i - halfWindow) : (n - 1U));
+        size_t srcIdx = 0U;
+        if (i > halfWindow)
+        {
+            if (i - halfWindow < n)
+            {
+                srcIdx = i - halfWindow;
+            }
+            else
+            {
+                srcIdx = n - 1U;
+            }
+        }
         if (validMaskVec == NULL || validMaskVec[srcIdx] != 0U)
         {
             _dualHeapInsert(w, (uint32_t)i, srcVec[srcIdx]);
@@ -1653,11 +1680,13 @@ static int _movMedian1dWithWork(
     slot = 0U;
     if (validMaskVec == NULL)
     {
-        for (i = 1U; i < n; ++i)
+        for (i = 1U; i < n; i++)
         {
-            const size_t inIdx = (halfWindow < n && i < n - halfWindow)
-                ? (i + halfWindow)
-                : (n - 1U);
+            size_t inIdx = n - 1U;
+            if (halfWindow < n && i < n - halfWindow)
+            {
+                inIdx = i + halfWindow;
+            }
             _dualHeapReplace(w, slot, srcVec[inIdx]);
             outVec[i] = w->lowValVec[0];
             slot += 1U;
@@ -1669,13 +1698,18 @@ static int _movMedian1dWithWork(
     }
     else
     {
-        for (i = 1U; i < n; ++i)
+        for (i = 1U; i < n; i++)
         {
-            const size_t inIdx = (halfWindow < n && i < n - halfWindow)
-                ? (i + halfWindow)
-                : (n - 1U);
-            const int outValid = (w->heapSideVec[slot] != 0U);
-            const int inValid = (validMaskVec[inIdx] != 0U);
+            size_t inIdx = n - 1U;
+            int outValid = 0;
+            int inValid = 0;
+
+            if (halfWindow < n && i < n - halfWindow)
+            {
+                inIdx = i + halfWindow;
+            }
+            outValid = (w->heapSideVec[slot] != 0U);
+            inValid = (validMaskVec[inIdx] != 0U);
 
             if (outValid && inValid)
             {
@@ -1740,7 +1774,7 @@ static int _movMedian1dDispatch(
             memcpy(outVec, srcVec, n * sizeof(double));
             return ORDER_STATS_OK;
         }
-        for (i = 0U; i < n; ++i)
+        for (i = 0U; i < n; i++)
         {
             if (validMaskVec[i] != 0U)
             {
@@ -1802,7 +1836,7 @@ static int _movMedian1dDispatch(
             rowMed = medianMasked(srcVec, validMaskVec, n, scratchVec);
             free(scratchVec);
         }
-        for (i = 0U; i < n; ++i)
+        for (i = 0U; i < n; i++)
         {
             outVec[i] = rowMed;
         }
@@ -1878,7 +1912,7 @@ int movMedian1d(
     if (validMaskVec != NULL)
     {
         size_t validCount = 0U;
-        for (i = 0U; i < n; ++i)
+        for (i = 0U; i < n; i++)
         {
             if (validMaskVec[i] != 0U)
             {
@@ -1897,7 +1931,7 @@ int movMedian1d(
     }
     else
     {
-        for (i = 0U; i < n; ++i)
+        for (i = 0U; i < n; i++)
         {
             if (isnan(srcVec[i]))
             {
@@ -1920,6 +1954,7 @@ int rollingMedianBaseline(
 {
     size_t rowIdx = 0U;
     size_t i = 0U;
+    size_t workWindow = windowBins;
     MovMedianWork *work = NULL;
     int status = ORDER_STATS_OK;
 
@@ -1941,7 +1976,7 @@ int rollingMedianBaseline(
     if (validMaskVec != NULL)
     {
         size_t validCount = 0U;
-        for (i = 0U; i < n; ++i)
+        for (i = 0U; i < n; i++)
         {
             if (validMaskVec[i] != 0U)
             {
@@ -1953,10 +1988,10 @@ int rollingMedianBaseline(
             memset(baselineMat, 0, m * n * sizeof(double));
             return ORDER_STATS_OK;
         }
-        for (rowIdx = 0U; rowIdx < m; ++rowIdx)
+        for (rowIdx = 0U; rowIdx < m; rowIdx++)
         {
             const double *rowVec = valuesMat + rowIdx * n;
-            for (i = 0U; i < n; ++i)
+            for (i = 0U; i < n; i++)
             {
                 if (validMaskVec[i] != 0U && isnan(rowVec[i]))
                 {
@@ -1968,7 +2003,7 @@ int rollingMedianBaseline(
     else
     {
         const size_t total = m * n;
-        for (i = 0U; i < total; ++i)
+        for (i = 0U; i < total; i++)
         {
             if (isnan(valuesMat[i]))
             {
@@ -1984,14 +2019,17 @@ int rollingMedianBaseline(
     }
 
     /* share one workspace across all m rows */
-    work = movMedianAlloc(
-        (windowBins == n || (windowBins == 3U && validMaskVec == NULL)) ? 1U : windowBins);
+    if (windowBins == n || (windowBins == 3U && validMaskVec == NULL))
+    {
+        workWindow = 1U;
+    }
+    work = movMedianAlloc(workWindow);
     if (work == NULL)
     {
         return ORDER_STATS_ERR_NOMEM;
     }
 
-    for (rowIdx = 0U; rowIdx < m; ++rowIdx)
+    for (rowIdx = 0U; rowIdx < m; rowIdx++)
     {
         const double *rowVec = valuesMat + rowIdx * n;
         double *outRowVec = baselineMat + rowIdx * n;
