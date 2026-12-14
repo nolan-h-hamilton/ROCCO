@@ -1365,6 +1365,14 @@ def _parseCountingAndSingleCellConfig(
     inputCfg: InputConfig,
     baseDir: Path,
 ) -> tuple[CountingConfig, SingleCellConfig]:
+    hasIntervalSizeBP = _cfgHas(configMap, "countingParams.intervalSizeBP") and (
+        _cfgGet(configMap, "countingParams.intervalSizeBP") is not None
+    )
+    if inputCfg.hasGivenTracks and not hasIntervalSizeBP:
+        raise ValueError(
+            "`countingParams.intervalSizeBP` is required when using "
+            "`inputParams.signalTrack` and `inputParams.sigmaTrack`"
+        )
     intervalSizeBP = checkInt(
         _cfgGet(configMap, "countingParams.intervalSizeBP", 100),
         "countingParams.intervalSizeBP",

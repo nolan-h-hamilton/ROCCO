@@ -530,15 +530,26 @@ def test_given_track_config_validation_and_overrides(tmp_path):
             "signalTrack": str(sig_file),
             "sigmaTrack": str(sd_file),
         },
+        "countingParams": {"intervalSizeBP": 100},
         "peakParams": {"lengthScaleBP": 1000},
         "outputParams": {"outputFile": str(tmp_path / "out.bed")},
     }
     resolved = resolveConfig(base_cfg)
     assert resolved.inputParams.hasGivenTracks
+    assert resolved.countingParams.intervalSizeBP == 100
     assert resolved.countingParams.normMethod == "NONE"
     assert resolved.peakParams.scoreBgSharedVar == 0.0
     assert resolved.peakParams.signalDetrend is True
     assert resolved.peakParams.minPeakScore == 0.0
+
+    # missing intervalSizeBP rejected (and accepted via --set override)
+    no_bin = {k: v for k, v in base_cfg.items() if k != "countingParams"}
+    with pytest.raises(ValueError, match="intervalSizeBP"):
+        resolveConfig(no_bin)
+    with pytest.raises(ValueError, match="intervalSizeBP"):
+        resolveConfig({**base_cfg, "countingParams": {"intervalSizeBP": None}})
+    res_set_bin = resolveConfig(no_bin, overrides=["countingParams.intervalSizeBP=50"])
+    assert res_set_bin.countingParams.intervalSizeBP == 50
 
     # missing lengthScaleBP rejected
     no_ls = {**base_cfg, "peakParams": {}}
@@ -564,11 +575,15 @@ def test_given_track_config_validation_and_overrides(tmp_path):
 
     # non-NONE normalization rejected
     with pytest.raises(ValueError, match="Library normalization"):
-        resolveConfig({**base_cfg, "countingParams": {"normMethod": "RPGC"}})
+        resolveConfig(
+            {**base_cfg, "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC"}}
+        )
 
     # scaleFactor != 1 rejected
     with pytest.raises(ValueError, match="scaleFactor"):
-        resolveConfig({**base_cfg, "countingParams": {"scaleFactor": 2.0}})
+        resolveConfig(
+            {**base_cfg, "countingParams": {"intervalSizeBP": 100, "scaleFactor": 2.0}}
+        )
 
     # invalid scoreBgSharedVar rejected (string, negative, bool)
     for bad_bg in ("auto", -0.1, True):
@@ -625,6 +640,7 @@ def test_given_track_config_validation_and_overrides(tmp_path):
                     "signalTrack": "rel_sig.bw",
                     "sigmaTrack": "rel_sd.bw",
                 },
+                "countingParams": {"intervalSizeBP": 50},
                 "peakParams": {"lengthScaleBP": 1500},
             }
         ),
