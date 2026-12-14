@@ -455,6 +455,8 @@ def score_peaks_from_gls(
     Evaluates one-sided normal tails and Benjamini-Hochberg q-values, reports
     consensus log2 ``effectMean`` as ``signalValue``, places summits at
     ``argmax(scores)``, and writes a 10-column narrowPeak file.
+
+    See ref: Shumway and Stoffer, 2017: Eq. A.45 (Variance of the sample mean)
     """
     totalTestsVal = (
         None

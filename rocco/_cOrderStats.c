@@ -1,17 +1,3 @@
-/**
- * @file _cOrderStats.c
- * @brief Order statistics, medians, R-7 quantiles, and dual-heap moving medians
- *
- * Implements:
- * - Introselect combining Floyd-Rivest (1975) sampling, median-of-three or
- *   Tukey ninther pivoting, Bentley-McIlroy three-way partitioning, and
- *   Blum-Floyd-Pratt-Rivest-Tarjan (1973) deterministic median-of-five selection
- * - Exact medians and R-7 linearly interpolated quantiles (single and
- *   divide-and-conquer multi-select)
- * - Indexed 4-ary dual-heap moving-window medians analogous to
- *   Hardle-Steiger (1995) and GSL moving-median accumulators
- */
-
 #include "_cOrderStats.h"
 
 #include <float.h>
@@ -25,6 +11,11 @@
 #define INTROSELECT_BAD_LIMIT 6
 #define STACK_QUANTILE_CAP 64U
 
+/**
+ * @brief Min-heap + Max-heap workspace for moving-window medians
+ *
+ * See ref: Sedgewick and Wayne, 2014: Section 2.4 (Priority Queues)
+ */
 struct MovMedianWork {
     size_t maxWindow;         /* maximum supported window width */
     size_t heapCap;           /* capacity of each 4-ary heap */
@@ -179,6 +170,11 @@ static void _insertionSortRange(double *bufVec, size_t lowIdx, size_t highIdx)
     }
 }
 
+/**
+ * @brief Compute Tukey ninther pivot from three 3-point medians
+ *
+ * See ref: Exercise 2.3.23 in Sedgewick
+ */
 static inline double _nintherPivot(
     const double *bufVec,
     size_t lowIdx,
@@ -246,6 +242,9 @@ static double _bfprtPivot(double *bufVec, size_t lowIdx, size_t highIdx)
     return bufVec[medIdx];
 }
 
+/**
+ * @brief Select order statistic at targetRank within bufVec[lowIdx..highIdx]
+ */
 static void _selectRange(
     double *bufVec,
     size_t lowIdx,
@@ -433,6 +432,11 @@ double medianFromSorted(const double *sortedVec, size_t n)
     return _midpointF64(sortedVec[midIdx - 1U], sortedVec[midIdx]);
 }
 
+/**
+ * @brief Compute the median of a vector in place
+ *
+ * See ref: Press et al., 2007: Section 8.5 (Selecting the Mth Largest)
+ */
 double medianInPlace(double *bufVec, size_t n)
 {
     size_t midIdx = 0U;
@@ -1505,6 +1509,9 @@ void movMedianFree(MovMedianWork *work)
     free(work);
 }
 
+/**
+ * @brief Compute moving medians
+ */
 static int _movMedian1dWithWork(
     const double *srcVec,
     const uint8_t *validMaskVec,

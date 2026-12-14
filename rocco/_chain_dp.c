@@ -1,7 +1,6 @@
 /**
  * @file _chain_dp.c
- * @brief Solve a variant of the ROCCO-ILP as a binary chain using a two-state DP
- *
+ * @brief Solve the constrained optimization problem as a dynamic program for one chromosome
  */
 
 #include "_chain_dp.h"
@@ -9,15 +8,18 @@
 #include <stdlib.h>
 
 /**
- * @brief Solve the ROCCO-ILP as a dynamic program
+ * @brief Solve the constrained optimization problem as a dynamic program for one chromosome
  *
- * @param[in]  scores           Per-locus scores of length @p n
- * @param[in]  switchCosts      Boundary transition penalties of
- *                              length @p n - 1 (may be @c NULL when @p n == 1)
- * @param[in]  n                Number of loci in the chain
- * @param[in]  selectionCosts   Selection penalty for choosing state 1
- * @param[out] solutionVec      Output array of length @p n for optimal
- *                              solution in `{0, 1}^n`
+ * See related problems or the 'fused lasso'
+ *
+ *     - Johnson (2013, JCGS, doi:10.1080/10618600.2012.681238) and
+ *     - Madrid Padilla et al. (2017, JMLR 18)
+ *
+ * @param[in]  scores           locus scores (length @p n)
+ * @param[in]  switchCosts      boundary penalties (length @p n - 1, may be @c NULL when @p n == 1)
+ * @param[in]  n                Number of loci
+ * @param[in]  selectionCosts   direct penalty on selecting a locus
+ * @param[out] solutionVec      Output array of length @p n for the final binary solution
  * @param[out] bestValOut       Optional output for objective value (may be @c NULL)
  * @param[out] bestCountOut     Optional output for count of selected loci
  *                              in @p solutionVec (may be @c NULL)

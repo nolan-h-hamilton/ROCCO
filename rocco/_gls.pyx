@@ -53,9 +53,34 @@ cdef double _SQRT_HALF = 0.7071067811865476
 cdef double _PI = 3.141592653589793
 cdef double _FOUR_PI = 12.566370614359172
 
+# min biological variance fraction retained after shot-noise subtraction
+cdef double _MIN_BIO_VAR_FRAC = 0.05
+
+# max (vRaw / vBio)^2 log-variance scale at _MIN_BIO_VAR_FRAC
+cdef double _MAX_BIO_LOGVAR_SCALE_SQ = (1.0 / _MIN_BIO_VAR_FRAC) * (1.0 / _MIN_BIO_VAR_FRAC)
+
+# min biological variance fraction to include a cell in curve fits
+cdef double _MIN_BIO_ELIGIBLE_FRAC = 0.10
+
+# min stratum count for log-variance estimation
+cdef double _MIN_LOGVAR_STRATUM_COUNT = 8.0
+
+# lower stratum fraction used for shot-noise slope fit
+cdef double _SHOT_NOISE_STRATUM_FRAC = 0.75
+
+# max fraction of median(vRaw / tBar) for alphaHat
+cdef double _SHOT_NOISE_ALPHA_CAP_FRAC = 0.85
+
+# symmetric bounds on normalized replicate variance scales
+cdef double _MAX_REPLICATE_SCALE = 50.0
+cdef double _MIN_REPLICATE_SCALE = 1.0 / _MAX_REPLICATE_SCALE
+
 
 cdef inline double _betalnHalfC(double a) noexcept nogil:
-    """Compute log B(a, 1/2)."""
+    """Compute log B(a, 1/2).
+
+    See ref: Abramowitz and Stegun, 1964: Eq. 6.1.47 (Asymptotic expansion of gamma ratio)
+    """
     cdef double invA, invA2
     # use Stirling series for large a to avoid cancellation
     if a >= 100.0:
@@ -76,7 +101,10 @@ cdef inline double _betalnHalfC(double a) noexcept nogil:
 
 
 cdef inline double _betacfC(double a, double b, double x) noexcept nogil:
-    """Evaluate the continued fraction for the incomplete beta function."""
+    """Evaluate the continued fraction for the incomplete beta function.
+
+    See ref: Abramowitz and Stegun, 1964: Eq. 26.5.8 (Incomplete beta continued fraction)
+    """
     cdef double qab = a + b
     cdef double qap = a + 1.0
     cdef double qam = a - 1.0
@@ -119,7 +147,10 @@ cdef inline void _normLogSfAndMillsC(
     double *logSfOut,
     double *millsOut,
 ) noexcept nogil:
-    """Compute log Phi(-z) and the Mills ratio Phi(-z) / phi(z) for z >= 0."""
+    """Compute log Phi(-z) and the Mills ratio Phi(-z) / phi(z) for z >= 0.
+
+    See ref: Abramowitz and Stegun, 1964: Eq. 26.2.14 (Normal tail continued fraction)
+    """
     cdef double sf, logSf, cf
     cdef int k
     if z <= 25.0:
@@ -137,7 +168,10 @@ cdef inline void _normLogSfAndMillsC(
 
 
 cdef inline double _negNdtriExpC(double logP) noexcept nogil:
-    """Invert log Phi(-z) = logP for z >= 0."""
+    """Invert log Phi(-z) = logP for z >= 0.
+
+    See ref: Press et al., 2007: Eq. 9.4.10 (Halley's method)
+    """
     cdef double p, u, w, z, zNew, logSf, mills, fVal, fpVal, ratio, denom, step
     cdef int it
     if logP >= -_LOG_2:
@@ -158,7 +192,8 @@ cdef inline double _negNdtriExpC(double logP) noexcept nogil:
         fVal = logSf - logP
         fpVal = -1.0 / mills
         ratio = (1.0 / mills) - z
-        denom = fpVal * (1.0 - 0.5 * fVal * ratio)
+        # halley: f' - f f'' / (2 f'), ratio = f'' / f'
+        denom = fpVal - 0.5 * fVal * ratio
         if fabs(denom) < 1.0e-30:
             break
         step = fVal / denom
@@ -172,7 +207,10 @@ cdef inline double _negNdtriExpC(double logP) noexcept nogil:
 
 
 cdef inline double _studentTAbsLogSfC(double t, double nuEff) noexcept nogil:
-    """Compute the log upper-tail probability of Student's t distribution for t >= 0."""
+    """Compute the log upper-tail probability of Student's t distribution for t >= 0.
+
+    See ref: Abramowitz and Stegun, 1964: Eq. 26.7.1 (Student's t probability integral)
+    """
     cdef double t2, a, u, x, omx, bln, cf, logIb, ib
     if t > 1.0e150:
         a = 0.5 * nuEff
@@ -204,7 +242,10 @@ cdef inline double _studentTAbsLogSfC(double t, double nuEff) noexcept nogil:
 
 
 cdef inline double _studentTProbitC(double zVal, double nuEff) noexcept nogil:
-    """Map a Student's t statistic to an equivalent standard normal z-score."""
+    """Map a Student's t statistic to a normal z-score.
+
+    See ref: Abramowitz and Stegun, 1964: Eq. 26.7.5 (Asymptotic expansion of Student's t quantiles)
+    """
     cdef double sign, t, t2, u, invNu, logSf
     if not isfinite(zVal):
         return zVal
@@ -230,7 +271,10 @@ cdef inline double _studentTProbitC(double zVal, double nuEff) noexcept nogil:
 
 
 cdef inline double _studentTCdfC(double zVal, double nuEff) noexcept nogil:
-    """Compute the CDF of Student's t distribution."""
+    """Compute the CDF of Student's t distribution.
+
+    See ref: Abramowitz and Stegun, 1964: Eq. 26.7.5 (Asymptotic expansion of Student's t quantiles)
+    """
     cdef double sign, t, t2, u, invNu, zEq, logSf, pVal
     if not isfinite(zVal):
         if zVal > 0.0:
@@ -450,7 +494,10 @@ cdef void _quasiRemlScalesStratifiedC(
     int maxIter,
     double tol,
 ) noexcept nogil:
-    r"""Estimate relative replicate scales via 1-pass informative-locus stratified quasi-REML."""
+    """Estimate relative replicate scales via stratified quasi-REML.
+
+    See ref: McCullagh and Nelder, 1989: Section 10.5.2 (Adjustment for degrees of freedom)
+    """
     cdef int mAct = <int>activeIdxVec.shape[0]
     cdef Py_ssize_t nSub = subIdxVec.shape[0]
     cdef Py_ssize_t nInfo = 0, u, t, idx
@@ -556,15 +603,15 @@ cdef void _quasiRemlScalesStratifiedC(
             gammaNewVec[a] = val
             logMean += log(val)
 
-        # normalize geometric mean to 1 and bound scales to [1/50, 50]
+        # normalize geometric mean to 1 and bound replicate scales
         geoScale = exp(logMean / <double>mAct)
         logMean = 0.0
         for a in range(mAct):
             val = gammaNewVec[a] / geoScale
-            if val < 0.02:
-                val = 0.02
-            elif val > 50.0:
-                val = 50.0
+            if val < _MIN_REPLICATE_SCALE:
+                val = _MIN_REPLICATE_SCALE
+            elif val > _MAX_REPLICATE_SCALE:
+                val = _MAX_REPLICATE_SCALE
             gammaNewVec[a] = val
             logMean += log(val)
 
@@ -658,7 +705,7 @@ cdef void _fitStratumLogVarPooledC(
     double[:, ::1] smLogVMat,
     double *alphaOutPtr,
 ) noexcept nogil:
-    r"""Fit pooled and EB-shrunk per-replicate stratum log-variance curves."""
+    """Fit log-variance curves across strata for each replicate."""
     cdef int mAct = <int>activeIdxVec.shape[0]
     cdef Py_ssize_t nSub = subIdxVec.shape[0]
     cdef int a, s, r, sLowMax, nValid, nAlphaCells, leftIdx, rightIdx, nIter = 6
@@ -712,7 +759,7 @@ cdef void _fitStratumLogVarPooledC(
                     tBarMat[a, s] += tVal
 
         for s in range(k):
-            if countsVec[s] >= 8.0:
+            if countsVec[s] >= _MIN_LOGVAR_STRATUM_COUNT:
                 for a in range(mAct):
                     diffBarMat[a, s] = diffSumMat[a, s] / countsVec[s]
             else:
@@ -726,7 +773,7 @@ cdef void _fitStratumLogVarPooledC(
         for t in range(nSub):
             idx = subIdxVec[t]
             s = <int>stSubVec[t]
-            if countsVec[s] < 8.0:
+            if countsVec[s] < _MIN_LOGVAR_STRATUM_COUNT:
                 continue
             xLoc = 0.0
             for a in range(mAct):
@@ -739,7 +786,7 @@ cdef void _fitStratumLogVarPooledC(
 
         maxDw = 0.0
         for s in range(k):
-            if countsVec[s] >= 8.0:
+            if countsVec[s] >= _MIN_LOGVAR_STRATUM_COUNT:
                 invVSum = 0.0
                 for a in range(mAct):
                     lev = 1.0 - wLocMat[a, s]
@@ -797,16 +844,22 @@ cdef void _fitStratumLogVarPooledC(
     if floorMinRaw < 1.0e-5:
         floorMinRaw = 1.0e-5
 
-    # fit shot-noise slope alpha on lower strata
+    # FFR: We fit the shot-noise _slope_ on lower strata
+    # ... This is discretionary and based on empirical observation,
+    # ... but before changing it, note that observed variance
+    # ... in upper strata may be due to biological variation more than
+    # ... shot noise
     if useShotNoise != 0:
-        sLowMax = (3 * k) // 4
+        sLowMax = <int>(_SHOT_NOISE_STRATUM_FRAC * <double>k)
         if sLowMax >= k:
             sLowMax = k - 1
         numSlope = 0.0
         denSlope = 0.0
         nAlphaCells = 0
+
+        # sum centered slope terms and ratio bounds
         for s in range(sLowMax + 1):
-            if countsVec[s] < 8.0:
+            if countsVec[s] < _MIN_LOGVAR_STRATUM_COUNT:
                 continue
             tMean = 0.0
             vMean = 0.0
@@ -824,7 +877,9 @@ cdef void _fitStratumLogVarPooledC(
                 numSlope += countsVec[s] * dt * dv
                 denSlope += countsVec[s] * dt * dt
         if denSlope > 1.0e-8 * <double>nAlphaCells and nAlphaCells > 0:
-            alphaCap = 0.85 * medianInPlace(&alphaBufVec[0], <size_t>nAlphaCells)
+            # bound alpha <= vRaw / tBar via median so single low cells do not force zero
+            # retain >= 15% of vRaw in half of cells, above 5% floor and 10% threshold
+            alphaCap = _SHOT_NOISE_ALPHA_CAP_FRAC * medianInPlace(&alphaBufVec[0], <size_t>nAlphaCells)
             alphaHat = numSlope / denSlope
             if alphaHat < 0.0:
                 alphaHat = 0.0
@@ -835,28 +890,28 @@ cdef void _fitStratumLogVarPooledC(
 
         for s in range(k):
             for a in range(mAct):
-                vBioFloor = 0.05 * vRawMat[a, s]
+                vBioFloor = _MIN_BIO_VAR_FRAC * vRawMat[a, s]
                 if vBioFloor < 1.0e-8:
                     vBioFloor = 1.0e-8
                 vTot = vRawMat[a, s] - alphaHat * tBarMat[a, s]
                 vBioMat[a, s] = vTot if vTot > vBioFloor else vBioFloor
-                if countsVec[s] >= 8.0 and alphaHat > 0.0:
+                if countsVec[s] >= _MIN_LOGVAR_STRATUM_COUNT and alphaHat > 0.0:
                     ratio = vRawMat[a, s] / vBioMat[a, s]
                     scaleSq = ratio * ratio
-                    if scaleSq > 400.0:
-                        scaleSq = 400.0
+                    if scaleSq > _MAX_BIO_LOGVAR_SCALE_SQ:
+                        scaleSq = _MAX_BIO_LOGVAR_SCALE_SQ
                     varLogMat[a, s] *= scaleSq
 
-        # estimate replicate scales gammaBioVec over valid cells above floor
+        # estimate replicate scales gammaBioVec
         if alphaHat > 0.0:
             nQualifying = 0
             for s in range(k):
                 nAboveFloor = 0
                 for a in range(mAct):
                     if (
-                        countsVec[s] >= 8.0
+                        countsVec[s] >= _MIN_LOGVAR_STRATUM_COUNT
                         and vRawMat[a, s] > floorMinRaw
-                        and vBioMat[a, s] > 0.10 * vRawMat[a, s]
+                        and vBioMat[a, s] > _MIN_BIO_ELIGIBLE_FRAC * vRawMat[a, s]
                     ):
                         pMat[a, s] = 1.0 / (varLogMat[a, s] if varLogMat[a, s] > 1.0e-8 else 1.0e-8)
                         nAboveFloor += 1
@@ -878,6 +933,7 @@ cdef void _fitStratumLogVarPooledC(
                         okBioScales = 0
                         break
 
+            # fit two-way WLS g0_s + log(gamma_a) via block coordinate descent
             if okBioScales != 0:
                 for a in range(mAct):
                     logGVec[a] = log(gammaActVec[a])
@@ -889,6 +945,7 @@ cdef void _fitStratumLogVarPooledC(
                             pSumS += pMat[a, s]
                         if pSumS > 0.0:
                             for a in range(mAct):
+                                # sum_a p_{a,s} (log v_{bio,a,s} - log gamma_a)
                                 g0TmpVec[s] += pMat[a, s] * (log(vBioMat[a, s]) - logGVec[a])
                             g0TmpVec[s] /= pSumS
                     logGMean = 0.0
@@ -908,10 +965,10 @@ cdef void _fitStratumLogVarPooledC(
                 logGSum = 0.0
                 for a in range(mAct):
                     vTot = exp(logGVec[a])
-                    if vTot < 0.02:
-                        vTot = 0.02
-                    elif vTot > 50.0:
-                        vTot = 50.0
+                    if vTot < _MIN_REPLICATE_SCALE:
+                        vTot = _MIN_REPLICATE_SCALE
+                    elif vTot > _MAX_REPLICATE_SCALE:
+                        vTot = _MAX_REPLICATE_SCALE
                     gammaBioVec[a] = vTot
                     logGSum += log(vTot)
                 geoScale = exp(logGSum / <double>mAct)
@@ -934,10 +991,10 @@ cdef void _fitStratumLogVarPooledC(
     # pool log-variance curve g0 across cells above floor
     nValid = 0
     for s in range(k):
-        if countsVec[s] >= 8.0:
+        if countsVec[s] >= _MIN_LOGVAR_STRATUM_COUNT:
             wCellSum = 0.0
             for a in range(mAct):
-                if vRawMat[a, s] > floorMinRaw and vBioMat[a, s] > 0.10 * vRawMat[a, s]:
+                if vRawMat[a, s] > floorMinRaw and vBioMat[a, s] > _MIN_BIO_ELIGIBLE_FRAC * vRawMat[a, s]:
                     wTildeVec[a] = 1.0 / (varLogMat[a, s] if varLogMat[a, s] > 1.0e-8 else 1.0e-8)
                     wCellSum += wTildeVec[a]
                 else:
@@ -960,14 +1017,14 @@ cdef void _fitStratumLogVarPooledC(
                 nAboveFloor = 0
                 if countsVec[s] >= 0.35 * <double>nSub:
                     for a in range(mAct):
-                        if vBioMat[a, s] > 0.10 * vRawMat[a, s]:
+                        if vBioMat[a, s] > _MIN_BIO_ELIGIBLE_FRAC * vRawMat[a, s]:
                             nAboveFloor += 1
                 if nAboveFloor >= 2:
                     validG0Vec[s] = 2
                     nValid += 1
                     vTot = 0.0
                     for a in range(mAct):
-                        if vBioMat[a, s] > 0.10 * vRawMat[a, s]:
+                        if vBioMat[a, s] > _MIN_BIO_ELIGIBLE_FRAC * vRawMat[a, s]:
                             vTot += log(vBioMat[a, s]) - log(gammaBioVec[a])
                         varDRawMat[a, s] = 0.0
                     g0RawVec[s] = vTot / <double>nAboveFloor
@@ -982,7 +1039,7 @@ cdef void _fitStratumLogVarPooledC(
             for a in range(mAct):
                 varDRawMat[a, s] = 0.0
 
-    # fill empty strata from nearest valid stratum
+    # fill empty strata from the nearest stratum
     if nValid > 0 and nValid < k:
         for s in range(k):
             if validG0Vec[s] != 0:
@@ -997,22 +1054,22 @@ cdef void _fitStratumLogVarPooledC(
                 # copy nearest valid variance and tBarMat
                 if (s - leftIdx) <= (rightIdx - s):
                     g0RawVec[s] = g0RawVec[leftIdx]
-                    if useShotNoise != 0 and countsVec[s] < 8.0:
+                    if useShotNoise != 0 and countsVec[s] < _MIN_LOGVAR_STRATUM_COUNT:
                         for a in range(mAct):
                             tBarMat[a, s] = tBarMat[a, leftIdx]
                 else:
                     g0RawVec[s] = g0RawVec[rightIdx]
-                    if useShotNoise != 0 and countsVec[s] < 8.0:
+                    if useShotNoise != 0 and countsVec[s] < _MIN_LOGVAR_STRATUM_COUNT:
                         for a in range(mAct):
                             tBarMat[a, s] = tBarMat[a, rightIdx]
             elif leftIdx >= 0:
                 g0RawVec[s] = g0RawVec[leftIdx]
-                if useShotNoise != 0 and countsVec[s] < 8.0:
+                if useShotNoise != 0 and countsVec[s] < _MIN_LOGVAR_STRATUM_COUNT:
                     for a in range(mAct):
                         tBarMat[a, s] = tBarMat[a, leftIdx]
             elif rightIdx < k:
                 g0RawVec[s] = g0RawVec[rightIdx]
-                if useShotNoise != 0 and countsVec[s] < 8.0:
+                if useShotNoise != 0 and countsVec[s] < _MIN_LOGVAR_STRATUM_COUNT:
                     for a in range(mAct):
                         tBarMat[a, s] = tBarMat[a, rightIdx]
     elif nValid == 0:
@@ -1120,7 +1177,26 @@ cdef void _splitHalfShrinkageC(
     double[:, ::1] covAccMat,
     double[::1] wStrataVec,
 ) noexcept nogil:
-    r"""Estimate per-stratum shrinkage weights via balanced split-half covariance in one pass."""
+    r"""Choose how much each locus adjusts its variance estimate from its own replicates.
+
+    At each locus, ``_fusedGlsScorePassC`` combines the observed variance ratio ``r``
+    with the stratum curve via ``(1 - w) + w * r``. The weight ``w`` should be high
+    when true noise differences between loci are large, and low when ``r`` varies
+    mostly from replicate sampling noise.
+
+    For each stratum, this routine estimates ``w`` as follows:
+
+    1. Compute the full variance ratio ``r`` across active replicates and its
+       variance across loci in the stratum.
+    2. Split the replicates into two disjoint groups across ``nSplits`` partitions
+       and compute separate variance ratios ``rA`` and ``rB`` on each group.
+    3. Estimate the true locus-level variance component from the mean covariance
+       between ``rA`` and ``rB``, since disjoint groups share the same locus noise
+       while their replicate sampling errors are independent.
+    4. Set ``w`` to that covariance divided by ``Var(r)``, bounded in
+       ``[0, (mAct - 1) / (mAct - 1 + fallbackDf)]`` (using that upper bound
+       directly when ``mAct < 4``).
+    """
     cdef int mAct = <int>activeIdxVec.shape[0]
     cdef int mA = <int>halfAIdxMat.shape[1]
     cdef int mB = <int>halfBIdxMat.shape[1]
@@ -1308,7 +1384,10 @@ cdef void _fusedGlsScorePassC(
     int hasSigmaLoc,
     double[:, ::1] sigmaLocMat,
 ) noexcept nogil:
-    r"""Compute per-locus unfloored GLS means, SEs, and optional post-GLS floor offset in one pass."""
+    """Compute GLS means and standard errors at each locus.
+
+    See ref: Dunn and Smyth, 2018: Chapter 2.5
+    """
     cdef int mAct = <int>activeIdxVec.shape[0]
     cdef Py_ssize_t n = zMat.shape[1]
     cdef int k = <int>centersVec.shape[0]
@@ -1390,7 +1469,10 @@ cdef inline double _evalEffDfC(
     const double[::1] stratumDfVec,
     double tauBgSq,
 ) noexcept nogil:
-    """Compute Welch-Satterthwaite effective degrees of freedom at locus ``i``."""
+    """Compute Welch-Satterthwaite effective degrees of freedom at locus ``i``.
+
+    See ref: Casella and Berger, 2002: Example 7.2.3 (Satterthwaite approximation)
+    """
     cdef int s = stratumIdxPtr[i] if stratumIdxPtr != NULL else 0
     cdef double nuS = stratumDfVec[s]
     cdef double ratio, scaleFactor, nuEff
@@ -1526,7 +1608,8 @@ cdef void _singleReplicateScoreC(
     double[::1] meanVec,
     double[::1] seVec,
 ) noexcept nogil:
-    """Estimate mean and constant standard error for a single-replicate track."""
+    """Estimate mean and constant standard error for a single-replicate track.
+    """
     cdef Py_ssize_t n = rowVec.shape[0]
     cdef Py_ssize_t nValid = validIdxVec.shape[0]
     cdef Py_ssize_t t, i, i0, i1, bgCount = 0
@@ -1591,7 +1674,7 @@ cdef void _evalUnflooredScoreSubC(
     int scoreModeCode,
     double[::1] outVec,
 ) noexcept nogil:
-    """Evaluate unfloored z-scores at indices in ``idxVec``."""
+    """Evaluate z-scores at indices in ``idxVec``."""
     cdef Py_ssize_t mLen = idxVec.shape[0]
     cdef Py_ssize_t t
     for t in range(mLen):
@@ -1643,7 +1726,7 @@ cdef void _bgScoreAutocorrC(
     double *nullCenterOutPtr,
     double *nullScaleOutPtr,
 ) noexcept nogil:
-    r"""Estimate lag-1...dMax empirical ACF and sample mean/SD on unfloored background scores."""
+    """Estimate lag autocorrelations, mean, and SD on background scores."""
     cdef Py_ssize_t n = meanUnflVec.shape[0]
     cdef Py_ssize_t nValid = validIdxVec.shape[0]
     cdef Py_ssize_t lagStride, t, i, j, bgAnchors = 0
@@ -1749,14 +1832,14 @@ cdef void _bgScoreAutocorrC(
 
 
 def _buildBalancedSplits(wActVec: np.ndarray, int nSplits=8):
-    """Build deterministic rows of half-sample indices with balanced precision weights for step 3 shrinkage.
+    """Partition replicates into balanced pairs of groups across ``nSplits`` splits.
 
-    * For ``mAct`` in ``{4, 5, 6}``, enumerates all unique balanced splits
+    * For ``mAct`` in ``{4, 5, 6}``, lists all unique splits
       (3 for ``mAct = 4``, 10 for ``mAct = 5`` and ``mAct = 6``)
-    * For ``mAct = 7``, selects ``nSplits`` balanced 3-versus-4 splits by greedy
-      max-min separation
-    * For ``mAct >= 8``, pairs adjacent replicates sorted by precision and selects
-      ``nSplits`` pair assignments by greedy max-min separation
+    * For ``mAct = 7``, selects ``nSplits`` splits of sizes 3 and 4 by max-min
+      separation
+    * For ``mAct >= 8``, pairs adjacent replicates by weight and selects
+      ``nSplits`` assignments by max-min separation
     """
     cdef int mAct = <int>wActVec.shape[0]
     if mAct < 4 or nSplits < 1:
@@ -2032,7 +2115,7 @@ def _assignIntensityStrata(xSubVec: np.ndarray, int nStrata = 16):
 
 
 def _estimateBgSharedVar(muSubVec: np.ndarray, seSubVec: np.ndarray):
-    """Estimate chromosome-wide shared background variance tau_bg^2 from subsampled GLS means."""
+    """Estimate background variance ``tau_bg^2`` shared across sampled GLS means."""
     muArrVec = checkContig1dF64C(muSubVec, "muSubVec", allowEmpty=True, requireFinite=True)
     seArrVec = checkContig1dF64C(seSubVec, "seSubVec", allowEmpty=True, requireFinite=True)
     cdef Py_ssize_t nSub = muArrVec.shape[0]
@@ -2140,23 +2223,21 @@ def scoreCenteredGls(
     bint returnAux=False,
     acfMaxLagBP=None,
 ):
-    r"""Primary per-chromosome scoring routine for centered replicate tracks.
+    r"""Score centered replicate tracks along a chromosome using GLS.
 
-    Performs moderated GLS over replicates :math:`z_{j,i}` to produce
-    per-locus consensus scores passed to peak calling and significance calibration:
+    Combines replicate tracks :math:`z_{j,i}` into scores at each locus for peak
+    calling and significance testing:
 
-    * **Replicate scales:** estimate relative variance scales :math:`\gamma_j` via
-      1-pass informative-locus stratified quasi-REML (:math:`\prod_j \gamma_j = 1`)
-    * **Variance trends:** fit pooled stratum curve :math:`\hat{g}_0(s)` plus EB-shrunk
-      deviations :math:`\hat{\delta}_{a,s}` with damped local-GLS leverage weights and
-      optional Poisson shot-noise floor :math:`\hat{\alpha} T_{j,i}` when ``useShotNoise=True``
-    * **Variance moderation:** estimate per-stratum shrinkage weights :math:`w_s` and
-      stratum degrees of freedom :math:`\nu_s = (m_{\text{act}} - 1) / w_s`
-    * **GLS locus scoring:** run GLS and :math:`\hat{\tau}_{\text{bg}}^2` strictly
-      unfloored, apply optional post-GLS ``wmean_max`` offset, emit locus scores under
-      ``scoreMode`` (``student``, ``wald``, ``composite``, or ``prob``),
-      and estimate empirical background score lag-ACF :math:`\hat{\rho}_s(d)` on
-      unfloored calibrated Z-scores
+    * **Replicate scales:** estimate variance scales :math:`\gamma_j` with unit
+      geometric mean across strata
+    * **Variance curves:** fit log-variance curves :math:`\hat{g}_0(s) + \hat{\delta}_{a,s}`
+      across strata, adding a Poisson shot-noise term :math:`\hat{\alpha} T_{j,i}`
+      when ``useShotNoise=True``
+    * **Variance weights:** estimate weights :math:`w_s` and degrees of freedom
+      :math:`\nu_s = (m_{\text{act}} - 1) / w_s` in each stratum
+    * **Locus scoring:** compute GLS means, standard errors, shared background
+      variance :math:`\hat{\tau}_{\text{bg}}^2`, scores under ``scoreMode``, and
+      lag autocorrelation :math:`\hat{\rho}_s(d)` of background scores
     """
     zMat = checkContig2dF64C(
         centeredMat,
@@ -2888,7 +2969,7 @@ def detectDeadLociC(
     activeIdxVec=None,
     int stepBP=50,
 ):
-    """Detect contiguous multi-replicate dead loci on a 2D centered matrix."""
+    """Detect runs of dead loci across replicates in a centered matrix."""
     zMat = checkContig2dF64C(
         centeredMat,
         "centeredMat",
@@ -2985,7 +3066,7 @@ def estimateBgScoreAutocorrC(
     acfMaxLagBP=None,
     bint recomputeScores=False,
 ):
-    """Estimate background score lag autocorrelation, center, and scale for a 1D track."""
+    """Estimate lag autocorrelation, center, and scale of background scores on a track."""
     meanArrVec = checkContig1dF64C(
         meanVec, "meanVec", allowEmpty=True, requireFinite=True
     )

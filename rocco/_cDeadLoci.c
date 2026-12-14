@@ -5,15 +5,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define DL_ZERO_TOL 1.0e-8   /**< zero signal tolerance */
-#define DL_ALPHA 1.0e-3      /**< target expected false run count for L_indep */
-#define DL_EPS_TAIL 0.005    /**< upper bound on expected tail bin fraction for L_blk */
-#define DL_POT_QUANTILE 0.90 /**< peaks-over-threshold quantile per block */
-#define DL_POT_MIN_EXC 8     /**< minimum excess runs for upper-tail geometric fit */
-#define DL_CAP_MULT 4        /**< upper bounds multiplier on L_indep */
-#define DL_MIN_KEEP 128      /**< minimum remaining loci required to keep output */
-#define DL_NUM_BLOCKS 8      /**< number of blocks partitioning valid loci */
-#define DL_BISECT_ITERS 45   /**< bisection steps in @c fitTruncGeomQ */
+#define DL_ZERO_TOL 1.0e-8 
+#define DL_ALPHA 1.0e-3
+#define DL_EPS_TAIL 0.005
+#define DL_POT_QUANTILE 0.90
+#define DL_POT_MIN_EXC 8
+#define DL_CAP_MULT 4
+#define DL_MIN_KEEP 128
+#define DL_NUM_BLOCKS 8
+#define DL_BISECT_ITERS 45
 
 struct DeadLociWork {
     int64_t nValid;
@@ -76,6 +76,11 @@ static double fitTruncGeomQ(double sMean, int64_t mTrunc) {
     return 0.5 * (lowQ + highQ);
 }
 
+/**
+ * @brief Compute upper confidence bound by the Wilson score interval
+ *
+ * See ref: Casella and Berger, 2002: Eq. 10.4.7 (Binomial score interval)
+ */
 static double wilsonUcb(double sEff, double cEff, double zSq, double zVal) {
     double pHat = sEff / cEff;
     double rad = sEff * (1.0 - pHat) + 0.25 * zSq;
