@@ -917,3 +917,215 @@ def test_run_rocco_given_tracks_budget_modes_small_units_and_cli(tmp_path):
     rocco_main(["--config", str(yaml_cfg), "--set", "peakParams.signalDetrend=false"])
     cli_called = _load_bed3(tmp_path / "cli_out.bed")
     assert _interval_jaccard(cli_called, true_bed) > 0.75
+
+
+@pytest.mark.correctness
+def test_given_reader_uncovered_signal_idempotent_read_and_multichunk(tmp_path, monkeypatch):
+    import rocco.given as rg
+
+    chrom_sizes = {"chr1": 1050}
+    # signal has an uncovered gap [200, 300) where sigma is covered and positive
+    sig_recs = [(0, 200, 10.0), (300, 1050, 10.0)]
+    sd_recs = [(0, 1050, 1.0)]
+    sig_bg = _write_bedgraph(
+        tmp_path / "sig_gap.bedGraph", [("chr1", s, e, v) for s, e, v in sig_recs]
+    )
+    sd_bg = _write_bedgraph(
+        tmp_path / "sd_gap.bedGraph", [("chr1", s, e, v) for s, e, v in sd_recs]
+    )
+    sig_bw = _write_bigwig(tmp_path / "sig_gap.bw", chrom_sizes, {"chr1": sig_recs})
+    sd_bw = _write_bigwig(tmp_path / "sd_gap.bw", chrom_sizes, {"chr1": sd_recs})
+
+    with GivenTrackReader(
+        sig_bg, sd_bg, chromosomes=["chr1"], chromSizes=chrom_sizes, binSizeBP=100
+    ) as reader:
+        t_bg_first = reader.readChromosome("chr1", 1050)
+        t_bg_second = reader.readChromosome("chr1", 1050)
+        t_bg_release = reader.readChromosome("chr1", 1050, release=True)
+        t_bg_after = reader.readChromosome("chr1", 1050)
+    with GivenTrackReader(
+        sig_bw, sd_bw, chromosomes=["chr1"], chromSizes=chrom_sizes, binSizeBP=100
+    ) as reader:
+        t_bw_single = reader.readChromosome("chr1", 1050)
+    monkeypatch.setattr(rg, "_BIGWIG_CHUNK_BP", 350)
+    with GivenTrackReader(
+        sig_bw, sd_bw, chromosomes=["chr1"], chromSizes=chrom_sizes, binSizeBP=100
+    ) as reader:
+        t_bw_multi = reader.readChromosome("chr1", 1050)
+
+    assert t_bg_first is not None and t_bg_second is not None and t_bg_release is not None
+    assert t_bg_after is None
+    assert t_bw_single is not None and t_bw_multi is not None
+    # uncovered signal bin [200, 300) must be masked identically in bedGraph and BigWig
+    assert not t_bg_first["mappableMask"][2]
+    assert np.array_equal(t_bg_first["mappableMask"], t_bw_single["mappableMask"])
+    assert np.allclose(t_bg_first["signalVec"], t_bw_single["signalVec"])
+    assert np.array_equal(t_bg_first["signalVec"], t_bg_second["signalVec"])
+    assert np.array_equal(t_bw_single["mappableMask"], t_bw_multi["mappableMask"])
+    assert np.allclose(t_bw_single["signalVec"], t_bw_multi["signalVec"])
+
+
+@pytest.mark.correctness
+def test_given_two_sided_bg_var_min_effect_null_scale_short_nulls_and_tiny_units():
+    rng = np.random.default_rng(404)
+
+    # two-sided differential contrast should not inflate empirical tau_bg^2
+    for true_tau_sq in (0.0, 1.0):
+        sd = rng.uniform(0.4, 1.6, size=40_000)
+        tot = np.sqrt(sd * sd + true_tau_sq)
+        y = rng.normal(0.0, tot)
+        u = rng.random(40_000)
+        y = np.where(u < 0.05, y + 5.0 * tot, y)
+        y = np.where((u >= 0.05) & (u < 0.15), y - 5.0 * tot, y)
+        est = estimateGivenBgSharedVar(y, sd)
+        assert abs(est - true_tau_sq) < 0.18
+
+    # heteroscedastic sigma + minEffect > 0 must keep bgNullScale calibrated near 1.0
+    sd_h = rng.uniform(0.2, 2.0, size=20_000)
+    y_h = rng.normal(0.0, sd_h)
+    y_h[5000:5030] += 8.0 * sd_h[5000:5030]
+    _, det_zero = scoreGivenLoci(
+        y_h, sd_h, 100, detrend=False, scoreMode="wald", minEffect=0.0, returnDetails=True
+    )
+    _, det_shift = scoreGivenLoci(
+        y_h, sd_h, 100, detrend=False, scoreMode="wald", minEffect=2.0, returnDetails=True
+    )
+    assert np.isclose(det_shift["bgNullScale"], det_zero["bgNullScale"], atol=1.0e-6)
+    assert 0.90 < det_shift["bgNullScale"] < 1.05
+
+    # exact scale invariance even below 1e-12
+    s_ref, d_ref = scoreGivenLoci(
+        y_h, sd_h, 100, detrend=False, bgSharedVar="empirical", returnDetails=True
+    )
+    b_ref = estimateGivenTrackBudgets(
+        {"chr1": summarizeGivenBudgetTrack(y_h, sd_h, detrend=False, bgSharedVar="empirical")}
+    )["chr1"]["budgetFraction"]
+    s_tiny, d_tiny = scoreGivenLoci(
+        1.0e-18 * y_h,
+        1.0e-18 * sd_h,
+        100,
+        detrend=False,
+        bgSharedVar="empirical",
+        returnDetails=True,
+    )
+    b_tiny = estimateGivenTrackBudgets(
+        {
+            "chr1": summarizeGivenBudgetTrack(
+                1.0e-18 * y_h, 1.0e-18 * sd_h, detrend=False, bgSharedVar="empirical"
+            )
+        }
+    )["chr1"]["budgetFraction"]
+    assert np.allclose(s_tiny, s_ref, rtol=1.0e-6, atol=1.0e-6)
+    assert np.isclose(d_tiny["bgNullScale"], d_ref["bgNullScale"], atol=1.0e-6)
+    assert np.isclose(b_tiny, b_ref, rtol=1.0e-6, atol=1.0e-6)
+
+    # short pure-null contigs stay zeroed while HDR scale grid covers extreme SNR
+    sd_act = rng.uniform(0.5, 1.5, size=20_000)
+    y_act = rng.normal(0.0, sd_act)
+    y_act[:600] += 5.0 * sd_act[:600]
+    short_null_summs = {"chrAct": summarizeGivenBudgetTrack(y_act, sd_act, detrend=False)}
+    for idx in range(10):
+        sd_n = rng.uniform(0.5, 1.5, size=1_000)
+        y_n = rng.normal(0.0, sd_n)
+        short_null_summs[f"chrNull{idx}"] = summarizeGivenBudgetTrack(y_n, sd_n, detrend=False)
+    eb_short = estimateGivenTrackBudgets(short_null_summs)
+    for idx in range(10):
+        assert eb_short[f"chrNull{idx}"]["budgetFraction"] == 0.0
+
+    y_hdr = rng.normal(0.0, 1.0, size=10_000)
+    y_hdr[:400] += 1.0e5
+    eb_hdr = estimateGivenTrackBudgets(
+        {"chrHDR": summarizeGivenBudgetTrack(y_hdr, np.ones(10_000), detrend=False)}
+    )["chrHDR"]
+    assert max(eb_hdr["ashGridScales"]) >= 1.0e5
+    assert 0.03 <= eb_hdr["budgetFraction"] <= 0.05
+
+
+@pytest.mark.correctness
+def test_run_rocco_given_composite_prob_scale_invariance_and_warnings(tmp_path, caplog):
+    rng = np.random.default_rng(505)
+    step_bp = 100
+    chrom_sizes = {"chr1": 400_000, "chrNull": 300_000}
+    peaks_c1 = [(50_000 + k * 50_000, 50_000 + k * 50_000 + 2_000, 6.0) for k in range(6)]
+    peak_specs = {"chr1": peaks_c1, "chrNull": []}
+    true_bed = [("chr1", s, e) for s, e, _ in peaks_c1]
+    base_sig, base_sd = _plant_synthetic_tracks(rng, chrom_sizes, step_bp, peak_specs)
+    sizes_file = _write_chrom_sizes(tmp_path / "sizes.tsv", chrom_sizes)
+
+    # composite and prob modes stay scale-invariant across 1e-3, 1.0, and 1e3 in peakMode="both"
+    for mode in ("composite", "prob"):
+        beds_by_scale = {}
+        broads_by_scale = {}
+        for scale in (1.0e-3, 1.0, 1.0e3):
+            sig_p = _write_bedgraph(
+                tmp_path / f"sig_{mode}_{scale:g}.bedGraph",
+                [
+                    (c, i * step_bp, (i + 1) * step_bp, float(v * scale))
+                    for c, arr in base_sig.items()
+                    for i, v in enumerate(arr)
+                ],
+            )
+            sd_p = _write_bedgraph(
+                tmp_path / f"sd_{mode}_{scale:g}.bedGraph",
+                [
+                    (c, i * step_bp, (i + 1) * step_bp, float(v * scale))
+                    for c, arr in base_sd.items()
+                    for i, v in enumerate(arr)
+                ],
+            )
+            out = run_rocco(
+                {
+                    "genomeParams": {"chromSizesFile": str(sizes_file), "useBlacklist": False},
+                    "inputParams": {"signalTrack": str(sig_p), "sigmaTrack": str(sd_p)},
+                    "countingParams": {"intervalSizeBP": step_bp},
+                    "peakParams": {
+                        "lengthScaleBP": 2000,
+                        "signalDetrend": False,
+                        "scoreMode": mode,
+                        "peakMode": "both",
+                    },
+                    "outputParams": {"outputPrefix": str(tmp_path / f"run_{mode}_{scale:g}")},
+                }
+            )
+            called = _load_bed3(Path(out["outputFile"]))
+            broad = _load_bed3(Path(out["broadPeakFile"]))
+            assert _interval_jaccard(called, true_bed) > 0.85
+            assert all(c != "chrNull" for c, _, _ in called)
+            beds_by_scale[scale] = called
+            broads_by_scale[scale] = broad
+        assert beds_by_scale[1.0e-3] == beds_by_scale[1.0] == beds_by_scale[1.0e3]
+        assert broads_by_scale[1.0e-3] == broads_by_scale[1.0] == broads_by_scale[1.0e3]
+
+    # pre-shrunk track with scoreBgSharedVar=empirical warns on conservative sigma and skips tile-floor warning
+    shrunk_sig = rng.normal(0.0, 0.45, size=2_000)
+    shrunk_sig[500:520] += 5.0
+    shrunk_sizes = _write_chrom_sizes(tmp_path / "shrunk_sizes.tsv", {"chr1": 200_000})
+    shrunk_sig_p = _write_bedgraph(
+        tmp_path / "shrunk_sig.bedGraph",
+        [("chr1", i * step_bp, (i + 1) * step_bp, float(v)) for i, v in enumerate(shrunk_sig)],
+    )
+    shrunk_sd_p = _write_bedgraph(
+        tmp_path / "shrunk_sd.bedGraph",
+        [("chr1", i * step_bp, (i + 1) * step_bp, 1.0) for i in range(2_000)],
+    )
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="rocco.rocco"):
+        res_shrunk = run_rocco(
+            {
+                "genomeParams": {"chromSizesFile": str(shrunk_sizes), "useBlacklist": False},
+                "inputParams": {"signalTrack": str(shrunk_sig_p), "sigmaTrack": str(shrunk_sd_p)},
+                "countingParams": {"intervalSizeBP": step_bp},
+                "peakParams": {
+                    "lengthScaleBP": 500,
+                    "signalDetrend": False,
+                    "scoreBgSharedVar": "empirical",
+                    "peakMode": "narrow",
+                },
+                "outputParams": {"outputPrefix": str(tmp_path / "shrunk_emp")},
+            }
+        )
+    warn_msgs = [rec.message for rec in caplog.records]
+    assert any("conservative" in msg for msg in warn_msgs)
+    assert not any("hitTileFloor" in msg for msg in warn_msgs)
+    assert res_shrunk["lengthScale"]["baselineWindowBP"] == 0
+    assert not res_shrunk["lengthScale"]["hitTileFloor"]

@@ -39,7 +39,6 @@ from .constants import (
     _DEFAULT_SCORE_PROB_THRESHOLD,
     _FALLBACK_LENGTH_SCALE_BP,
     _NORM_PPF_75,
-    _NORM_PPF_875,
     _VALID_SCORE_MODES,
 )
 from .inference import (
@@ -68,7 +67,12 @@ _BEDGRAPH_SUFFIXES: tuple[str, ...] = (
 _BIGWIG_CHUNK_BP: int = 10_000_000
 _DEFAULT_LFDR_THRESHOLDS: tuple[float, float, float] = (0.25, 0.5, 0.75)
 _DEFAULT_ASH_OMEGA_MIN_MULT: float = 0.5
+_DEFAULT_MIN_TOTAL_LOG_LIK_GAIN: float = 8.0
 _MAX_ASH_GRID_SIZE: int = 32
+_LOWER_TAIL_TRIM_SIGMA: float = 3.5
+_TRUNC_HALF_NORM_MEDIAN: float = float(
+    special.ndtri(0.25 + 0.5 * float(special.ndtr(_LOWER_TAIL_TRIM_SIGMA)))
+)
 _LOG_TWO: float = math.log(2.0)
 _SQRT_TWO: float = math.sqrt(2.0)
 _INV_SQRT_TWO: float = 1.0 / _SQRT_TWO
@@ -476,6 +480,7 @@ class GivenTrackReader:
         chromLen: int,
         *,
         isSigma: bool,
+        release: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
         fmt = self.sigmaFormat if isSigma else self.signalFormat
         path = self.sigmaPath if isSigma else self.signalPath
@@ -500,7 +505,7 @@ class GivenTrackReader:
                 fileLabel=str(path),
             )
         if cache is not None:
-            return cache.pop(chrom, None)
+            return cache.pop(chrom, None) if release else cache.get(chrom)
         return None
 
     def readChromosome(
@@ -508,11 +513,17 @@ class GivenTrackReader:
         chrom: str,
         chromLen: int,
         blacklistRanges: Sequence[tuple[int, int]] | None = None,
+        *,
+        release: bool = False,
     ) -> dict[str, Any] | None:
         """Read, align, bound, and blacklist-mask one chromosome pair of signal and sigma tracks."""
         chromLenVal = checkInt(chromLen, "chromLen", minVal=1)
-        sigRes = self._fetchTrackChrom(chrom, chromLenVal, isSigma=False)
-        sdRes = self._fetchTrackChrom(chrom, chromLenVal, isSigma=True)
+        sigRes = self._fetchTrackChrom(
+            chrom, chromLenVal, isSigma=False, release=release
+        )
+        sdRes = self._fetchTrackChrom(
+            chrom, chromLenVal, isSigma=True, release=release
+        )
         if sigRes is None or sdRes is None:
             return None
 
@@ -522,13 +533,10 @@ class GivenTrackReader:
         if nBinsFull == 0 or sigVec.size != nBinsFull:
             return None
 
-        # require positive finite sigma and reject explicit NaN/Inf signal entries
-        validSigVec = (
-            sigCovVec
-            if self.signalFormat == "BIGWIG"
-            else (~sigInvVec)
+        # require covered finite signal and covered positive finite sigma uniformly across formats
+        validDataVec = (
+            sigCovVec & (~sigInvVec) & sdCovVec & (~sdInvVec) & (sdVec > 0.0)
         )
-        validDataVec = validSigVec & sdCovVec & (~sdInvVec) & (sdVec > 0.0)
         if not np.any(validDataVec):
             return None
 
@@ -633,12 +641,13 @@ def estimateGivenBgSharedVar(
 
     def _lowerTailScale(tauSq: float) -> float:
         mVec = dVec / np.sqrt(sSqVec + tauSq)
-        sMed = float(np.median(mVec) / _NORM_PPF_75)
-        coreVec = mVec[mVec <= 6.0 * max(sMed, 1.0e-6)]
-        if coreVec.size >= 8:
-            mVec = coreVec
-        sQ75 = float(np.quantile(mVec, 0.75) / _NORM_PPF_875)
-        return max(sMed, sQ75)
+        sEst = float(np.median(mVec) / _NORM_PPF_75)
+        for _ in range(3):
+            coreVec = mVec[mVec <= _LOWER_TAIL_TRIM_SIGMA * max(sEst, 1.0e-12)]
+            if coreVec.size < 8:
+                break
+            sEst = float(np.median(coreVec) / _TRUNC_HALF_NORM_MEDIAN)
+        return sEst
 
     if _lowerTailScale(0.0) <= 1.0:
         return 0.0
@@ -667,6 +676,8 @@ def _applyCompositeScore1d(
     validMaskVec: np.ndarray,
     compWeights: np.ndarray,
     compThresh: float,
+    *,
+    scaleRef: float = 1.0,
 ) -> np.ndarray:
     n = int(meanVec.size)
     c1, c2, c3 = float(compWeights[0]), float(compWeights[1]), float(compWeights[2])
@@ -679,6 +690,7 @@ def _applyCompositeScore1d(
 
     g3Vec = np.zeros(n, dtype=np.float64)
     if c3 > 0.0 and n > 1:
+        sRef = float(scaleRef) if (math.isfinite(scaleRef) and scaleRef > 0.0) else 1.0
         g1PosVec = np.maximum(meanVec, 0.0)
         dLeftVec = np.zeros(n, dtype=np.float64)
         dRightVec = np.zeros(n, dtype=np.float64)
@@ -686,7 +698,8 @@ def _applyCompositeScore1d(
         dLeftVec[1:] = np.where(leftValid, np.abs(g1PosVec[1:] - g1PosVec[:-1]), 0.0)
         dRightVec[:-1] = np.where(leftValid, np.abs(g1PosVec[:-1] - g1PosVec[1:]), 0.0)
         maxDiffVec = np.maximum(dLeftVec, dRightVec)
-        g3Vec = np.where(validMaskVec, maxDiffVec / (g1PosVec + 1.0), 0.0)
+        # scale jump term by noise reference so composite score stays linear in track units
+        g3Vec = np.where(validMaskVec, (sRef * maxDiffVec) / (g1PosVec + sRef), 0.0)
 
     rawVec = c1 * meanVec - c2 * effSdVec + c3 * g3Vec
     outVec = np.where(activeMask, np.maximum(rawVec, 0.0), 0.0)
@@ -817,7 +830,10 @@ def scoreGivenLoci(
         tauBgSq = fixedTauBgSq
 
     effSdVec = np.sqrt(workSdVec * workSdVec + tauBgSq)
-    denomVec = np.maximum(effSdVec, 1.0e-12)
+    denomVec = np.maximum(effSdVec, 1.0e-300)
+    validEffSdVec = effSdVec[effValidMaskVec]
+    medEffSd = float(np.median(validEffSdVec)) if validEffSdVec.size > 0 else 1.0
+    compScaleRef = medEffSd if (math.isfinite(medEffSd) and medEffSd > 0.0) else 1.0
 
     isNonZMode = scoreModeVal in {"composite", "prob"}
     statMinEff = (
@@ -840,6 +856,7 @@ def scoreGivenLoci(
                 effValidMaskVec,
                 compWeightsVec,
                 compThreshVal,
+                scaleRef=compScaleRef,
             ),
             dtype=np.float64,
         )
@@ -852,15 +869,23 @@ def scoreGivenLoci(
         statScoresVec = np.where(effValidMaskVec, statScoresVec, 0.0)
         scoresVec = np.where(effValidMaskVec, scoresVec, 0.0)
 
-    acMinEff = 0.0 if isNonZMode else minEffVal
-    acRecompute = (scoreModeVal == "prob") and (statMinEff > 0.0)
+    # evaluate background ACF and null scale on mean / effSd without threshold shift
+    acRecompute = statMinEff > 0.0
+    if acRecompute and compScaleRef != 1.0:
+        acMeanVec = np.ascontiguousarray(meanVec / compScaleRef, dtype=np.float64)
+        acSdVec = np.ascontiguousarray(workSdVec / compScaleRef, dtype=np.float64)
+        acTauBgSq = float(tauBgSq / (compScaleRef * compScaleRef))
+    else:
+        acMeanVec = meanVec
+        acSdVec = workSdVec
+        acTauBgSq = float(tauBgSq)
     acMeta = _gls.estimateBgScoreAutocorrC(
-        meanVec,
-        workSdVec,
+        acMeanVec,
+        acSdVec,
         statScoresVec,
         validMaskVec=effValidMaskVec,
-        tauBgSq=float(tauBgSq),
-        minEffect=float(acMinEff),
+        tauBgSq=acTauBgSq,
+        minEffect=0.0,
         stepBP=intervalBPVal,
         acfMaxLagBP=acfMaxLagVal,
         recomputeScores=acRecompute,
@@ -874,7 +899,7 @@ def scoreGivenLoci(
     medSigmaSq = float(np.median(validSdVec * validSdVec)) if validSdVec.size > 0 else 0.0
     sharedBgIcc = (
         float(tauBgSq / (medSigmaSq + tauBgSq))
-        if (medSigmaSq + tauBgSq) > 1.0e-24 and tauBgSq > 0.0
+        if (medSigmaSq + tauBgSq) > 0.0 and tauBgSq > 0.0
         else 0.0
     )
     details: dict[str, Any] = {
@@ -884,6 +909,7 @@ def scoreGivenLoci(
         "centeringWindowBins": int(windowBins),
         "baselineFloor": None,
         "scoreMode": scoreModeVal,
+        "compositeScoreScale": float(compScaleRef),
         "useShotNoise": False,
         "bgSharedVar": float(tauBgSq),
         "bgSharedVarMode": bgMode,
@@ -1017,11 +1043,12 @@ def summarizeGivenBudgetTrack(
     effSdSubVec = np.ascontiguousarray(effSdFullVec[subIdxVec], dtype=np.float64)
     rawSdSubVec = workSdVec[subIdxVec]
     medSigma = float(np.median(rawSdSubVec))
-    hasVar = int(float(np.ptp(ySubVec)) > 1.0e-12 * max(medSigma, 1.0))
+    varFloor = 1.0e-12 * medSigma if medSigma > 0.0 else 1.0e-12
+    hasVar = int(float(np.ptp(ySubVec)) > varFloor)
     medSigmaSq = medSigma * medSigma
     shBgIcc = (
         float(tauBgSq / (medSigmaSq + tauBgSq))
-        if (medSigmaSq + tauBgSq) > 1.0e-24 and tauBgSq > 0.0
+        if (medSigmaSq + tauBgSq) > 0.0 and tauBgSq > 0.0
         else 0.0
     )
 
@@ -1032,6 +1059,7 @@ def summarizeGivenBudgetTrack(
         pRawSdVec = np.ascontiguousarray(workSdVec[pIdxVec], dtype=np.float64)
         pMedSig = float(np.median(pRawSdVec))
         pMedSigSq = pMedSig * pMedSig
+        pVarFloor = 1.0e-12 * pMedSig if pMedSig > 0.0 else 1.0e-12
         for rawWin in probeWindowsBP:
             wInt = checkInt(rawWin, "probeWindowsBP", minVal=1)
             if wInt in probeOut:
@@ -1066,10 +1094,10 @@ def summarizeGivenBudgetTrack(
             )
             pYSubVec = np.ascontiguousarray(pMeanFullVec[pIdxVec], dtype=np.float64)
             pEffSdVec = np.sqrt(pRawSdVec * pRawSdVec + pTauBgSq)
-            pHasVar = int(float(np.ptp(pYSubVec)) > 1.0e-12 * max(pMedSig, 1.0))
+            pHasVar = int(float(np.ptp(pYSubVec)) > pVarFloor)
             pIcc = (
                 float(pTauBgSq / (pMedSigSq + pTauBgSq))
-                if (pMedSigSq + pTauBgSq) > 1.0e-24 and pTauBgSq > 0.0
+                if (pMedSigSq + pTauBgSq) > 0.0 and pTauBgSq > 0.0
                 else 0.0
             )
             probeOut[wInt] = {
@@ -1111,7 +1139,7 @@ def _halfNormalLogLikRatioMat(
 ) -> np.ndarray:
     """Compute log(f_k(y; s) / f_0(y; s)) for half-normal components without cancellation."""
     yCol = yVec[:, None]
-    sCol = np.maximum(sVec[:, None], 1.0e-12)
+    sCol = np.maximum(sVec[:, None], 1.0e-300)
     wRow = omegaVec[None, :]
     sSq = sCol * sCol
     wSq = wRow * wRow
@@ -1123,7 +1151,7 @@ def _halfNormalLogLikRatioMat(
 
     negMask = uMat <= 0.0
     if np.any(negMask):
-        # rewrite 0.5*u^2 + log(Phi(u)) = -log(2) + log(erfcx(-u / sqrt(2)))
+        # rewrite 1/2 * u^2 + log(Phi(u)) = -log(2) + log(erfcx(-u / sqrt(2)))
         erfcxVals = np.maximum(special.erfcx(-uMat[negMask] * _INV_SQRT_TWO), 1.0e-300)
         outMat[negMask] = logScaleMat[negMask] + np.log(erfcxVals)
 
@@ -1145,7 +1173,7 @@ def _buildHalfNormalScaleGrid(
     allS = np.concatenate(sList)
     allY = np.concatenate(yList)
     sMed = float(np.median(allS))
-    omegaMin = max(1.0e-15, float(omegaMinMult) * sMed)
+    omegaMin = max(1.0e-300, float(omegaMinMult) * sMed)
 
     posMask = allY > 0.0
     if np.any(posMask):
@@ -1159,8 +1187,10 @@ def _buildHalfNormalScaleGrid(
 
     if omegaMax <= omegaMin * (1.0 + 1.0e-9):
         omegaMax = 4.0 * omegaMin
-    nGrid = int(math.ceil(math.log(omegaMax / omegaMin) / (0.5 * _LOG_TWO))) + 1
-    nGrid = max(4, min(_MAX_ASH_GRID_SIZE, nGrid))
+    nGridRaw = int(math.ceil(math.log(omegaMax / omegaMin) / (0.5 * _LOG_TWO))) + 1
+    if nGridRaw > _MAX_ASH_GRID_SIZE:
+        return np.geomspace(omegaMin, omegaMax, _MAX_ASH_GRID_SIZE, dtype=np.float64)
+    nGrid = max(4, nGridRaw)
     return omegaMin * (_SQRT_TWO ** np.arange(nGrid, dtype=np.float64))
 
 
@@ -1188,7 +1218,7 @@ def _zeroGivenBudgetEntry(
         "bgSharedVarMode": str(summary.get("bgSharedVarMode", "fixed")),
         "sharedBackgroundSd": shBgSd,
         "sharedBackgroundIcc": float(summary.get("sharedBackgroundIcc", 0.0)),
-        "sharedBackgroundToSigmaRatio": (shBgSd / medSig) if medSig > 1.0e-12 else 0.0,
+        "sharedBackgroundToSigmaRatio": (shBgSd / medSig) if medSig > 0.0 else 0.0,
         "medianSigma": medSig,
         "ashPi1": 0.0,
         "ashPosteriorOccupancy": 0.0,
@@ -1282,48 +1312,81 @@ def estimateGivenTrackBudgets(
         _halfNormalLogLikRatioMat(yVec, sVec, omegaVec)
         for yVec, sVec in zip(yList, sList)
     ]
+    # store row-scaled likelihood ratios so EM steps reduce to matrix-vector products
+    rowMaxList: list[np.ndarray] = []
+    b0List: list[np.ndarray] = []
+    bMatList: list[np.ndarray] = []
+    for llrMat in llrMats:
+        rowMaxVec = np.maximum(0.0, np.max(llrMat, axis=1))
+        rowMaxList.append(rowMaxVec)
+        b0List.append(np.ascontiguousarray(np.exp(-rowMaxVec), dtype=np.float64))
+        bMatList.append(
+            np.ascontiguousarray(
+                np.exp(llrMat - rowMaxVec[:, None]), dtype=np.float64
+            )
+        )
 
     def _emStep(
         piVec: np.ndarray, wVec: np.ndarray
-    ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+    ) -> tuple[float, np.ndarray, np.ndarray]:
         totLL = 0.0
         wSumVec = np.zeros(kGrid, dtype=np.float64)
         piNewVec = np.empty(nChrom, dtype=np.float64)
-        chromLLVec = np.empty(nChrom, dtype=np.float64)
-        logWVec = np.log(np.maximum(wVec, 1.0e-300))
+        logWVec: np.ndarray | None = None
 
         for cIdx in range(nChrom):
-            llrMat = llrMats[cIdx]
             pVal = float(np.clip(piVec[cIdx], 1.0e-12, 1.0 - 1.0e-12))
-            logA0 = math.log(1.0 - pVal)
-            logAkMat = math.log(pVal) + logWVec[None, :] + llrMat
-            maxVec = np.maximum(logA0, np.max(logAkMat, axis=1))
-            a0Vec = np.exp(logA0 - maxVec)
-            akMat = np.exp(logAkMat - maxVec[:, None])
-            denomVec = a0Vec + np.sum(akMat, axis=1)
-            llMean = float(np.mean(maxVec + np.log(denomVec)))
-            chromLLVec[cIdx] = llMean
-            totLL += alphaList[cIdx] * float(denomVec.size) * llMean
-            piNewVec[cIdx] = float(np.mean(1.0 - a0Vec / denomVec))
-            wSumVec += alphaList[cIdx] * np.sum(akMat / denomVec[:, None], axis=0)
+            b0Vec = b0List[cIdx]
+            bMat = bMatList[cIdx]
+            rowMaxVec = rowMaxList[cIdx]
+            a0Vec = (1.0 - pVal) * b0Vec
+            aAltVec = pVal * (bMat @ wVec)
+            denomVec = a0Vec + aAltVec
+            if float(np.min(denomVec)) > 1.0e-250:
+                llSum = float(np.sum(rowMaxVec + np.log(denomVec)))
+                invDenomVec = 1.0 / denomVec
+                piNewVec[cIdx] = float(np.mean(aAltVec * invDenomVec))
+                wSumVec += (alphaList[cIdx] * pVal) * (wVec * (bMat.T @ invDenomVec))
+            else:
+                if logWVec is None:
+                    logWVec = np.log(np.maximum(wVec, 1.0e-300))
+                llrMat = llrMats[cIdx]
+                logA0 = math.log(1.0 - pVal)
+                logAkMat = math.log(pVal) + logWVec[None, :] + llrMat
+                maxVec = np.maximum(logA0, np.max(logAkMat, axis=1))
+                a0FbVec = np.exp(logA0 - maxVec)
+                akMat = np.exp(logAkMat - maxVec[:, None])
+                denFbVec = a0FbVec + np.sum(akMat, axis=1)
+                llSum = float(np.sum(maxVec + np.log(denFbVec)))
+                piNewVec[cIdx] = float(np.mean(1.0 - a0FbVec / denFbVec))
+                wSumVec += alphaList[cIdx] * np.sum(akMat / denFbVec[:, None], axis=0)
+            totLL += alphaList[cIdx] * llSum
 
         wTot = float(np.sum(wSumVec))
         wNewVec = wSumVec / wTot if wTot > 0.0 else np.full(kGrid, 1.0 / float(kGrid))
-        return totLL, chromLLVec, piNewVec, wNewVec
+        return totLL, piNewVec, wNewVec
 
     def _evalTotalLL(piVec: np.ndarray, wVec: np.ndarray) -> float:
         totLL = 0.0
-        logWVec = np.log(np.maximum(wVec, 1.0e-300))
+        logWVec: np.ndarray | None = None
         for cIdx in range(nChrom):
-            llrMat = llrMats[cIdx]
             pVal = float(np.clip(piVec[cIdx], 1.0e-12, 1.0 - 1.0e-12))
-            logA0 = math.log(1.0 - pVal)
-            logAkMat = math.log(pVal) + logWVec[None, :] + llrMat
-            maxVec = np.maximum(logA0, np.max(logAkMat, axis=1))
-            denomVec = np.exp(logA0 - maxVec) + np.sum(
-                np.exp(logAkMat - maxVec[:, None]), axis=1
-            )
-            totLL += alphaList[cIdx] * float(np.sum(maxVec + np.log(denomVec)))
+            denomVec = (1.0 - pVal) * b0List[cIdx] + pVal * (bMatList[cIdx] @ wVec)
+            if float(np.min(denomVec)) > 1.0e-250:
+                totLL += alphaList[cIdx] * float(
+                    np.sum(rowMaxList[cIdx] + np.log(denomVec))
+                )
+            else:
+                if logWVec is None:
+                    logWVec = np.log(np.maximum(wVec, 1.0e-300))
+                llrMat = llrMats[cIdx]
+                logA0 = math.log(1.0 - pVal)
+                logAkMat = math.log(pVal) + logWVec[None, :] + llrMat
+                maxVec = np.maximum(logA0, np.max(logAkMat, axis=1))
+                denFbVec = np.exp(logA0 - maxVec) + np.sum(
+                    np.exp(logAkMat - maxVec[:, None]), axis=1
+                )
+                totLL += alphaList[cIdx] * float(np.sum(maxVec + np.log(denFbVec)))
         return totLL
 
     # run SQUAREM EM with monotone check
@@ -1332,8 +1395,9 @@ def estimateGivenTrackBudgets(
     prevLL: float | None = None
 
     for _ in range(maxIterVal):
-        _, _, pi1Vec, w1Vec = _emStep(piCurVec, wCurVec)
-        ll1, _, pi2Vec, w2Vec = _emStep(pi1Vec, w1Vec)
+        _, pi1Vec, w1Vec = _emStep(piCurVec, wCurVec)
+        _, pi2Vec, w2Vec = _emStep(pi1Vec, w1Vec)
+        ll2 = _evalTotalLL(pi2Vec, w2Vec)
         rPiVec = pi1Vec - piCurVec
         vPiVec = (pi2Vec - pi1Vec) - rPiVec
         rWVec = w1Vec - wCurVec
@@ -1341,7 +1405,7 @@ def estimateGivenTrackBudgets(
         rSq = float(np.dot(rPiVec, rPiVec) + np.dot(rWVec, rWVec))
         vSq = float(np.dot(vPiVec, vPiVec) + np.dot(vWVec, vWVec))
 
-        llCur = ll1
+        acceptedProp = False
         if vSq > 1.0e-24 and rSq > 1.0e-24:
             step = -min(max(math.sqrt(rSq / vSq), 1.0), 25.0)
             piPropVec = np.clip(
@@ -1356,20 +1420,16 @@ def estimateGivenTrackBudgets(
             wPropSum = float(np.sum(wPropVec))
             if wPropSum > 0.0:
                 wPropVec /= wPropSum
-                llProp = _evalTotalLL(piPropVec, wPropVec)
-                if math.isfinite(llProp) and llProp > ll1:
-                    piCurVec = piPropVec
-                    wCurVec = wPropVec
-                    llCur = llProp
-                else:
-                    piCurVec = pi2Vec
-                    wCurVec = w2Vec
-            else:
-                piCurVec = pi2Vec
-                wCurVec = w2Vec
-        else:
+                llProp, piStabVec, wStabVec = _emStep(piPropVec, wPropVec)
+                if math.isfinite(llProp) and llProp >= ll2:
+                    piCurVec = piStabVec
+                    wCurVec = wStabVec
+                    llCur = _evalTotalLL(piCurVec, wCurVec)
+                    acceptedProp = True
+        if not acceptedProp:
             piCurVec = pi2Vec
             wCurVec = w2Vec
+            llCur = ll2
 
         if prevLL is not None and abs(llCur - prevLL) <= tolVal * (abs(prevLL) + 1.0):
             break
@@ -1390,6 +1450,7 @@ def estimateGivenTrackBudgets(
             continue
 
         llrMat = llrMats[cIdx]
+        nSub = int(llrMat.shape[0])
         pVal = float(np.clip(piCurVec[cIdx], 1.0e-12, 1.0 - 1.0e-12))
         logA0 = math.log(1.0 - pVal)
         logAkMat = math.log(pVal) + logWFinalVec[None, :] + llrMat
@@ -1405,10 +1466,16 @@ def estimateGivenTrackBudgets(
         ]
         postOcc = threshBuds[1]
 
-        if not math.isfinite(llGain) or llGain < minGainVal or postOcc <= 0.0:
+        # require both per-locus and total log-likelihood gain on short tracks
+        effMinGain = (
+            max(minGainVal, _DEFAULT_MIN_TOTAL_LOG_LIK_GAIN / float(nSub))
+            if minGainVal > 0.0
+            else 0.0
+        )
+        if not math.isfinite(llGain) or llGain < effMinGain or postOcc <= 0.0:
             budgetFrac = 0.0
             threshBudsOut = [0.0] * len(_DEFAULT_LFDR_THRESHOLDS)
-            pi1Out = 0.0 if llGain < minGainVal else pi1Final
+            pi1Out = 0.0 if llGain < effMinGain else pi1Final
             postOccOut = 0.0
         else:
             budgetFrac = float(np.clip(postOcc, minBudgetVal, maxBudgetVal))
@@ -1435,7 +1502,7 @@ def estimateGivenTrackBudgets(
             "sharedBackgroundSd": shBgSd,
             "sharedBackgroundIcc": float(st.get("sharedBackgroundIcc", 0.0)),
             "sharedBackgroundToSigmaRatio": (
-                shBgSd / medSig if medSig > 1.0e-12 else 0.0
+                shBgSd / medSig if medSig > 0.0 else 0.0
             ),
             "medianSigma": medSig,
             "ashPi1": float(pi1Out),

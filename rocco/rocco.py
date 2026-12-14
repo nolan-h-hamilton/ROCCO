@@ -404,24 +404,33 @@ def _logBudgetDiagnosticWarnings(
         )
 
     # check given sigma calibration against empirical background z-score spread
-    givenFixedScales = [
-        float(cd["bgNullScale"])
+    givenCalEntries = [
+        (float(cd["bgNullScale"]), str(cd.get("bgSharedVarMode", "fixed")))
         for cd in chromCache.values()
         if cd.get("scoringMethod") == "given"
-        and cd.get("bgSharedVarMode") == "fixed"
         and int(cd.get("bgScoreSampleCount", 0)) >= 32
         and math.isfinite(float(cd.get("bgNullScale", 1.0)))
         and float(cd.get("bgNullScale", 1.0)) > 0.0
     ]
-    if givenFixedScales:
-        medBgNullScale = float(np.median(givenFixedScales))
+    if givenCalEntries:
+        medBgNullScale = float(np.median([val for val, _ in givenCalEntries]))
+        anyFixedMode = any(mode == "fixed" for _, mode in givenCalEntries)
         if medBgNullScale > 1.35:
-            logger.warning(
-                "Given sigma appears underdispersed relative to background spread (median z null SD=%.2f); "
-                "consider `peakParams.scoreBgSharedVar: empirical` or explicit `peakParams.budget`/`selectionPenalty`.%s",
-                medBgNullScale,
-                hintSuffix,
-            )
+            if anyFixedMode:
+                logger.warning(
+                    "Given sigma appears underdispersed relative to background spread (median z null SD=%.2f); "
+                    "consider `peakParams.scoreBgSharedVar: empirical` or explicit `peakParams.budget`/`selectionPenalty`.%s",
+                    medBgNullScale,
+                    hintSuffix,
+                )
+            else:
+                logger.warning(
+                    "Given sigma remains underdispersed after empirical background variance estimation "
+                    "(median z null SD=%.2f), suggesting multiplicative or non-Gaussian miscalibration; "
+                    "consider explicit `peakParams.budget`/`selectionPenalty`.%s",
+                    medBgNullScale,
+                    hintSuffix,
+                )
         elif medBgNullScale < 0.65:
             logger.warning(
                 "Given sigma appears conservative relative to background spread (median z null SD=%.2f), "
@@ -579,7 +588,11 @@ def _solveChromWithMode(
         cScale = max(float(compWeights[0]), float(compWeights[2]))
         if cScale <= 0.0:
             cScale = 1.0
-        effGamma = float(gamma) * _COMPOSITE_DP_GAMMA_SCALE * cScale
+        rawScoreScale = chromData.get("compositeScoreScale", 1.0)
+        scoreScale = float(rawScoreScale) if rawScoreScale is not None else 1.0
+        if not math.isfinite(scoreScale) or scoreScale <= 0.0:
+            scoreScale = 1.0
+        effGamma = float(gamma) * _COMPOSITE_DP_GAMMA_SCALE * cScale * scoreScale
 
     sol, obj, meta = solve_chrom_exact(
         solveScores,
@@ -690,20 +703,36 @@ def _build_given_chrom_cache(
         intervalBP=intervalSizeBP,
         sampleCount=1,
     )
-    windowDetails = _resolveBaselineWindowDetails(
-        float(lengthScaleMeta["scaleBP"]),
-        peakCfg.scaleMultiplier,
-        stepBP=intervalSizeBP,
-    )
-    baselineWindowBP = int(windowDetails["windowBP"])
-    lengthScaleMeta = {
-        **lengthScaleMeta,
-        "baselineWindowBP": baselineWindowBP,
-        "rawBaselineWindowBP": int(windowDetails["rawWindowBP"]),
-        "tileFloorBP": int(windowDetails["tileFloorBP"]),
-        "hitTileFloor": bool(windowDetails["hitTileFloor"]),
-    }
-    _logLengthScaleSummary(lengthScaleMeta, baselineWindowBP, peakCfg)
+    if detrend:
+        windowDetails = _resolveBaselineWindowDetails(
+            float(lengthScaleMeta["scaleBP"]),
+            peakCfg.scaleMultiplier,
+            stepBP=intervalSizeBP,
+        )
+        baselineWindowBP = int(windowDetails["windowBP"])
+        lengthScaleMeta = {
+            **lengthScaleMeta,
+            "baselineWindowBP": baselineWindowBP,
+            "rawBaselineWindowBP": int(windowDetails["rawWindowBP"]),
+            "tileFloorBP": int(windowDetails["tileFloorBP"]),
+            "hitTileFloor": bool(windowDetails["hitTileFloor"]),
+        }
+        _logLengthScaleSummary(lengthScaleMeta, baselineWindowBP, peakCfg)
+    else:
+        baselineWindowBP = 0
+        lengthScaleMeta = {
+            **lengthScaleMeta,
+            "baselineWindowBP": 0,
+            "rawBaselineWindowBP": 0,
+            "tileFloorBP": 0,
+            "hitTileFloor": False,
+        }
+        logger.info(
+            "Length scale (provided, status=provided): scaleBP=%.1f, workingSpanBP=%.1f (%d bins) | signalDetrend=False",
+            float(lengthScaleMeta["scaleBP"]),
+            float(lengthScaleMeta["workingSpanBP"]),
+            int(lengthScaleMeta["workingSpanIntervals"]),
+        )
 
     bypassBudgetCalibration = (peakCfg.selectionPenalty is not None) or (
         str(peakCfg.budgetMode).lower() == "flat"
@@ -715,7 +744,7 @@ def _build_given_chrom_cache(
             scaleMultiplier=peakCfg.scaleMultiplier,
             stepBP=intervalSizeBP,
         )
-        if (config.outputParams.writeSensitivity and not bypassBudgetCalibration)
+        if (detrend and config.outputParams.writeSensitivity and not bypassBudgetCalibration)
         else None
     )
     blockPrior = {
@@ -757,6 +786,7 @@ def _build_given_chrom_cache(
                 chrom,
                 genomeCfg.chromSizes[chrom],
                 blacklistRanges=genomeCfg.blacklistRanges.get(chrom),
+                release=True,
             )
             if track is None:
                 logger.warning("Skipping chromosome %s: no valid signal/sigma bins found", chrom)
@@ -775,7 +805,7 @@ def _build_given_chrom_cache(
                 sigmaVec,
                 intervalBP=intervalBP,
                 validMask=mappableMask,
-                baselineWindowBP=baselineWindowBP,
+                baselineWindowBP=baselineWindowBP if detrend else None,
                 detrend=detrend,
                 bgSharedVar=bgSharedVarSpec,
                 scoreMode=peakCfg.scoreMode,
@@ -794,7 +824,7 @@ def _build_given_chrom_cache(
                     sigmaVec,
                     validMask=mappableMask,
                     intervalBP=intervalBP,
-                    baselineWindowBP=baselineWindowBP,
+                    baselineWindowBP=baselineWindowBP if detrend else None,
                     detrend=detrend,
                     bgSharedVar=bgSharedVarSpec,
                     detrendedMeanVec=scoreDetails["mean_unfloored"],
@@ -826,6 +856,7 @@ def _build_given_chrom_cache(
                 ),
                 "scoringMethod": "given",
                 "scoreMode": str(peakCfg.scoreMode),
+                "compositeScoreScale": float(scoreDetails["compositeScoreScale"]),
                 "scoreShotNoise": False,
                 "scoreCompositeWeights": tuple(peakCfg.scoreCompositeWeights),
                 "scoreCompositeThreshold": float(peakCfg.scoreCompositeThreshold),
@@ -2365,10 +2396,14 @@ def _write_sensitivity_tsv(
 
     chromKeys = list(chrom_cache.keys())
     firstEntry = chrom_cache[chromKeys[0]]
+    isUndetrendedGiven = (
+        firstEntry.get("scoringMethod") == "given"
+        and not bool(peakCfg.signalDetrend)
+    )
     sensitivityPlan = firstEntry.get("sensitivityPlan")
     probeBudgetsByWindow = firstEntry.get("probeBudgetsByWindow") or {}
     fallbackWindowBP = int(round(_FALLBACK_LENGTH_SCALE_BP * float(peakCfg.scaleMultiplier)))
-    if skipInvariantAxes:
+    if skipInvariantAxes or isUndetrendedGiven:
         chosenWindowBP = int(chrom_budgets[chromKeys[0]].get("baselineWindowBP", fallbackWindowBP))
     else:
         if sensitivityPlan is None:
@@ -2614,10 +2649,6 @@ def _write_sensitivity_tsv(
         for chrom in chromKeys:
             perChromRowsByChrom[chrom].append(chromRows[chrom])
 
-    isUndetrendedGiven = (
-        firstEntry.get("scoringMethod") == "given"
-        and not bool(peakCfg.signalDetrend)
-    )
     if not skipInvariantAxes and not isUndetrendedGiven:
         assert sensitivityPlan is not None
         # axis 1: baselineWindowBP ladder deduplicated with chosen window
