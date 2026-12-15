@@ -3384,6 +3384,38 @@ def test_prob_broad_parent_probit_penalty_and_gap_cutoff():
 
 
 @pytest.mark.correctness
+def test_input_file_globs(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    dataDir = tmp_path / "data"
+    dataDir.mkdir()
+    for idx in (2, 0, 1):
+        (dataDir / f"rep{idx}.bam").touch()
+        (tmp_path / f"ctrl{idx}.bam").touch()
+    (dataDir / "rep[2].bam").touch()
+    configPath = dataDir / "run.yaml"
+    configPath.write_text(
+        "genomeParams: {name: hg38}\n"
+        'inputParams: {bamFiles: ["rep[2].bam", "rep[01].bam"]}\n',
+        encoding="utf-8",
+    )
+    inputs = resolveConfig(
+        configPath, overrides=['inputParams.bamFilesControl=["ctrl2.bam", "ctrl[01].bam"]']
+    ).inputParams
+    assert [s.name for s in inputs.samples] == ["rep[2]", "rep0", "rep1"]
+    assert [s.name for s in inputs.controlSamples] == ["ctrl2", "ctrl0", "ctrl1"]
+
+    config = {
+        "genomeParams": {"name": "hg38"},
+        "inputParams": {"samples": [{"name": "A", "path": "rep[0].bam"}, "rep1.bam", "rep2.bam"]},
+    }
+    samples = resolveConfig(config, baseDir=dataDir).inputParams.samples
+    assert samples[0].name == "A" and samples[0].path == str(dataDir / "rep0.bam")
+    config["inputParams"]["samples"][0]["path"] = "rep?.bam"
+    with pytest.raises(ValueError, match="expanded to 3 paths"):
+        resolveConfig(config, baseDir=dataDir)
+
+
+@pytest.mark.correctness
 def test_experiment_name_output_filenames_and_precedence(tmp_path, monkeypatch):
     cfgDir = tmp_path / "cfg"
     cwdDir = tmp_path / "cwd"
@@ -4568,7 +4600,6 @@ def test_sc_multi_fit_fragments_screening_and_zero_rescan(tmp_path, monkeypatch)
     matCenters = [35_000, 65_000, 110_000]
     plaCenters = [95_000, 125_000, 145_000]
 
-    fragPaths: list[Path] = []
     metaRows = ["barcode\tdonor_lot\tct2"]
     for idx in range(4):
         donor = f"donor{idx}"
@@ -4618,9 +4649,7 @@ def test_sc_multi_fit_fragments_screening_and_zero_rescan(tmp_path, monkeypatch)
             for bgPos in range(1000, chromLen - 1000, 500):
                 records.append(("chr1", bgPos, bgPos + 150, bcRare, 1))
 
-        fragPath = tmp_path / f"{donor}.bed.gz"
-        _write_fragments_file(fragPath, records)
-        fragPaths.append(fragPath)
+        _write_fragments_file(tmp_path / f"{donor}.bed.gz", records)
 
     metaTsv = tmp_path / "bmmc_meta.tsv"
     metaTsv.write_text("\n".join(metaRows) + "\n", encoding="utf-8")
@@ -4644,11 +4673,7 @@ def test_sc_multi_fit_fragments_screening_and_zero_rescan(tmp_path, monkeypatch)
                 "useBlacklist": False,
                 "excludeForNorm": [],
             },
-            "inputParams": {
-                "samples": [
-                    {"name": f"donor{i}", "path": str(fragPaths[i])} for i in range(4)
-                ]
-            },
+            "inputParams": {"files": [str(tmp_path / "donor*.bed.gz")]},
             "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC", "threads": 1},
             "scParams": {
                 "cellMetadata": {

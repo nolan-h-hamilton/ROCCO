@@ -11,6 +11,7 @@
     - [Diagnostics](#diagnostics)
     - [Examples](#examples)
       - [Bulk ATAC-seq (`hg38`)](#bulk-atac-seq-hg38)
+      - [Single-cell epigenomic assays](#single-cell-epigenomic-assays)
   - [Paper/Citation](#papercitation)
   - [Installation](#installation)
     - [PyPI (`pip`)](#pypi-pip)
@@ -158,6 +159,14 @@ Run ROCCO
 ```shell
 rocco --config demoAtac.yaml
 ```
+
+#### Single-cell epigenomic assays
+
+ROCCO can be applied to single-cell epigenomics
+assays like scATAC-seq and scCUT&Tag.
+
+See [singleCell.md](singleCell.md) for an example
+using [CoCUT&Tag](https://doi.org/10.64898/2026.04.27.721191) in B cells with paired H3K27me3 (repressive) and H3K4me3 (active/TSS) marks.
 
 ## Paper/Citation
 

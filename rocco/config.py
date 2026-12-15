@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields
+import glob # for yaml configs
 import logging
 import os
 from pathlib import Path
@@ -845,6 +846,13 @@ def _checkGivenTrackPath(rawPath: Any, name: str, baseDir: Path) -> str:
     return str(resolved)
 
 
+def _expandWildCards(path: str, baseDir: Path) -> list[str]:
+    path = _resolveRelativePath(path, baseDir)
+    if ("*" in path or "?" in path or "[" in path) and not os.path.isfile(path):
+        return sorted(glob.glob(path)) or [path]
+    return [path]
+
+
 def _parseSamples(
     configMap: Mapping[str, Any],
     baseDir: Path,
@@ -943,12 +951,14 @@ def _parseSamples(
         for idx, item in enumerate(rawFiles):
             if not isinstance(item, str) or not item.strip():
                 raise ValueError(f"`{keyName}[{idx}]` must be a non-empty path string")
-            rawEntries.append((item, "treatment", f"{keyName}[{idx}]"))
+            for path in _expandWildCards(item, baseDir):
+                rawEntries.append((path, "treatment", f"{keyName}[{idx}]"))
         if hasBamFilesControl and rawControlFiles is not None:
             for idx, item in enumerate(rawControlFiles):
-                rawEntries.append(
-                    (item, "control", f"inputParams.bamFilesControl[{idx}]")
-                )
+                for path in _expandWildCards(item, baseDir):
+                    rawEntries.append(
+                        (path, "control", f"inputParams.bamFilesControl[{idx}]")
+                    )
 
     treatmentSamples: list[SampleConfig] = []
     rawControlSamples: list[SampleConfig] = []
@@ -958,8 +968,8 @@ def _parseSamples(
     for entry, defaultRole, entryLabel in rawEntries:
         isAnonPathControl = False
         if isinstance(entry, str):
-            pathStr = _resolveRelativePath(checkStr(entry, entryLabel), baseDir)
-            entryMap: Mapping[str, Any] = {"path": pathStr, "role": defaultRole}
+            pathStr = checkStr(entry, entryLabel)
+            entryMap: Mapping[str, Any] = {}
             isAnonPathControl = defaultRole == "control"
         elif isinstance(entry, Mapping):
             unknown = set(entry) - _SAMPLE_DICT_KEYS
@@ -967,15 +977,20 @@ def _parseSamples(
                 raise ValueError(
                     f"Unknown keys in `{entryLabel}`: {sorted(unknown)}"
                 )
-            rawPath = checkStr(entry.get("path"), f"{entryLabel}.path")
-            if rawPath is None:
-                raise ValueError(f"`{entryLabel}.path` is required")
+            pathStr = checkStr(entry.get("path"), f"{entryLabel}.path")
             entryMap = entry
-            pathStr = _resolveRelativePath(rawPath, baseDir)
         else:
             raise ValueError(
                 f"`{entryLabel}` must be a path string or sample mapping"
             )
+
+        if hasSamples:
+            paths = _expandWildCards(pathStr, baseDir)
+            if len(paths) != 1:
+                raise ValueError(
+                    f"`{entryLabel}` expanded to {len(paths)} paths. Use one entry per source."
+                )
+            pathStr = paths[0]
 
         roleRaw = checkChoice(
             entryMap.get("role", defaultRole),
