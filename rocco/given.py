@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-import gzip
 import logging
 import math
 from pathlib import Path
 from typing import Any
 
+import ccounts
 import numpy as np
 from scipy import special
 
@@ -91,208 +91,38 @@ def detectGivenTrackFormat(path: str | Path) -> str:
     )
 
 
-def _isGzipFile(path: Path) -> bool:
-    if path.suffix.lower() in {".gz", ".bgz"}:
-        return True
-    with path.open("rb") as handle:
-        return handle.read(2) == b"\x1f\x8b"
-
-
-def _findTabixIndex(path: Path) -> Path | None:
-    for suffix in (".tbi", ".csi"):
-        cand = Path(str(path) + suffix)
-        if cand.is_file():
-            return cand
-    return None
-
-
-def _parseBedGraphLine(
-    line: str,
-    lineNum: int,
-    fileLabel: str,
-    *,
-    knownChroms: Mapping[str, int] | None = None,
-) -> tuple[str, int, int, float] | None:
-    stripped = line.strip()
-    if not stripped or stripped.startswith("#"):
-        return None
-    parts = stripped.split()
-    if parts[0] in {"track", "browser"} and (
-        knownChroms is None or parts[0] not in knownChroms
-    ):
-        return None
-    if len(parts) < 4:
-        raise ValueError(
-            f"bedGraph row {lineNum} in {fileLabel} has fewer than 4 columns"
-        )
-    try:
-        start = int(parts[1])
-        end = int(parts[2])
-        val = float(parts[3])
-    except ValueError as exc:
-        raise ValueError(
-            f"bedGraph row {lineNum} in {fileLabel} has invalid interval or numeric value"
-        ) from exc
-    return str(parts[0]), start, end, val
-
-
-def _addBedGraphInterval(
-    sumVec: np.ndarray,
-    covVec: np.ndarray,
-    invalidVec: np.ndarray,
-    startRaw: int,
-    endRaw: int,
-    val: float,
-    chromLen: int,
-    binSizeBP: int,
-    *,
-    isSigma: bool,
-    fileLabel: str,
-    lineNum: int,
-) -> None:
-    start = max(0, startRaw)
-    end = min(chromLen, endRaw)
-    if end <= start:
-        return
-    if isSigma and math.isfinite(val) and val < 0.0:
-        raise ValueError(
-            f"Negative sigma value ({val:g}) at row {lineNum} in {fileLabel}"
-        )
-    kLow = start // binSizeBP
-    kHigh = (end - 1) // binSizeBP
-    if not math.isfinite(val):
-        invalidVec[kLow : kHigh + 1] = True
-        return
-    term = val * val if isSigma else val
-    if kLow == kHigh:
-        ov = float(end - start)
-        sumVec[kLow] += ov * term
-        covVec[kLow] += ov
-        return
-    firstOv = float((kLow + 1) * binSizeBP - start)
-    lastOv = float(end - kHigh * binSizeBP)
-    sumVec[kLow] += firstOv * term
-    covVec[kLow] += firstOv
-    sumVec[kHigh] += lastOv * term
-    covVec[kHigh] += lastOv
-    if kHigh > kLow + 1:
-        stepF = float(binSizeBP)
-        sumVec[kLow + 1 : kHigh] += stepF * term
-        covVec[kLow + 1 : kHigh] += stepF
-
-
-def _finalizeBinnedTrack(
-    sumVec: np.ndarray,
-    covVec: np.ndarray,
-    invalidVec: np.ndarray,
-    *,
-    isSigma: bool,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    coveredVec = (covVec > 0.0) & (~invalidVec)
-    outVec = np.zeros(sumVec.size, dtype=np.float64)
-    if np.any(coveredVec):
-        meanVec = sumVec[coveredVec] / covVec[coveredVec]
-        if isSigma:
-            outVec[coveredVec] = np.sqrt(np.maximum(meanVec, 0.0))
-        else:
-            outVec[coveredVec] = meanVec
-    return outVec, coveredVec, invalidVec
-
-
-def _loadBedGraphChromsStreaming(
+def _readBedGraph(
     path: Path,
     chromSizes: Mapping[str, int],
-    requestedChroms: Sequence[str],
     binSizeBP: int,
     *,
     isSigma: bool,
-) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    reqSet = set(requestedChroms)
-    buffers: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, int]] = {}
-    opener = gzip.open if _isGzipFile(path) else open
-    fileLabel = str(path)
-    with opener(path, "rt", encoding="utf-8") as handle:
-        for lineNum, line in enumerate(handle, start=1):
-            parsed = _parseBedGraphLine(
-                line, lineNum, fileLabel, knownChroms=chromSizes
-            )
-            if parsed is None:
-                continue
-            chrom, startRaw, endRaw, val = parsed
-            if chrom not in reqSet:
-                continue
-            buf = buffers.get(chrom)
-            if buf is None:
-                chromLen = int(chromSizes[chrom])
-                nBins = (chromLen + binSizeBP - 1) // binSizeBP
-                if nBins <= 0:
-                    continue
-                buf = (
-                    np.zeros(nBins, dtype=np.float64),
-                    np.zeros(nBins, dtype=np.float64),
-                    np.zeros(nBins, dtype=bool),
-                    chromLen,
-                )
-                buffers[chrom] = buf
-            _addBedGraphInterval(
-                buf[0],
-                buf[1],
-                buf[2],
-                startRaw,
-                endRaw,
-                val,
-                buf[3],
-                binSizeBP,
-                isSigma=isSigma,
-                fileLabel=fileLabel,
-                lineNum=lineNum,
-            )
-    return {
-        chrom: _finalizeBinnedTrack(sumVec, covVec, invVec, isSigma=isSigma)
-        for chrom, (sumVec, covVec, invVec, _) in buffers.items()
-    }
-
-
-def _readBedGraphChromTabix(
-    tabixHandle: Any,
-    chrom: str,
-    chromLen: int,
-    binSizeBP: int,
-    *,
-    isSigma: bool,
-    fileLabel: str,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    if chrom not in tabixHandle.contigs:
-        return None
-    nBins = (chromLen + binSizeBP - 1) // binSizeBP
-    if nBins <= 0:
-        return None
-    sumVec = np.zeros(nBins, dtype=np.float64)
-    covVec = np.zeros(nBins, dtype=np.float64)
-    invVec = np.zeros(nBins, dtype=bool)
-    sawAny = False
-    for lineNum, line in enumerate(tabixHandle.fetch(chrom, 0, chromLen), start=1):
-        parsed = _parseBedGraphLine(line, lineNum, fileLabel)
-        if parsed is None:
-            continue
-        _, startRaw, endRaw, val = parsed
-        sawAny = True
-        _addBedGraphInterval(
-            sumVec,
-            covVec,
-            invVec,
-            startRaw,
-            endRaw,
-            val,
-            chromLen,
-            binSizeBP,
-            isSigma=isSigma,
-            fileLabel=fileLabel,
-            lineNum=lineNum,
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    try:
+        moments = ccounts.readBedGraphMoments(
+            path,
+            ccounts.GridSpec(chromSizes, binSizeBP),
+            requireNonnegative=isSigma,
+            strict=False,
         )
-    if not sawAny:
-        return None
-    return _finalizeBinnedTrack(sumVec, covVec, invVec, isSigma=isSigma)
+    except ccounts.NegativeBedGraphError as exc:
+        raise ValueError(
+            f"Negative sigma value ({exc.value:g}) at row {exc.row} in {path}"
+        ) from exc
+
+    tracks = {}
+    for chrom, track in moments.items():
+        covered = (track.coveredBP > 0) & ~track.invalidMask
+        if not np.any(covered):
+            continue
+        # Signal is the mean over covered bases, sigma is the root mean square.
+        values = track.weightedSumSquares if isSigma else track.weightedSum
+        np.divide(values, track.coveredBP, out=values, where=covered)
+        values[track.invalidMask] = 0.0
+        if isSigma:
+            np.sqrt(values, out=values)
+        tracks[chrom] = values, covered
+    return tracks
 
 
 def _readBigWigChrom(
@@ -303,7 +133,7 @@ def _readBigWigChrom(
     *,
     isSigma: bool,
     fileLabel: str,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+) -> tuple[np.ndarray, np.ndarray] | None:
     bwChroms = bwHandle.chroms()
     if chrom not in bwChroms:
         return None
@@ -323,7 +153,6 @@ def _readBigWigChrom(
 
     outVec = np.zeros(nBins, dtype=np.float64)
     coveredVec = np.zeros(nBins, dtype=bool)
-    invalidVec = np.zeros(nBins, dtype=bool)
     chunkBP = max(binSizeBP, (_BIGWIG_CHUNK_BP // binSizeBP) * binSizeBP)
 
     for chunkStart in range(0, effLen, chunkBP):
@@ -349,7 +178,6 @@ def _readBigWigChrom(
                 )
             cntVec = np.sum(finMat, axis=1)
             validBinVec = (cntVec > 0) & (~infMaskVec)
-            invalidVec[dstBin0 : dstBin0 + nFullBins] = infMaskVec
             coveredVec[dstBin0 : dstBin0 + nFullBins] = validBinVec
             if np.any(validBinVec):
                 if isSigma:
@@ -371,9 +199,7 @@ def _readBigWigChrom(
                 raise ValueError(
                     f"Negative sigma value encountered on {chrom} in {fileLabel}"
                 )
-            if np.any(np.isinf(tailVec)):
-                invalidVec[dstTailBin] = True
-            elif np.any(finTailVec):
+            if not np.any(np.isinf(tailVec)) and np.any(finTailVec):
                 coveredVec[dstTailBin] = True
                 vals = tailVec[finTailVec]
                 if isSigma:
@@ -385,7 +211,7 @@ def _readBigWigChrom(
 
     if not np.any(coveredVec):
         return None
-    return outVec, coveredVec, invalidVec
+    return outVec, coveredVec
 
 
 class GivenTrackReader:
@@ -409,8 +235,8 @@ class GivenTrackReader:
         self.binSizeBP = checkInt(binSizeBP, "binSizeBP", minVal=1)
         self._signalHandle: Any = None
         self._sigmaHandle: Any = None
-        self._signalCache: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None
-        self._sigmaCache: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None
+        self._signalCache: dict[str, tuple[np.ndarray, np.ndarray]] | None = {}
+        self._sigmaCache: dict[str, tuple[np.ndarray, np.ndarray]] | None = {}
 
     def _openSingleSource(
         self,
@@ -418,7 +244,7 @@ class GivenTrackReader:
         fmt: str,
         *,
         isSigma: bool,
-    ) -> tuple[Any, dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] | None]:
+    ) -> tuple[Any, dict[str, tuple[np.ndarray, np.ndarray]] | None]:
         if fmt == "BIGWIG":
             try:
                 import pyBigWig
@@ -428,22 +254,11 @@ class GivenTrackReader:
                 ) from exc
             return pyBigWig.open(str(path)), None
 
-        if _findTabixIndex(path) is not None:
-            try:
-                import pysam
-            except ImportError:
-                pysam = None
-            if pysam is not None:
-                return pysam.TabixFile(str(path)), None
-
-        cache = _loadBedGraphChromsStreaming(
-            path,
-            self.chromSizes,
-            self.chromosomes,
-            self.binSizeBP,
-            isSigma=isSigma,
-        )
-        return None, cache
+        # Query indexed tracks by chromosome and read each unindexed stream once.
+        if ccounts.bedGraphIndex(path) is not None:
+            return None, None
+        sizes = {chrom: self.chromSizes[chrom] for chrom in self.chromosomes}
+        return None, _readBedGraph(path, sizes, self.binSizeBP, isSigma=isSigma)
 
     def __enter__(self) -> GivenTrackReader:
         try:
@@ -468,8 +283,8 @@ class GivenTrackReader:
                     pass
         self._signalHandle = None
         self._sigmaHandle = None
-        self._signalCache = None
-        self._sigmaCache = None
+        self._signalCache = {}
+        self._sigmaCache = {}
 
     def __exit__(self, excType: Any, excVal: Any, excTb: Any) -> None:
         self.close()
@@ -481,7 +296,7 @@ class GivenTrackReader:
         *,
         isSigma: bool,
         release: bool = False,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    ) -> tuple[np.ndarray, np.ndarray] | None:
         fmt = self.sigmaFormat if isSigma else self.signalFormat
         path = self.sigmaPath if isSigma else self.signalPath
         handle = self._sigmaHandle if isSigma else self._signalHandle
@@ -495,18 +310,11 @@ class GivenTrackReader:
                 isSigma=isSigma,
                 fileLabel=str(path),
             )
-        if handle is not None:
-            return _readBedGraphChromTabix(
-                handle,
-                chrom,
-                chromLen,
-                self.binSizeBP,
-                isSigma=isSigma,
-                fileLabel=str(path),
-            )
-        if cache is not None:
-            return cache.pop(chrom, None) if release else cache.get(chrom)
-        return None
+        if cache is None:
+            return _readBedGraph(
+                path, {chrom: chromLen}, self.binSizeBP, isSigma=isSigma
+            ).get(chrom)
+        return cache.pop(chrom, None) if release else cache.get(chrom)
 
     def readChromosome(
         self,
@@ -527,16 +335,14 @@ class GivenTrackReader:
         if sigRes is None or sdRes is None:
             return None
 
-        sigVec, sigCovVec, sigInvVec = sigRes
-        sdVec, sdCovVec, sdInvVec = sdRes
+        sigVec, sigCovVec = sigRes
+        sdVec, sdCovVec = sdRes
         nBinsFull = int(sdVec.size)
         if nBinsFull == 0 or sigVec.size != nBinsFull:
             return None
 
         # require covered finite signal and covered positive finite sigma uniformly across formats
-        validDataVec = (
-            sigCovVec & (~sigInvVec) & sdCovVec & (~sdInvVec) & (sdVec > 0.0)
-        )
+        validDataVec = sigCovVec & sdCovVec & (sdVec > 0.0)
         if not np.any(validDataVec):
             return None
 

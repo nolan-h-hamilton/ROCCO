@@ -1017,9 +1017,8 @@ def readChromosomeTrack(
 
     chromLen = int(chromSizes[chrom])
     binSizeBP = int(reader.grid.binSizeBP)
-    hasCachedFn = getattr(reader, "hasCachedChromRange", None)
-    allRangesCached = hasCachedFn is None or all(
-        hasCachedFn(sampleID, chrom) for sampleID in activeIDs
+    allRangesCached = all(
+        reader.hasCachedChromRange(sampleID, chrom) for sampleID in activeIDs
     )
 
     if allRangesCached:

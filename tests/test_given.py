@@ -248,8 +248,31 @@ def test_given_track_reader_consistency_across_formats_and_rebinning(tmp_path):
     for other in outputs[1:]:
         assert np.array_equal(other["intervals"], ref["intervals"])
         assert np.array_equal(other["mappableMask"], ref["mappableMask"])
-        assert np.allclose(other["signalVec"], ref["signalVec"], atol=1e-5)
-        assert np.allclose(other["sigmaVec"], ref["sigmaVec"], atol=1e-5)
+        np.testing.assert_array_equal(other["signalVec"], ref["signalVec"])
+        np.testing.assert_array_equal(other["sigmaVec"], ref["sigmaVec"])
+
+
+@pytest.mark.correctness
+def testGivenBedGraphPartialCoverage(tmp_path):
+    signal = tmp_path / "signal.bg"
+    signal.write_text(
+        "chr1 -3 1 -0.1\nchr1 1 10 0.2\n"
+        "chr1 100 120 1\nchr1 120 121 nan\n"
+        "chr1 200 300 2\nchr1 240 255 9\n"
+    )
+    sigma = tmp_path / "sigma.bg"
+    sigma.write_text("chr1\t0\t1\t0.1\nchr1\t1\t10\t0.2\nchr1\t100\t300\t1\n")
+    indexed = pysam.tabix_index(str(sigma), preset="bed", csi=True)
+    with GivenTrackReader(
+        signal, indexed, chromosomes=["chr1"], chromSizes={"chr1": 255}, binSizeBP=100
+    ) as reader:
+        track = reader.readChromosome("chr1", 255)
+
+    mean = (-0.1 + 9 * 0.2) / 10
+    rms = np.sqrt((0.1 * 0.1 + 9 * (0.2 * 0.2)) / 10)
+    np.testing.assert_array_equal(track["validDataMask"], [True, False, True])
+    np.testing.assert_array_equal(track["signalVec"], [mean, 0.0, (55 * 2 + 15 * 9) / 70])
+    np.testing.assert_array_equal(track["sigmaVec"], [rms, 1.0, 1.0])
 
 
 @pytest.mark.correctness
@@ -258,8 +281,10 @@ def test_given_track_reader_rejects_negative_sigma_and_bad_format(tmp_path):
         detectGivenTrackFormat("signal.bam")
 
     sig_bg = _write_bedgraph(tmp_path / "sig.bedGraph", [("chr1", 0, 100, 1.0)])
-    bad_sd_bg = _write_bedgraph(tmp_path / "sd.bedGraph", [("chr1", 0, 100, -0.5)])
-    with pytest.raises(ValueError, match="Negative sigma"):
+    bad_sd_bg = _write_bedgraph(
+        tmp_path / "sd.bedGraph", [("chr1", 0, 100, -0.5)], header="# sigma"
+    )
+    with pytest.raises(ValueError, match=r"Negative sigma value \(-0\.5\) at row 2"):
         with GivenTrackReader(
             sig_bg,
             bad_sd_bg,

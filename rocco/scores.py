@@ -456,7 +456,7 @@ def score_peaks_from_gls(
     consensus log2 ``effectMean`` as ``signalValue``, places summits at
     ``argmax(scores)``, and writes a 10-column narrowPeak file.
 
-    See ref: Shumway and Stoffer, 2017: Eq. A.45 (Variance of the sample mean)
+    See ref: Shumway and Stoffer (2017), Eq. (1.35), p. 27, and Eq. (A.39), p. 481 (variance of the sample mean)
     """
     totalTestsVal = (
         None

@@ -79,7 +79,7 @@ cdef double _MIN_REPLICATE_SCALE = 1.0 / _MAX_REPLICATE_SCALE
 cdef inline double _betalnHalfC(double a) noexcept nogil:
     """Compute log B(a, 1/2).
 
-    See ref: Abramowitz and Stegun, 1964: Eq. 6.1.47 (Asymptotic expansion of gamma ratio)
+    See ref: Abramowitz and Stegun (1964), Eqs. 6.1.40 and 6.2.2, pp. 257–258 (log-gamma expansion and beta identity)
     """
     cdef double invA, invA2
     # use Stirling series for large a to avoid cancellation
@@ -244,7 +244,7 @@ cdef inline double _studentTAbsLogSfC(double t, double nuEff) noexcept nogil:
 cdef inline double _studentTProbitC(double zVal, double nuEff) noexcept nogil:
     """Map a Student's t statistic to a normal z-score.
 
-    See ref: Abramowitz and Stegun, 1964: Eq. 26.7.5 (Asymptotic expansion of Student's t quantiles)
+    See ref: Abramowitz and Stegun (1964), Eq. 26.7.5, p. 949 (second-order series reversion from t to z)
     """
     cdef double sign, t, t2, u, invNu, logSf
     if not isfinite(zVal):
@@ -273,7 +273,7 @@ cdef inline double _studentTProbitC(double zVal, double nuEff) noexcept nogil:
 cdef inline double _studentTCdfC(double zVal, double nuEff) noexcept nogil:
     """Compute the CDF of Student's t distribution.
 
-    See ref: Abramowitz and Stegun, 1964: Eq. 26.7.5 (Asymptotic expansion of Student's t quantiles)
+    See ref: Abramowitz and Stegun (1964), Eq. 26.7.5, p. 949 (second-order series reversion from t to z)
     """
     cdef double sign, t, t2, u, invNu, zEq, logSf, pVal
     if not isfinite(zVal):
@@ -497,6 +497,7 @@ cdef void _quasiRemlScalesStratifiedC(
     """Estimate relative replicate scales via stratified quasi-REML.
 
     See ref: McCullagh and Nelder, 1989: Section 10.5.2 (Adjustment for degrees of freedom)
+    See ref: Ritchie et al. (2006), Eq. (5) (arrayWeights variance model), doi:10.1186/1471-2105-7-261
     """
     cdef int mAct = <int>activeIdxVec.shape[0]
     cdef Py_ssize_t nSub = subIdxVec.shape[0]
@@ -1386,7 +1387,7 @@ cdef void _fusedGlsScorePassC(
 ) noexcept nogil:
     """Compute GLS means and standard errors at each locus.
 
-    See ref: Dunn and Smyth, 2018: Chapter 2.5
+    See ref: Dunn and Smyth (2018), Sections 2.5.2 and 2.5.4, Eqs. (2.19) and (2.20), pp. 44 and 47
     """
     cdef int mAct = <int>activeIdxVec.shape[0]
     cdef Py_ssize_t n = zMat.shape[1]
