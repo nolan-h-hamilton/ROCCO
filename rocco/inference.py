@@ -50,6 +50,7 @@ from .constants import (
     _MAD_TO_SD,
     _NORM_PPF_75,
     _NORM_PPF_875,
+    _NULL_MODE_QUANTILE,
     _SENSITIVITY_WINDOW_LADDER_BP,
     _VALID_SCORE_MODES,
 )
@@ -599,13 +600,11 @@ def estimateGaussianEmpiricalNull(
     maxFitLoci: int | None = 500_000,
     medSe: float = 0.0,
 ) -> tuple[float, float, dict[str, Any]]:
-    """Estimate lower-mode Gaussian empirical null location, scale, and null fraction.
+    """Estimate empirical null mean, scale, and pi0
 
-    Used by GLS shared background variance estimation and Dawid-Skene calibration:
-    1. Locate the lower-bulk half-sample mode and refine via 20 Tukey biweight steps.
-    2. Detect discrete floor-atom tracks whose mode collapsed onto ``Q05`` and
-       bound sparse background spread while rejecting detached peak modes.
-    3. On continuous tracks, take the maximum of median and Q75 lower-tail scales.
+    Used by both GLS background variance estimation and Dawid-Skene budgets
+    * Estimate the null mean as the mode of the lower ``_NULL_MODE_QUANTILE`` proportion
+    * Estimate the null SD as <...>
     """
     scoreVec = check1dArray(scoreTrack, "scoreTrack", dtype=np.float64, allowEmpty=False)
     medSeVal = checkFloat(medSe, "medSe", minVal=0.0)
@@ -640,7 +639,7 @@ def estimateGaussianEmpiricalNull(
 
     # lower-mode initialization prevents peak tails from pulling the biweight center upward
     bulkCutoff = float(
-        np.quantile(fitVec, 0.60, method="interpolated_inverted_cdf")
+        np.quantile(fitVec, _NULL_MODE_QUANTILE, method="interpolated_inverted_cdf")
     )
     lowerBulkVec = np.sort(fitVec[fitVec <= bulkCutoff])
     nullCenter = (

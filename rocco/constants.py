@@ -72,6 +72,7 @@ _SHARED_BG_DOMINANCE_ICC: float = 0.5
 _FALLBACK_LENGTH_SCALE_BP: float = 3000.0
 _FALLBACK_WORKING_SPAN_BP: float = 5000.0
 _LONG_ZERO_WINDOW_BP: int = 50_000
+_NULL_MODE_QUANTILE: float = 0.60
 _NORM_PPF_75: float = float(stats.norm.ppf(0.75))
 _NORM_PPF_875: float = float(stats.norm.ppf(0.875))
 _MAD_TO_SD: float = float(1.0 / _NORM_PPF_75)
