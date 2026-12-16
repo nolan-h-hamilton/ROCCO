@@ -151,7 +151,6 @@ static double blockPotRunBound(
         excSum += (double)(runsVec[i] - u);
     }
 
-    /* find exact empirical bound when excess bins lie within eps */
     if ((double)excBins <= epsBins) {
         cumBins = 0;
         for (i = nRuns - 1; i >= 0; i--) {
@@ -178,11 +177,12 @@ static double blockPotRunBound(
     r0 = (double)nExc / ((double)blockBins * denom);
     qOver = qEff / (1.0 - qEff);
 
-    /* solve smallest L >= u + 1 with expected tail bin fraction <= eps */
+    /* find the smallest L with an expected bin fraction (runs >= L) <= eps */
     lowL = u + 1;
     highL = nV + 1;
     while (lowL < highL) {
         midL = lowL + ((highL - lowL) >> 1);
+        // expected bin fraction of bins w/ runs >= midL
         tailVal = r0 * pow(qEff, (double)(midL - (u + 1))) * ((double)midL + qOver);
         if (tailVal <= DL_EPS_TAIL) {
             highL = midL;

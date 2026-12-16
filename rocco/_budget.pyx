@@ -83,11 +83,6 @@ cdef void _uniformFilter1dNearestC(
     cdef double invWindowSize = 1.0 / <double>smoothBins
     cdef double windowSum
 
-    if smoothBins <= 1 or n <= 0:
-        for idx in range(n):
-            dstPtr[idx] = srcPtr[idx]
-        return
-
     # sum directly on small windows to avoid cancellation
     nonEdgeEndIdx = n - rightRadius
     if nonEdgeEndIdx < leftRadius:
@@ -219,8 +214,6 @@ cdef void _windowBPToTileBracketC(
         highOut[0] = 1
         alphaOut[0] = 0.0
         return
-    if tileBP < 1.0:
-        tileBP = 1.0
     maxOddTiles = <int>(numTiles if (numTiles & 1) == 1 else numTiles - 1)
     targetTiles = <double>windowBP / tileBP
     if targetTiles <= 1.0:
@@ -331,10 +324,7 @@ cdef void _fillFloorDeficitC(
     Py_ssize_t evalEnd,
     double effBaselineFloor,
     double *outDeficitPtr) noexcept nogil:
-    r"""Pack per-locus baseline floor deficits max(0, floor - b_u) over valid loci
 
-    This avoids redetrending and resmoothing the full row.
-    """
     cdef Py_ssize_t validIdx = 0
     cdef Py_ssize_t locusIdx
     cdef double baseVal
@@ -406,7 +396,7 @@ cdef int _tileMedianCenterRowC(
         tileMaskPtr if tileMaskPtr != NULL else validMaskPtr
     )
 
-    # pass 1: compute tile medians on valid bins
+    # pass 1: compute tile medians
     for tileIdx in range(numTiles):
         tileStartIdx = tileIdx * tileBins
         tileEndIdx = tileStartIdx + tileBins
@@ -485,7 +475,7 @@ cdef int _tileMedianCenterRowC(
         movMedWork,
     )
 
-    # pass 3: subtract baseline at valid loci into rowPtr(0:numEvalValid-1)
+    # pass 3: subtract baseline --> rowPtr(0:numEvalValid-1)
     invTileBins = 1.0 / <double>tileBins
     validIdx = 0
     for locusIdx in range(interiorStart, interiorEnd):
@@ -779,8 +769,7 @@ def summarizeDawidSkeneNullC(
     ) = _prepareBudgetInputs(trackMat, validMaskVec, activeIdxVec, stepBP, scaleBP)
     checkPosIntC(baselineWindowBP, "baselineWindowBP")
     checkFiniteF64C(logDivisorOverride, "logDivisorOverride")
-    if logDivisorOverride != 0.0 and logDivisorOverride < 1.0:
-        raise ValueError("`logDivisorOverride` must be 0.0 (auto) or >= 1.0")
+
     if applyBaselineFloor != 0:
         if applyLog2p1 != 0:
             checkNonNegFiniteF64C(baselineFloor, "baselineFloor")
@@ -791,8 +780,6 @@ def summarizeDawidSkeneNullC(
     if probeMaxSubsample < 1024:
         probeMaxSubsample = 1024
     checkNonNegIntC(nBlocks, "nBlocks")
-    if nBlocks == 1:
-        raise ValueError("`nBlocks` must be 0 or >= 2")
     cdef int numBlocks = nBlocks
 
     probeWinList = []
@@ -986,7 +973,7 @@ def summarizeDawidSkeneNullC(
     cdef double effBaselineFloor = 0.0
     if applyBaselineFloor != 0:
         if applyLog2p1 != 0:
-            effBaselineFloor = log2((baselineFloor if baselineFloor > 0.0 else 0.0) * invLogDivisor + 1.0)
+            effBaselineFloor = log2(baselineFloor * invLogDivisor + 1.0)
         else:
             effBaselineFloor = baselineFloor
 
@@ -1085,7 +1072,7 @@ def summarizeDawidSkeneNullC(
         probeDeltaTilesView = probeDeltaTilesVec
         probeRowTmpView = probeRowTmpVec
 
-        # map sampled valid indices for probe windows
+        # map sampled indices for probe windows
         with nogil:
             validIdx = 0
             nextProbeValidIdx = 0
@@ -1175,7 +1162,6 @@ def summarizeDawidSkeneNullC(
 
     deadLocusDilU8Vec = None
     try:
-        # pass 0: collect or detect dead-locus mask over valid loci
         if deadLocusInU8Vec is not None:
             deadLocusEvalValidU8Vec = np.zeros(numEvalValid, dtype=np.uint8)
             deadLocusEvalValidView = deadLocusEvalValidU8Vec
@@ -1316,7 +1302,7 @@ def summarizeDawidSkeneNullC(
                     for validIdx in range(numEvalValid):
                         rowView[validIdx] = scratchView[validIdx]
 
-                # check variation across all valid loci
+                # check variation across all loci
                 if hasVariation == 0:
                     firstVal = rowView[0]
                     for validIdx in range(1, numEvalValid):
@@ -1324,7 +1310,7 @@ def summarizeDawidSkeneNullC(
                             hasVariation = 1
                             break
 
-                # store floor differences in scratchView for moving-average shifts
+                # store differences in scratchView for moving-average shifts
                 if returnSubsampled != 0 and applyBaselineFloor != 0 and hasValidTiles != 0 and smoothBins > 1:
                     _fillFloorDeficitC(
                         &smoothTilesView[0], numTiles, invTileBins, &validMaskU8View[0],
@@ -1463,8 +1449,6 @@ def summarizeDawidSkeneNullC(
                         )
     finally:
         movMedianFree(movMedWork)
-    if status != 0:
-        raise ValueError("`trackMat` contains non-finite values on valid loci")
 
     outDict = {
         "smoothBins": int(smoothBins),
@@ -1537,13 +1521,7 @@ def fitDawidSkeneFromSubsampledC(
     )
     cdef int numActiveReps = <int>subArrMat.shape[0]
     cdef Py_ssize_t numSubLoci = subArrMat.shape[1]
-    if numActiveReps < 3:
-        raise ValueError("Dawid-Skene budget estimation requires at least 3 active replicates")
     checkPosIntC(numLoci, "numLoci")
-    if numValidLoci < 0 or numValidLoci > numLoci:
-        raise ValueError("`numValidLoci` must lie in [0, numLoci]")
-    if numReplicates < numActiveReps:
-        raise ValueError("`numReplicates` must be at least `numActiveReplicates`")
     checkBudgetParamsC(minBudget, maxBudget, minLogLikGain, minClassSeparation)
 
     threshArrMat = checkThresholdMatC(threshMat, numActiveReps, "threshMat")

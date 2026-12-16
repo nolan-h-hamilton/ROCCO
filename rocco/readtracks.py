@@ -61,7 +61,9 @@ def _buildSelectionSpec(
     sharedMetadata: Mapping[str, str] | None,
     sharedGroups: tuple[str, ...] | None,
 ) -> dict[str, Any] | None:
-    metadata = sample.cellMetadata if sample.cellMetadata is not None else sharedMetadata
+    metadata = (
+        sample.cellMetadata if sample.cellMetadata is not None else sharedMetadata
+    )
     selection: dict[str, Any] = dict(metadata or {})
     if metadata is not None and metadata.get("sampleColumn") is not None:
         sampleValue = (
@@ -99,9 +101,7 @@ def buildSourceSpecs(config: RoccoConfig) -> list[ccounts.SourceSpec]:
         controlSamples=inputCfg.controlSamples,
     )
     sharedMeta = (
-        scCfg.cellMetadata
-        if scCfg.cellMetadata is not None
-        else counting.cellMetadata
+        scCfg.cellMetadata if scCfg.cellMetadata is not None else counting.cellMetadata
     )
     defaultBarcodeTag = scCfg.barcodeTag or counting.barcodeTag
     defaultFragMode = scCfg.defaultCountMode or counting.countMode
@@ -239,13 +239,10 @@ def openSourceSpecsReader(
         raise ValueError("At least one SourceSpec is required")
     grid = ccounts.GridSpec(dict(chromSizes), binSizeBP=int(binSizeBP))
     resolvedThreads = (
-        _automaticThreadCount(specList)
-        if threads == "auto"
-        else int(threads)
+        _automaticThreadCount(specList) if threads == "auto" else int(threads)
     )
     preparedSpecs = [
-        _prepareSourceSpecForReader(spec, resolvedThreads)
-        for spec in specList
+        _prepareSourceSpecForReader(spec, resolvedThreads) for spec in specList
     ]
     with ccounts.openSources(
         preparedSpecs,
@@ -303,9 +300,7 @@ def openCcountsReader(
                     if treatInfo.get("selectedCellCount") == 0:
                         continue
                     treatOpts = treatInfo.get("countOptions")
-                    extVal = (
-                        treatOpts.extendFrom5pBP if treatOpts is not None else None
-                    )
+                    extVal = treatOpts.extendFrom5pBP if treatOpts is not None else None
                     if extVal is None:
                         extVal = reader.estimateFragmentLength(treatID)
                     if extVal is not None and int(extVal) > 0:
@@ -370,9 +365,7 @@ def _estimateSizeFactorNormalization(
     *,
     sampleIDs: Sequence[str] | None = None,
 ) -> tuple[ccounts.Normalization, dict[str, Any]]:
-    activeIDs = (
-        tuple(sampleIDs) if sampleIDs is not None else tuple(reader.sampleIDs)
-    )
+    activeIDs = tuple(sampleIDs) if sampleIDs is not None else tuple(reader.sampleIDs)
     binSizeBP = int(reader.grid.binSizeBP)
     chunkStepBP = _MAX_DIRECT_READ_BINS * binSizeBP
     collectedBlocks: list[np.ndarray] = []
@@ -405,11 +398,11 @@ def _estimateSizeFactorNormalization(
         chromBlacklist = (blacklistRanges or {}).get(chrom, ())
         for chunkStart in range(startBP, endBP, chunkStepBP):
             chunkEnd = min(endBP, chunkStart + chunkStepBP)
-            block = reader.readRegion(
-                chrom, chunkStart, chunkEnd, sampleIDs=activeIDs
-            )
+            block = reader.readRegion(chrom, chunkStart, chunkEnd, sampleIDs=activeIDs)
             nChunkBins = int(block.values.shape[1])
-            intervalsVec = chunkStart + np.arange(nChunkBins, dtype=np.int64) * binSizeBP
+            intervalsVec = (
+                chunkStart + np.arange(nChunkBins, dtype=np.int64) * binSizeBP
+            )
             blMask = _buildBlacklistMask(
                 intervalsVec,
                 binSizeBP,
@@ -417,7 +410,9 @@ def _estimateSizeFactorNormalization(
                 chromBlacklist,
             )
             valsMat = np.asarray(block.values, dtype=np.float64)
-            eligibleLocalVec = np.flatnonzero((~blMask) & np.all(valsMat >= 1.0, axis=0))
+            eligibleLocalVec = np.flatnonzero(
+                (~blMask) & np.all(valsMat >= 1.0, axis=0)
+            )
             if eligibleLocalVec.size == 0:
                 continue
 
@@ -751,9 +746,7 @@ def _readNormalizedRegion(
         ctrlRows = [idToRow[sid] for sid in normalization.controlIDs]
         normMat = np.empty((nTreat, nBins), dtype=normDtype)
         treatmentAllZeroVec = np.empty(nBins, dtype=bool)
-        rawMat = (
-            np.empty((nTreat, nBins), dtype=rawDtype) if retainRawCounts else None
-        )
+        rawMat = np.empty((nTreat, nBins), dtype=rawDtype) if retainRawCounts else None
         sampleMultipliersVec: np.ndarray | None = None
         pairScale = float(normalization.scaleFactor)
         pseudocount = float(normalization.pseudocount)
@@ -767,16 +760,10 @@ def _readNormalizedRegion(
             if anyNonZeroVec is not None:
                 anyNonZeroVec[dstStart:dstEnd] = np.any(block.values > 0.0, axis=0)
             treatRawSlice = block.values[treatRows]
-            treatmentAllZeroVec[dstStart:dstEnd] = np.all(
-                treatRawSlice <= 0.0, axis=0
-            )
+            treatmentAllZeroVec[dstStart:dstEnd] = np.all(treatRawSlice <= 0.0, axis=0)
             if rawMat is not None:
-                rawMat[:, dstStart:dstEnd] = treatRawSlice.astype(
-                    rawDtype, copy=False
-                )
-            mults: list[float] | None = (
-                [] if sampleMultipliersVec is None else None
-            )
+                rawMat[:, dstStart:dstEnd] = treatRawSlice.astype(rawDtype, copy=False)
+            mults: list[float] | None = [] if sampleMultipliersVec is None else None
             for pairIdx, (treatID, _ctrlID) in enumerate(
                 zip(normalization.treatmentIDs, normalization.controlIDs)
             ):
@@ -912,14 +899,10 @@ def _readNormalizedRegion(
                 anyNonZeroVec[dstStart:dstEnd] = np.any(block.values > 0.0, axis=0)
 
             if rawMat is not None:
-                rawMat[:, dstStart:dstEnd] = block.values.astype(
-                    rawDtype, copy=False
-                )
+                rawMat[:, dstStart:dstEnd] = block.values.astype(rawDtype, copy=False)
             if normalization is not None:
                 appliedMat = normalization.apply(block)
-                normMat[:, dstStart:dstEnd] = appliedMat.astype(
-                    normDtype, copy=False
-                )
+                normMat[:, dstStart:dstEnd] = appliedMat.astype(normDtype, copy=False)
                 if sampleMultipliersVec is None:
                     sampleMultipliersVec = np.asarray(
                         [
@@ -1010,9 +993,7 @@ def readChromosomeTrack(
         sampleIDs=activeIDs,
     )
     if chrom not in territory["usedChromosomes"]:
-        logger.warning(
-            "Skipping %s: absent from one or more input sources", chrom
-        )
+        logger.warning("Skipping %s: absent from one or more input sources", chrom)
         return None
 
     chromLen = int(chromSizes[chrom])
@@ -1134,10 +1115,7 @@ def _matchedCcountsAssembly(chromSizes: Mapping[str, int]) -> str | None:
     matches = [
         assembly
         for assembly, sizes in ccounts.assemblyChromosomeSizes.items()
-        if all(
-            sizes.get(chrom) == int(length)
-            for chrom, length in chromSizes.items()
-        )
+        if all(sizes.get(chrom) == int(length) for chrom, length in chromSizes.items())
     ]
     return matches[0] if len(matches) == 1 else None
 
@@ -1263,11 +1241,7 @@ def _summarizeCcountsLengthScale(
         scaleBP = float(rawScale)
         ciLower = rawResult.get("CILowerBP")
         ciUpper = rawResult.get("CIUpperBP")
-        if (
-            ciUpper is not None
-            and np.isfinite(float(ciUpper))
-            and float(ciUpper) > 0.0
-        ):
+        if ciUpper is not None and np.isfinite(float(ciUpper)) and float(ciUpper) > 0.0:
             # cap noise-inflated IJ upper bounds while keeping tight signal CIs intact
             maxCapBP = max(
                 scaleBP,
@@ -1320,7 +1294,10 @@ def _summarizeCcountsLengthScale(
     workingSpanIntervals = max(1, int(math.ceil(workingSpanBP / float(step))))
     settings = (rawResult.get("settings") or {}) if rawResult is not None else {}
     sampleSummaries = (
-        [_compactSampleLengthScale(entry) for entry in rawResult.get("sampleResults", ())]
+        [
+            _compactSampleLengthScale(entry)
+            for entry in rawResult.get("sampleResults", ())
+        ]
         if rawResult is not None
         else []
     )
@@ -1410,7 +1387,10 @@ def _buildLengthScaleOptions(
         and int(optDict["scaleEndBP"]) < int(scaleStartBP)
     ):
         optDict["scaleEndBP"] = int(blockWidthBP)
-    if optDict.get("method") == "music" and optDict.get("backgroundWindowBP") is not None:
+    if (
+        optDict.get("method") == "music"
+        and optDict.get("backgroundWindowBP") is not None
+    ):
         optDict["backgroundWindowBP"] = max(
             int(optDict["backgroundWindowBP"]),
             int(effectiveBinSizeBP),
@@ -1702,7 +1682,9 @@ def _estimateLengthScaleFromParams(
             )
         except ccounts.exceptions.EstimateError:
             # built-in assembly gaps can split spans below blockWidthBP on targeted inputs
-            nextWidthBP = ((blockWidthBP // 2) // effectiveBinSizeBP) * effectiveBinSizeBP
+            nextWidthBP = (
+                (blockWidthBP // 2) // effectiveBinSizeBP
+            ) * effectiveBinSizeBP
             if nextWidthBP < minBlockBP and scaleStartBP is not None:
                 scaleStartBP = None
                 minBlockBP = _minimumLengthScaleBlockBP(
@@ -1759,7 +1741,9 @@ def estimateLengthScale(
     return _estimateLengthScaleFromParams(
         reader,
         treatmentIDs=tuple(sample.name for sample in config.inputParams.samples),
-        hasH5AD=any(sample.sourceKind == "H5AD" for sample in config.inputParams.samples),
+        hasH5AD=any(
+            sample.sourceKind == "H5AD" for sample in config.inputParams.samples
+        ),
         configChromosomes=config.genomeParams.chromosomes,
         excludeForNorm=config.genomeParams.excludeForNorm,
         lengthScaleBP=peakCfg.lengthScaleBP,
@@ -1909,9 +1893,7 @@ def _sampleCalibrationBlocksFromParams(
                 signalMat = np.maximum(normMat, 0.0)
             treatZeroVec = None
             longZeroMask = longAllZeroMask(signalMat, minLongZeroBins)
-        validMask = (~np.asarray(region["blacklistMask"], dtype=bool)) & (
-            ~longZeroMask
-        )
+        validMask = (~np.asarray(region["blacklistMask"], dtype=bool)) & (~longZeroMask)
         nBins = int(signalMat.shape[1])
         iStart = max(0, int(trimLeft))
         iEnd = min(nBins, nBins - max(0, int(trimRight)))
@@ -1928,7 +1910,9 @@ def _sampleCalibrationBlocksFromParams(
             if controlsApplied and treatZeroVec is not None:
                 if not bool(np.any(~treatZeroVec[iStart:iEnd][interiorValidMask])):
                     return None
-            elif not bool(np.any(signalMat[:, iStart:iEnd][:, interiorValidMask] > 0.0)):
+            elif not bool(
+                np.any(signalMat[:, iStart:iEnd][:, interiorValidMask] > 0.0)
+            ):
                 return None
         return {
             "chrom": chrom,
@@ -1940,12 +1924,12 @@ def _sampleCalibrationBlocksFromParams(
             "interiorStart": int(iStart),
             "interiorEnd": int(iEnd),
             "controlsApplied": controlsApplied,
-            "sampleMultipliers": np.asarray(region["sampleMultipliers"], dtype=np.float64),
+            "sampleMultipliers": np.asarray(
+                region["sampleMultipliers"], dtype=np.float64
+            ),
         }
 
-    totalMappableBP = sum(
-        e - s for spans in spansByChrom.values() for s, e in spans
-    )
+    totalMappableBP = sum(e - s for spans in spansByChrom.values() for s, e in spans)
     if totalMappableBP <= nBlocksVal * blockWidthBP:
         # small-genome fallback evaluates all covered normalization chromosomes directly
         interiorStepBP = max(binSizeBP, blockWidthBP - 2 * trimHalfBins * binSizeBP)
@@ -1980,9 +1964,7 @@ def _sampleCalibrationBlocksFromParams(
     ]
     if not eligibleSpans:
         allSpans = [
-            (chrom, s, e)
-            for chrom, spans in spansByChrom.items()
-            for s, e in spans
+            (chrom, s, e) for chrom, spans in spansByChrom.items() for s, e in spans
         ]
         stride = max(1, len(allSpans) // nBlocksVal)
         for chrom, s, e in allSpans[::stride][:nBlocksVal]:
@@ -2013,15 +1995,15 @@ def _sampleCalibrationBlocksFromParams(
         chrom, spanStart, spanEnd = eligibleSpans[lo]
         cumStart = 0 if lo == 0 else cumEnds[lo - 1]
         centerBP = float(spanStart) + (targetBP - float(cumStart))
-        baseStart = int(round((centerBP - 0.5 * blockWidthBP) / float(binSizeBP))) * binSizeBP
+        baseStart = (
+            int(round((centerBP - 0.5 * blockWidthBP) / float(binSizeBP))) * binSizeBP
+        )
         maxStart = spanEnd - blockWidthBP
         baseStart = max(spanStart, min(maxStart, baseStart))
         covStartBP, covEndBP = coveredByChrom[chrom]
 
         for shift in shiftSteps:
-            candStart = max(
-                spanStart, min(maxStart, baseStart + shift * blockWidthBP)
-            )
+            candStart = max(spanStart, min(maxStart, baseStart + shift * blockWidthBP))
             candEnd = candStart + blockWidthBP
             key = (chrom, candStart, candEnd)
             if key in usedKeys:

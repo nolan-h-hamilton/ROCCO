@@ -111,7 +111,11 @@ def resolveSensitivityWindowsBP(
     scalePointBP: float | None = None
     if isinstance(lengthScaleMeta, Mapping):
         rawPoint = lengthScaleMeta.get("scaleBP")
-        if rawPoint is not None and np.isfinite(float(rawPoint)) and float(rawPoint) > 0.0:
+        if (
+            rawPoint is not None
+            and np.isfinite(float(rawPoint))
+            and float(rawPoint) > 0.0
+        ):
             scalePointBP = float(rawPoint)
         rawLo = lengthScaleMeta.get("CILowerBP")
         rawHi = lengthScaleMeta.get("CIUpperBP")
@@ -138,7 +142,9 @@ def resolveSensitivityWindowsBP(
             ciEntries.append(
                 {
                     "setting": "point",
-                    "scaleBP": scalePointBP if scalePointBP is not None else float(chosenBP) / multVal,
+                    "scaleBP": scalePointBP
+                    if scalePointBP is not None
+                    else float(chosenBP) / multVal,
                     "windowBP": chosenBP,
                     "isDefault": True,
                 }
@@ -157,7 +163,9 @@ def resolveSensitivityWindowsBP(
         ciEntries.append(
             {
                 "setting": "point",
-                "scaleBP": scalePointBP if scalePointBP is not None else float(chosenBP) / multVal,
+                "scaleBP": scalePointBP
+                if scalePointBP is not None
+                else float(chosenBP) / multVal,
                 "windowBP": chosenBP,
                 "isDefault": True,
             }
@@ -196,7 +204,7 @@ def _resolve_centering_window_bins(
         target_bins += 1
     if target_bins > n_loci_:
         target_bins = n_loci_ if (n_loci_ % 2) == 1 else n_loci_ - 1
-    return int(max(1, target_bins))
+    return int(target_bins)
 
 
 def _rolling_median_baseline(
@@ -478,7 +486,7 @@ def score_loci_wls(
     )
     effFloorVal = (
         (
-            math.log2(max(baselineFloorVal, 0.0) / effLogDiv + 1.0)
+            math.log2(baselineFloorVal / effLogDiv + 1.0)
             if applyLog2p1Val
             else baselineFloorVal
         )
@@ -608,7 +616,9 @@ def estimateGaussianEmpiricalNull(
     * Estimate the null SD as MAD in the lower prop
     * Estimate zero proportion as the fraction of scores below the null mean
     """
-    scoreVec = check1dArray(scoreTrack, "scoreTrack", dtype=np.float64, allowEmpty=False)
+    scoreVec = check1dArray(
+        scoreTrack, "scoreTrack", dtype=np.float64, allowEmpty=False
+    )
     medSeVal = checkFloat(medSe, "medSe", minVal=0.0)
     finiteVec = scoreVec[np.isfinite(scoreVec)]
     if finiteVec.size == 0:
@@ -629,15 +639,19 @@ def estimateGaussianEmpiricalNull(
         sig75 = 1.0e-6
         nullScale = 1.0e-6
         pi0 = float(np.clip(2.0 * float(np.mean(fitVec <= nullCenter)), 0.25, 1.0))
-        return nullCenter, nullScale, {
-            "nullCenter": nullCenter,
-            "nullScale": nullScale,
-            "rawNullScale": rawScale,
-            "nullScaleMedian": nullScaleMed,
-            "nullScaleQ75": sig75,
-            "pi0": pi0,
-            "numFitLoci": nFit,
-        }
+        return (
+            nullCenter,
+            nullScale,
+            {
+                "nullCenter": nullCenter,
+                "nullScale": nullScale,
+                "rawNullScale": rawScale,
+                "nullScaleMedian": nullScaleMed,
+                "nullScaleQ75": sig75,
+                "pi0": pi0,
+                "numFitLoci": nFit,
+            },
+        )
 
     # lower-mode initialization prevents peak tails from pulling the biweight center upward
     bulkCutoff = float(
@@ -649,8 +663,12 @@ def estimateGaussianEmpiricalNull(
         if lowerBulkVec.size > 0
         else float(np.median(fitVec))
     )
-    bulkResidVec = lowerBulkVec - nullCenter if lowerBulkVec.size > 0 else (fitVec - nullCenter)
-    bulkMAD = float(_MAD_TO_SD * np.median(np.abs(bulkResidVec - np.median(bulkResidVec))))
+    bulkResidVec = (
+        lowerBulkVec - nullCenter if lowerBulkVec.size > 0 else (fitVec - nullCenter)
+    )
+    bulkMAD = float(
+        _MAD_TO_SD * np.median(np.abs(bulkResidVec - np.median(bulkResidVec)))
+    )
     q75B, q25B = np.quantile(bulkResidVec, [0.75, 0.25])
     bulkIQR = float((q75B - q25B) / (2.0 * _NORM_PPF_75))
     bulkSD = float(np.std(bulkResidVec, ddof=1)) if bulkResidVec.size >= 2 else 0.0
@@ -683,7 +701,9 @@ def estimateGaussianEmpiricalNull(
     if hasFloorAtom and (nullCenter <= q05 + 1.0e-7 or contLowerFrac < 0.02):
         # discrete floor atom branch bounds sparse background spread and rejects detached peaks
         aboveVec = fitVec[fitVec > q05 + 1.0e-7] - q05
-        if aboveVec.size < 8 or float(np.quantile(aboveVec, 0.05)) > max(6.0 * medSeVal, 1.0):
+        if aboveVec.size < 8 or float(np.quantile(aboveVec, 0.05)) > max(
+            6.0 * medSeVal, 1.0
+        ):
             rawScale = 0.0
         else:
             qCut = max(0.75, min(0.90, floorAtomFrac + 0.15))
@@ -766,9 +786,13 @@ def computeAutoBaselineFloor(
         if not bool(calBlock.get("controlsApplied", False)):
             blkStart = int(calBlock["interiorStart"])
             blkEnd = int(calBlock["interiorEnd"])
-            blkValidMask = np.asarray(calBlock["validMask"], dtype=bool)[blkStart:blkEnd]
+            blkValidMask = np.asarray(calBlock["validMask"], dtype=bool)[
+                blkStart:blkEnd
+            ]
             if np.any(blkValidMask):
-                blkSliceMat = calBlock["normMatrix"][:, blkStart:blkEnd][:, blkValidMask]
+                blkSliceMat = calBlock["normMatrix"][:, blkStart:blkEnd][
+                    :, blkValidMask
+                ]
                 blockRawSum += float(np.sum(blkSliceMat, dtype=np.float64))
                 blockRawCount += int(blkSliceMat.size)
         if cacheBlocks:
@@ -776,7 +800,12 @@ def computeAutoBaselineFloor(
 
     meanRawVal = blockRawSum / float(blockRawCount) if blockRawCount > 0 else 0.0
     if math.isfinite(meanRawVal) and meanRawVal > 0.0:
-        return float(meanRawVal), "calibration_blocks_mean", cachedBlocks, nSampledBlocks
+        return (
+            float(meanRawVal),
+            "calibration_blocks_mean",
+            cachedBlocks,
+            nSampledBlocks,
+        )
     return None, "unavailable", cachedBlocks, nSampledBlocks
 
 
@@ -1057,8 +1086,7 @@ def _validateDawidSkeneInputs(
         else:
             # dead replicates carry infinite GLS scales while live replicates must stay finite and positive
             liveScalesVec = scaleFullVec[~deadMaskVec]
-            if liveScalesVec.size > 0:
-                checkArrayFinite(liveScalesVec, "sampleScales")
+            checkArrayFinite(liveScalesVec, "sampleScales")
             rawActScalesVec = scaleFullVec[activeIdxVec]
             safeActScalesVec = np.where(
                 np.isfinite(rawActScalesVec), rawActScalesVec, 1.0
@@ -1082,8 +1110,7 @@ def _validateDawidSkeneInputs(
             bgRepVarActVec = np.maximum(bgVarFullVec[activeIdxVec], 1.0e-5)
         else:
             liveBgVarVec = bgVarFullVec[~deadMaskVec]
-            if liveBgVarVec.size > 0:
-                checkArrayFinite(liveBgVarVec, "bgReplicateVar")
+            checkArrayFinite(liveBgVarVec, "bgReplicateVar")
             rawActBgVarVec = bgVarFullVec[activeIdxVec]
             if np.all(np.isfinite(rawActBgVarVec)):
                 bgRepVarActVec = np.maximum(rawActBgVarVec, 1.0e-5)
@@ -1112,7 +1139,7 @@ def _validateDawidSkeneInputs(
         )
         checkArrayFinite(glsSeVec, "glsStandardError", mask=maskArg)
         seCheckVec = glsSeVec if maskArg is None else glsSeVec[maskArg]
-        if seCheckVec.size > 0 and np.any(seCheckVec < 0.0):
+        if np.any(seCheckVec < 0.0):
             raise ValueError("`glsStandardError` must be non-negative on valid loci")
 
     return {
@@ -1201,7 +1228,7 @@ def _hurdleSdFromStats(
     s2Vec: np.ndarray,
     soloTailZ: float,
 ) -> np.ndarray:
-    """Map additive hurdle moments (N, N+, S1, S2) to equivalent normal tail scales."""
+    """Map hurdle moments to equivalent normal scales"""
     mAct = int(nTotVec.size)
     outVec = np.zeros(mAct, dtype=np.float64)
     alpha0 = float(stats.norm.sf(soloTailZ))
@@ -1322,7 +1349,7 @@ def _fitHeavyTailPriorScale(
 
     # union of prior-scaled sinh grid around 0 and Gaussian grid around d resolves both modes across all tau/se ratios
     likGridMat = dArrVec[:, None] + seSafeVec[:, None] * _LIK_GAUSS_GRID_VEC[None, :]
-    logNormConstVec = -0.5 * np.log(2.0 * math.pi * (seSafeVec ** 2))
+    logNormConstVec = -0.5 * np.log(2.0 * math.pi * (seSafeVec**2))
     logTBase = (
         math.lgamma(0.5 * (priorDf + 1.0))
         - math.lgamma(0.5 * priorDf)
@@ -1333,9 +1360,7 @@ def _fitHeavyTailPriorScale(
 
     # evaluate analytical point-mass log-likelihood at tau = 0 before positive grid
     bestTau = 0.0
-    bestLogLik = float(
-        np.sum(logNormConstVec - 0.5 * ((dArrVec / seSafeVec) ** 2))
-    )
+    bestLogLik = float(np.sum(logNormConstVec - 0.5 * ((dArrVec / seSafeVec) ** 2)))
     for tau in tauGridVec:
         tauVal = float(tau)
         priorGridMat = np.broadcast_to(
@@ -1387,7 +1412,9 @@ def _studentTPriorPosteriorMean(
     den = float(np.sum(0.5 * (fVec[:-1] + fVec[1:]) * dxVec))
     if den <= 0.0:
         return 0.0
-    num = float(np.sum(0.5 * (fVec[:-1] * gridVec[:-1] + fVec[1:] * gridVec[1:]) * dxVec))
+    num = float(
+        np.sum(0.5 * (fVec[:-1] * gridVec[:-1] + fVec[1:] * gridVec[1:]) * dxVec)
+    )
     return float(num / den)
 
 
@@ -1570,7 +1597,9 @@ def _summarizeNullScaleCore(
     unflooredSubMat = np.asarray(nullSummary["unflooredSubMat"], dtype=np.float32)
 
     deadLocusDilEvalVec = nullSummary.get("deadLocusDilatedEvalValidMask")
-    deadLocusSubVec = deadLocusDilEvalVec[::stride] if deadLocusDilEvalVec is not None else None
+    deadLocusSubVec = (
+        deadLocusDilEvalVec[::stride] if deadLocusDilEvalVec is not None else None
+    )
 
     sigOutVec, sharedBgSd, sharedBgIcc, canonicalSdVec, hurdleStats = (
         _calibrateNullScalesFromSummary(
@@ -1588,15 +1617,15 @@ def _summarizeNullScaleCore(
         blockSubEdgesVec = np.asarray(nullSummary["blockSubEdgesVec"], dtype=np.int64)
         blockLogList = []
         for b in range(nBlocks):
-            bValidLen = ((b + 1) * nValid // nBlocks) - (
-                b * nValid // nBlocks
-            )
+            bValidLen = ((b + 1) * nValid // nBlocks) - (b * nValid // nBlocks)
             bSubStart = int(blockSubEdgesVec[b])
             bSubEnd = int(blockSubEdgesVec[b + 1])
             if bValidLen < 64 or (bSubEnd - bSubStart) < 32:
                 continue
             bDeadLocusSubVec = (
-                deadLocusSubVec[bSubStart:bSubEnd] if deadLocusSubVec is not None else None
+                deadLocusSubVec[bSubStart:bSubEnd]
+                if deadLocusSubVec is not None
+                else None
             )
             bSigVec, _, _, _, _ = _calibrateNullScalesFromSummary(
                 meanSmSubVec[bSubStart:bSubEnd],
@@ -1642,7 +1671,9 @@ def _summarizeNullScaleCore(
         primaryTileWin = float(nullSummary.get("smoothTileWindow", 0.0))
         requestedProbeSet = frozenset(probeWinTuple)
 
-        def _buildProbeSummaryEntry(wIntVal: int, pSumDict: Mapping[str, Any]) -> dict[str, Any]:
+        def _buildProbeSummaryEntry(
+            wIntVal: int, pSumDict: Mapping[str, Any]
+        ) -> dict[str, Any]:
             pStride = int(pSumDict.get("stride", 1))
             pDeadLocusSubVec = (
                 deadLocusDilEvalVec[::pStride]
@@ -1677,7 +1708,9 @@ def _summarizeNullScaleCore(
                 "maxBudget": float(cfg["maxBudgetVal"]),
                 "minLogLikGain": float(cfg["minGainVal"]),
                 "minClassSeparation": float(cfg["minSepVal"]),
-                "smoothedSubMat": np.asarray(pSumDict["smoothedSubMat"], dtype=np.float32),
+                "smoothedSubMat": np.asarray(
+                    pSumDict["smoothedSubMat"], dtype=np.float32
+                ),
                 "medsVec": np.asarray(pSumDict["medsVec"], dtype=np.float64),
                 "sigOutVec": pSigVec,
                 "blockSeVec": blockSeVec,
@@ -1834,7 +1867,11 @@ def summarizeCalibrationBlock(
     evalMask = interiorMask if validMaskArr is None else (validMaskArr & interiorMask)
     nEvalValid = int(np.count_nonzero(evalMask))
     if nEvalValid < 16:
-        effLogDiv = 1.0 if (not applyLog2p1Val or logDivisorVal is None) else float(logDivisorVal)
+        effLogDiv = (
+            1.0
+            if (not applyLog2p1Val or logDivisorVal is None)
+            else float(logDivisorVal)
+        )
         return {
             "valid": False,
             "numReplicates": m,
@@ -1971,7 +2008,9 @@ def aggregateBlockPrior(
             "baselineWindowBP": baseWindowBP,
         }
 
-    logDivVec = np.asarray([float(st.get("logDivisor", 1.0)) for st in validBlocks], dtype=np.float64)
+    logDivVec = np.asarray(
+        [float(st.get("logDivisor", 1.0)) for st in validBlocks], dtype=np.float64
+    )
     priorLogDivisor = float(np.median(logDivVec))
     mFull = max(int(st["numReplicates"]) for st in validBlocks)
 
@@ -1986,7 +2025,9 @@ def aggregateBlockPrior(
     hurdlePoolSdVec = np.zeros(mFull, dtype=np.float64)
     if hurdleBlocks:
         soloTailZ = float(
-            hurdleBlocks[0].get("soloTailZ", np.median(_DEFAULT_DAWID_SKENE_Z_THRESHOLDS))
+            hurdleBlocks[0].get(
+                "soloTailZ", np.median(_DEFAULT_DAWID_SKENE_Z_THRESHOLDS)
+            )
         )
         totN = np.zeros(mFull, dtype=np.float64)
         totP = np.zeros(mFull, dtype=np.float64)
@@ -2021,10 +2062,16 @@ def aggregateBlockPrior(
         )
         if "hurdleStats" in st:
             canVec = np.asarray(st.get("canonicalSdVec", sigVec), dtype=np.float64)
-            effSigVec = np.maximum(np.maximum(canVec, hurdlePoolSdVec[actIdxVec]), 1.0e-6)
+            effSigVec = np.maximum(
+                np.maximum(canVec, hurdlePoolSdVec[actIdxVec]), 1.0e-6
+            )
             logSigMat[bIdx, actIdxVec[liveMask]] = np.log(effSigVec[liveMask])
-            dispLogMat[bIdx, actIdxVec[liveMask]] = np.log(np.maximum(sigVec[liveMask], 1.0e-6))
-            medNullSd = float(np.median(effSigVec[liveMask] if np.any(liveMask) else effSigVec))
+            dispLogMat[bIdx, actIdxVec[liveMask]] = np.log(
+                np.maximum(sigVec[liveMask], 1.0e-6)
+            )
+            medNullSd = float(
+                np.median(effSigVec[liveMask] if np.any(liveMask) else effSigVec)
+            )
             iccVec[bIdx] = (
                 float(np.clip((shBgSd / medNullSd) ** 2, 0.0, 1.0))
                 if medNullSd > 1.0e-12
@@ -2056,9 +2103,15 @@ def aggregateBlockPrior(
 
     diffMat = dispLogMat - gwLogSigVec[None, :]
     hasRowObsVec = np.any(np.isfinite(diffMat), axis=1)
-    blockDevVec = np.nanmean(diffMat[hasRowObsVec], axis=1) if np.any(hasRowObsVec) else np.empty(0)
+    blockDevVec = (
+        np.nanmean(diffMat[hasRowObsVec], axis=1)
+        if np.any(hasRowObsVec)
+        else np.empty(0)
+    )
     blockDispersion = (
-        float(_MAD_TO_SD * np.median(np.abs(blockDevVec))) if blockDevVec.size >= 2 else 0.0
+        float(_MAD_TO_SD * np.median(np.abs(blockDevVec)))
+        if blockDevVec.size >= 2
+        else 0.0
     )
     sharedBgIcc = float(np.clip(np.median(iccVec), 0.0, 1.0))
 
@@ -2068,8 +2121,7 @@ def aggregateBlockPrior(
         "numValidBlocks": int(nValid),
         "gwLogSigVec": gwLogSigVec,
         "gwNullSds": [
-            float(math.exp(x)) if np.isfinite(x) else float("nan")
-            for x in gwLogSigVec
+            float(math.exp(x)) if np.isfinite(x) else float("nan") for x in gwLogSigVec
         ],
         "blockDispersion": float(blockDispersion),
         "sharedBackgroundIcc": float(sharedBgIcc),
@@ -2102,7 +2154,6 @@ def _weightedMedian(valuesVec: np.ndarray, weightsVec: np.ndarray) -> float:
     if not math.isfinite(wSum) or wSum <= 0.0:
         return float(np.median(valsArr))
 
-    # find half cumulative weight and average exact ties
     orderVec = np.argsort(valsArr, kind="mergesort")
     sValsVec = valsArr[orderVec]
     sWVec = wArr[orderVec]
@@ -2288,16 +2339,14 @@ def moderateChromosomeNullScales(
             if nFin >= 2
             else 0.15
         )
-        blockSeChromVec[idx] = float(np.sqrt(np.mean(blockSeFinVec ** 2)))
+        blockSeChromVec[idx] = float(np.sqrt(np.mean(blockSeFinVec**2)))
         combSeVec[idx] = float(math.hypot(blockSeChromVec[idx], repSeVec[idx]))
 
     # subtract median sampling SE^2 so autosomal dispersion is not double-counted
     if activeChromIdxVec.size >= 4:
         blockSeChromVec[activeChromIdxVec] = 0.0
         combSeVec[activeChromIdxVec] = repSeVec[activeChromIdxVec]
-        sigmaAutoTot = float(
-            _MAD_TO_SD * np.median(np.abs(dBarVec[refChromIdxVec]))
-        )
+        sigmaAutoTot = float(_MAD_TO_SD * np.median(np.abs(dBarVec[refChromIdxVec])))
         medCombSq = float(np.median(combSeVec[refChromIdxVec] ** 2))
         sigmaAuto = math.sqrt(max(0.0, sigmaAutoTot * sigmaAutoTot - medCombSq))
     elif useBlockPrior:
@@ -2390,7 +2439,9 @@ def _resolveSharedBackgroundIcc(
     if len(chosenRecs) >= 4:
         iccVec = np.asarray([r[1] for r in chosenRecs], dtype=np.float64)
         wVec = np.asarray([r[2] for r in chosenRecs], dtype=np.float64)
-        sourceLabel = "chrom_autosomal_median" if len(activeNorm) >= 4 else "chrom_median"
+        sourceLabel = (
+            "chrom_autosomal_median" if len(activeNorm) >= 4 else "chrom_median"
+        )
         return float(np.clip(_weightedMedian(iccVec, wVec), 0.0, 1.0)), sourceLabel
 
     # fall back to block prior for small panels (< 4 chromosomes)
@@ -2399,7 +2450,9 @@ def _resolveSharedBackgroundIcc(
         and bool(blockPrior.get("valid", False))
         and blockPrior.get("sharedBackgroundIcc") is not None
     ):
-        return float(np.clip(float(blockPrior["sharedBackgroundIcc"]), 0.0, 1.0)), "block_prior"
+        return float(
+            np.clip(float(blockPrior["sharedBackgroundIcc"]), 0.0, 1.0)
+        ), "block_prior"
 
     if activeAll:
         iccVec = np.asarray([r[1] for r in activeAll], dtype=np.float64)
@@ -2785,9 +2838,8 @@ def finalizeProbeWindowBudgets(
     normChroms: Sequence[str] | None = None,
 ) -> dict[int, dict[str, dict[str, Any]]]:
     """Run Dawid-Skene budget finalization across chromosomes for each probed baseline window."""
-    hasValidPrior = (
-        primaryBlockPrior is not None
-        and bool(primaryBlockPrior.get("valid", False))
+    hasValidPrior = primaryBlockPrior is not None and bool(
+        primaryBlockPrior.get("valid", False)
     )
     primaryFinalCache: dict[str, dict[str, Any]] | None = None
     refFinalCache: dict[str, dict[str, Any]] | None = None

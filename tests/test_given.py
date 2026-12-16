@@ -70,7 +70,9 @@ def _write_bigwig(
             starts = [int(s) for s, _, _ in recs_sorted]
             ends = [int(e) for _, e, _ in recs_sorted]
             vals = [float(v) for _, _, v in recs_sorted]
-            bw.addEntries([str(chrom)] * len(recs_sorted), starts, ends=ends, values=vals)
+            bw.addEntries(
+                [str(chrom)] * len(recs_sorted), starts, ends=ends, values=vals
+            )
     finally:
         bw.close()
     return path
@@ -143,7 +145,6 @@ def _plant_synthetic_tracks(
         )
         eps = rng.normal(0.0, 1.0, size=n_bins)
         if ar_rho > 0.0:
-            # stationary AR(1) background with unit marginal variance
             innov_sd = float(np.sqrt(max(1.0 - ar_rho * ar_rho, 1.0e-8)))
             ar = np.empty(n_bins, dtype=np.float64)
             ar[0] = eps[0]
@@ -166,27 +167,21 @@ def _plant_synthetic_tracks(
     return sig_by_chrom, sd_by_chrom
 
 
-# ---------------------------------------------------------------------------
-# Reader tests (BigWig, bedGraph, bedGraph.gz, tabix bedGraph.bgz)
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.correctness
 def test_given_track_reader_consistency_across_formats_and_rebinning(tmp_path):
     chrom_sizes = {"chr1": 1050, "chr2": 400}
-    # include signed signal, sub-bin intervals, multi-bin span, gap, and partial trailing bin
     sig_recs_c1 = [
         (100, 150, -2.0),
-        (150, 200, 4.0),  # bin [100,200) mean = 1.0
-        (200, 500, 3.5),  # spans 3 bins [200,300), [300,400), [400,500)
-        (600, 700, 2.0),  # gap at [500,600)
-        (1000, 1050, 5.0),  # partial final bin
+        (150, 200, 4.0),
+        (200, 500, 3.5),
+        (600, 700, 2.0),
+        (1000, 1050, 5.0),
     ]
     sd_recs_c1 = [
         (100, 150, 1.0),
-        (150, 200, 3.0),  # RMS = sqrt((1 + 9)/2) = sqrt(5)
+        (150, 200, 3.0),
         (200, 500, 0.5),
-        (600, 700, 0.0),  # zero sigma -> masked invalid
+        (600, 700, 0.0),
         (1000, 1050, 1.25),
     ]
     all_sig_bg = [("chr1", s, e, v) for s, e, v in sig_recs_c1]
@@ -230,17 +225,13 @@ def test_given_track_reader_consistency_across_formats_and_rebinning(tmp_path):
     assert ref["endBP"] == 1050
     expected_intervals = np.arange(100, 1100, 100, dtype=np.int64)
     assert np.array_equal(ref["intervals"], expected_intervals)
-    # bin 0=[100,200): valid, mean=1.0, rms=sqrt(5)
     assert ref["mappableMask"][0]
     assert np.isclose(ref["signalVec"][0], 1.0, atol=1e-5)
     assert np.isclose(ref["sigmaVec"][0], np.sqrt(5.0), atol=1e-5)
-    # bin 2=[300,400): blacklisted -> unmappable
     assert ref["blacklistMask"][2]
     assert not ref["mappableMask"][2]
-    # bin 4=[500,600) uncovered and bin 5=[600,700) zero sigma -> unmappable
     assert not ref["mappableMask"][4]
     assert not ref["mappableMask"][5]
-    # final partial bin 9=[1000,1050): valid
     assert ref["mappableMask"][9]
     assert np.isclose(ref["signalVec"][9], 5.0, atol=1e-5)
     assert np.isclose(ref["sigmaVec"][9], 1.25, atol=1e-5)
@@ -271,7 +262,9 @@ def testGivenBedGraphPartialCoverage(tmp_path):
     mean = (-0.1 + 9 * 0.2) / 10
     rms = np.sqrt((0.1 * 0.1 + 9 * (0.2 * 0.2)) / 10)
     np.testing.assert_array_equal(track["validDataMask"], [True, False, True])
-    np.testing.assert_array_equal(track["signalVec"], [mean, 0.0, (55 * 2 + 15 * 9) / 70])
+    np.testing.assert_array_equal(
+        track["signalVec"], [mean, 0.0, (55 * 2 + 15 * 9) / 70]
+    )
     np.testing.assert_array_equal(track["sigmaVec"], [rms, 1.0, 1.0])
 
 
@@ -297,7 +290,9 @@ def test_given_track_reader_rejects_negative_sigma_and_bad_format(tmp_path):
     bad_sd_bw = _write_bigwig(
         tmp_path / "sd.bw", {"chr1": 200}, {"chr1": [(0, 100, -0.25)]}
     )
-    sig_bw = _write_bigwig(tmp_path / "sig.bw", {"chr1": 200}, {"chr1": [(0, 100, 1.0)]})
+    sig_bw = _write_bigwig(
+        tmp_path / "sig.bw", {"chr1": 200}, {"chr1": [(0, 100, 1.0)]}
+    )
     with pytest.raises(ValueError, match="Negative sigma"):
         with GivenTrackReader(
             sig_bw,
@@ -309,25 +304,17 @@ def test_given_track_reader_rejects_negative_sigma_and_bad_format(tmp_path):
             reader.readChromosome("chr1", 200)
 
 
-# ---------------------------------------------------------------------------
-# Choice 1 (tau_bg^2) and locus scoring tests
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.correctness
 def test_empirical_bg_shared_var_heteroscedastic_accuracy_and_scale_equivariance():
     rng = np.random.default_rng(2026)
     n = 40_000
-    # strongly heteroscedastic sigma spanning 10x
     sigma_vec = rng.choice([0.2, 0.5, 1.5, 2.0], size=n)
     peaks = rng.random(n) < 0.05
 
-    # true tau_bg^2 = 0.0 -> empirical estimate should stay near 0 even with 10x heteroscedasticity
     y_cal = rng.normal(0.0, sigma_vec) + np.where(peaks, 4.5 * sigma_vec, 0.0)
     tau_zero = estimateGivenBgSharedVar(y_cal, sigma_vec)
     assert tau_zero < 0.05
 
-    # true tau_bg^2 = 0.64 (sd = 0.8) -> empirical estimate recovers ~0.64
     true_tau_sq = 0.64
     y_over = rng.normal(0.0, np.sqrt(sigma_vec**2 + true_tau_sq)) + np.where(
         peaks, 5.0 * np.sqrt(sigma_vec**2 + true_tau_sq), 0.0
@@ -335,7 +322,6 @@ def test_empirical_bg_shared_var_heteroscedastic_accuracy_and_scale_equivariance
     tau_est = estimateGivenBgSharedVar(y_over, sigma_vec)
     assert 0.50 < tau_est < 0.80
 
-    # exact scale equivariance under (c * y, c * sigma) -> c^2 * tau_est
     for c in (1.0e-4, 1.0e4):
         tau_scaled = estimateGivenBgSharedVar(c * y_over, c * sigma_vec)
         assert np.isclose(tau_scaled, (c * c) * tau_est, rtol=1.0e-6)
@@ -352,9 +338,10 @@ def test_score_given_loci_detrend_bg_var_modes_and_scale_invariance():
     peak_mask = np.zeros(n, dtype=bool)
     peak_mask[1500:1530] = True
     peak_mask[3500:3530] = True
-    signal_vec = drift + rng.normal(0.0, sigma_vec) + np.where(peak_mask, 6.0 * sigma_vec, 0.0)
+    signal_vec = (
+        drift + rng.normal(0.0, sigma_vec) + np.where(peak_mask, 6.0 * sigma_vec, 0.0)
+    )
 
-    # detrend=True removes constant offset and slow drift while preserving sigma scale
     scores_det, det_meta = scoreGivenLoci(
         signal_vec,
         sigma_vec,
@@ -370,7 +357,6 @@ def test_score_given_loci_detrend_bg_var_modes_and_scale_invariance():
     assert det_meta["centeringMethod"] == "rollingMedian"
     assert det_meta["bgSharedVar"] == 0.0
 
-    # detrend=False preserves exact signal / sqrt(sigma^2 + tau_bg^2)
     centered_sig = signal_vec - drift
     fixed_tau = 0.25
     scores_nodet, nodet_meta = scoreGivenLoci(
@@ -387,7 +373,6 @@ def test_score_given_loci_detrend_bg_var_modes_and_scale_invariance():
     assert nodet_meta["centeringMethod"] == "none"
     assert np.isclose(nodet_meta["bgSharedVar"], fixed_tau)
 
-    # prob and composite modes expose statScores and match closed-form transforms
     prob_scores, prob_meta = scoreGivenLoci(
         centered_sig,
         sigma_vec,
@@ -417,7 +402,6 @@ def test_score_given_loci_detrend_bg_var_modes_and_scale_invariance():
     assert "statScores" in comp_meta
     assert np.all(comp_scores[centered_sig < 0.1] == 0.0)
 
-    # exact scale invariance under (c * signal, c * sigma) with empirical bgSharedVar
     s1, d1 = scoreGivenLoci(
         signal_vec,
         sigma_vec,
@@ -437,10 +421,11 @@ def test_score_given_loci_detrend_bg_var_modes_and_scale_invariance():
         returnDetails=True,
     )
     assert np.allclose(s1, s2, atol=1.0e-6, rtol=1.0e-5)
-    assert np.isclose(d2["bgSharedVar"], 1.0e-8 * d1["bgSharedVar"], rtol=1.0e-5, atol=1.0e-14)
+    assert np.isclose(
+        d2["bgSharedVar"], 1.0e-8 * d1["bgSharedVar"], rtol=1.0e-5, atol=1.0e-14
+    )
     assert np.allclose(d1["bgScoreAutocorrVec"], d2["bgScoreAutocorrVec"], atol=1.0e-6)
 
-    # non-finite entries and zero sigma are masked cleanly; negative sigma raises
     sig_nan = centered_sig.copy()
     sd_zero = sigma_vec.copy()
     sig_nan[10] = np.nan
@@ -458,17 +443,14 @@ def test_score_given_loci_detrend_bg_var_modes_and_scale_invariance():
         scoreGivenLoci(centered_sig, sd_neg, intervalBP=step_bp, detrend=False)
 
 
-# ---------------------------------------------------------------------------
-# Choice 2, Option A (1D ashr half-normal EB occupancy) tests
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.correctness
 def test_estimate_given_track_budgets_multichrom_null_outliers_and_invariance():
     rng = np.random.default_rng(314)
     n = 30_000
 
-    def _make_summary(true_frac: float, snr: float = 4.5, neg_frac: float = 0.0, outlier: bool = False):
+    def _make_summary(
+        true_frac: float, snr: float = 4.5, neg_frac: float = 0.0, outlier: bool = False
+    ):
         sd = rng.uniform(0.5, 1.5, size=n)
         u = rng.random(n)
         y = rng.normal(0.0, sd)
@@ -498,22 +480,18 @@ def test_estimate_given_track_budgets_multichrom_null_outliers_and_invariance():
     assert 0.020 <= res["chrMid"]["budgetFraction"] <= 0.045
     assert 0.003 <= res["chrLow"]["budgetFraction"] <= 0.012
     assert 0.028 <= res["chrTwoSided"]["budgetFraction"] <= 0.058
-    # pure null and constant chromosomes must remain strictly 0.0
     assert res["chrNull"]["budgetFraction"] == 0.0
     assert res["chrConst"]["budgetFraction"] == 0.0
-    # chromosome ranking preserved
     assert (
         res["chrHigh"]["budgetFraction"]
         > res["chrMid"]["budgetFraction"]
         > res["chrLow"]["budgetFraction"]
         > res["chrNull"]["budgetFraction"]
     )
-    # lfdr threshold sweep is monotone non-decreasing (lfdr<0.25 <= lfdr<0.5 <= lfdr<0.75)
     t_buds = res["chrMid"]["thresholdBudgets"]
     assert len(t_buds) == 3
     assert t_buds[0] <= t_buds[1] <= t_buds[2]
 
-    # exact scale invariance of joint EB fit across 8 orders of magnitude
     scaled_summaries = {
         c: {
             **st,
@@ -521,7 +499,7 @@ def test_estimate_given_track_budgets_multichrom_null_outliers_and_invariance():
             "effSdSubVec": 1.0e-4 * np.asarray(st["effSdSubVec"], dtype=np.float64),
         }
         for c, st in summaries.items()
-        if c != "chrHigh"  # exclude fixed absolute 1e8 outlier from scaling test
+        if c != "chrHigh"
     }
     ref_no_out = estimateGivenTrackBudgets(
         {c: st for c, st in summaries.items() if c != "chrHigh"}
@@ -534,11 +512,6 @@ def test_estimate_given_track_budgets_multichrom_null_outliers_and_invariance():
             atol=1.0e-6,
             rtol=1.0e-5,
         )
-
-
-# ---------------------------------------------------------------------------
-# Config validation tests
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.correctness
@@ -567,7 +540,6 @@ def test_given_track_config_validation_and_overrides(tmp_path):
     assert resolved.peakParams.signalDetrend is True
     assert resolved.peakParams.minPeakScore == 0.0
 
-    # missing intervalSizeBP rejected (and accepted via --set override)
     no_bin = {k: v for k, v in base_cfg.items() if k != "countingParams"}
     with pytest.raises(ValueError, match="intervalSizeBP"):
         resolveConfig(no_bin)
@@ -576,16 +548,13 @@ def test_given_track_config_validation_and_overrides(tmp_path):
     res_set_bin = resolveConfig(no_bin, overrides=["countingParams.intervalSizeBP=50"])
     assert res_set_bin.countingParams.intervalSizeBP == 50
 
-    # missing lengthScaleBP rejected
     no_ls = {**base_cfg, "peakParams": {}}
     with pytest.raises(ValueError, match="lengthScaleBP"):
         resolveConfig(no_ls)
 
-    # missing one of signalTrack / sigmaTrack rejected
     with pytest.raises(ValueError, match="provided together"):
         resolveConfig({**base_cfg, "inputParams": {"signalTrack": str(sig_file)}})
 
-    # combining given tracks with raw files rejected
     with pytest.raises(ValueError, match="Cannot combine"):
         resolveConfig(
             {
@@ -598,19 +567,19 @@ def test_given_track_config_validation_and_overrides(tmp_path):
             }
         )
 
-    # non-NONE normalization rejected
     with pytest.raises(ValueError, match="Library normalization"):
         resolveConfig(
-            {**base_cfg, "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC"}}
+            {
+                **base_cfg,
+                "countingParams": {"intervalSizeBP": 100, "normMethod": "RPGC"},
+            }
         )
 
-    # scaleFactor != 1 rejected
     with pytest.raises(ValueError, match="scaleFactor"):
         resolveConfig(
             {**base_cfg, "countingParams": {"intervalSizeBP": 100, "scaleFactor": 2.0}}
         )
 
-    # invalid scoreBgSharedVar rejected (string, negative, bool)
     for bad_bg in ("auto", -0.1, True):
         with pytest.raises(ValueError):
             resolveConfig(
@@ -620,7 +589,6 @@ def test_given_track_config_validation_and_overrides(tmp_path):
                 }
             )
 
-    # empirical and fixed positive constant accepted via --set overrides
     cfg_emp = resolveConfig(
         base_cfg,
         overrides=[
@@ -631,12 +599,9 @@ def test_given_track_config_validation_and_overrides(tmp_path):
     assert cfg_emp.peakParams.scoreBgSharedVar == "empirical"
     assert cfg_emp.peakParams.signalDetrend is False
 
-    cfg_const = resolveConfig(
-        base_cfg, overrides=["peakParams.scoreBgSharedVar=0.25"]
-    )
+    cfg_const = resolveConfig(base_cfg, overrides=["peakParams.scoreBgSharedVar=0.25"])
     assert np.isclose(cfg_const.peakParams.scoreBgSharedVar, 0.25)
 
-    # raw mode rejects given-only options
     raw_cfg = {
         "genomeParams": {"chromSizesFile": str(sizes_file), "useBlacklist": False},
         "inputParams": {"files": ["r1.bam", "r2.bam", "r3.bam"]},
@@ -645,11 +610,8 @@ def test_given_track_config_validation_and_overrides(tmp_path):
     with pytest.raises(ValueError, match="scoreBgSharedVar"):
         resolveConfig(raw_cfg)
     with pytest.raises(ValueError, match="signalDetrend"):
-        resolveConfig(
-            {**raw_cfg, "peakParams": {"signalDetrend": False}}
-        )
+        resolveConfig({**raw_cfg, "peakParams": {"signalDetrend": False}})
 
-    # relative paths in YAML resolve against YAML directory while --set resolves from cwd
     sub_dir = tmp_path / "yaml_dir"
     sub_dir.mkdir()
     rel_sig = sub_dir / "rel_sig.bw"
@@ -660,7 +622,10 @@ def test_given_track_config_validation_and_overrides(tmp_path):
     yaml_path.write_text(
         yaml.safe_dump(
             {
-                "genomeParams": {"chromSizesFile": str(sizes_file), "useBlacklist": False},
+                "genomeParams": {
+                    "chromSizesFile": str(sizes_file),
+                    "useBlacklist": False,
+                },
                 "inputParams": {
                     "signalTrack": "rel_sig.bw",
                     "sigmaTrack": "rel_sd.bw",
@@ -678,12 +643,10 @@ def test_given_track_config_validation_and_overrides(tmp_path):
         {"inputParams": {"signalTrack": str(rel_sig), "sigmaTrack": str(rel_sd)}},
         ["inputParams.signalTrack=override.bw"],
     )
-    assert Path(overridden["inputParams"]["signalTrack"]) == (Path.cwd() / "override.bw").resolve()
-
-
-# ---------------------------------------------------------------------------
-# End-to-end run_rocco tests (BigWig, bedGraph, budget modes, Choice 1, CLI)
-# ---------------------------------------------------------------------------
+    assert (
+        Path(overridden["inputParams"]["signalTrack"])
+        == (Path.cwd() / "override.bw").resolve()
+    )
 
 
 @pytest.mark.correctness
@@ -691,12 +654,14 @@ def test_run_rocco_given_tracks_end_to_end_bigwig_and_bedgraph(tmp_path):
     rng = np.random.default_rng(77)
     step_bp = 100
     chrom_sizes = {"chr1": 600_000, "chr2": 400_000, "chrNull": 300_000}
-    peaks_c1 = [(40_000 + k * 50_000, 40_000 + k * 50_000 + 2_500, 5.5) for k in range(10)]
-    peaks_c2 = [(60_000 + k * 90_000, 60_000 + k * 90_000 + 2_500, 5.5) for k in range(3)]
-    peak_specs = {"chr1": peaks_c1, "chr2": peaks_c2, "chrNull": []}
-    true_bed = [
-        (c, s, e) for c, plist in peak_specs.items() for (s, e, _) in plist
+    peaks_c1 = [
+        (40_000 + k * 50_000, 40_000 + k * 50_000 + 2_500, 5.5) for k in range(10)
     ]
+    peaks_c2 = [
+        (60_000 + k * 90_000, 60_000 + k * 90_000 + 2_500, 5.5) for k in range(3)
+    ]
+    peak_specs = {"chr1": peaks_c1, "chr2": peaks_c2, "chrNull": []}
+    true_bed = [(c, s, e) for c, plist in peak_specs.items() for (s, e, _) in plist]
 
     sig_map, sd_map = _plant_synthetic_tracks(
         rng,
@@ -743,7 +708,6 @@ def test_run_rocco_given_tracks_end_to_end_bigwig_and_bedgraph(tmp_path):
     )
     called_bw = _load_bed3(Path(out_bw["outputFile"]))
     assert _interval_jaccard(called_bw, true_bed) > 0.85
-    # pure null chromosome calls zero peaks
     assert all(c != "chrNull" for c, _, _ in called_bw)
     assert Path(out_bw["narrowPeakFile"]).is_file()
     assert Path(out_bw["broadPeakFile"]).is_file()
@@ -756,10 +720,11 @@ def test_run_rocco_given_tracks_end_to_end_bigwig_and_bedgraph(tmp_path):
     assert "lfdr<0.5" in sens_text
     assert out_bw["normalization"]["method"] == "NONE"
 
-    # check narrowPeak summits and HAC significance
     np_lines = [
         ln.strip().split("\t")
-        for ln in Path(out_bw["narrowPeakFile"]).read_text(encoding="utf-8").splitlines()
+        for ln in Path(out_bw["narrowPeakFile"])
+        .read_text(encoding="utf-8")
+        .splitlines()
         if ln.strip()
     ]
     assert len(np_lines) == len(called_bw)
@@ -767,9 +732,8 @@ def test_run_rocco_given_tracks_end_to_end_bigwig_and_bedgraph(tmp_path):
         start, end = int(row[1]), int(row[2])
         summit_off = int(row[9])
         assert 0 <= summit_off < (end - start)
-        assert float(row[7]) > 2.0  # -log10(p) > 2
+        assert float(row[7]) > 2.0
 
-    # bedGraph.gz + lowMemory=True matches BigWig output closely
     out_bg = run_rocco(
         {
             "experimentName": "given_bg",
@@ -791,11 +755,12 @@ def test_run_rocco_given_tracks_empirical_bg_var_rescues_underdispersed_sigma(
     rng = np.random.default_rng(101)
     step_bp = 100
     chrom_sizes = {"chr1": 500_000, "chrNull": 400_000}
-    peaks_c1 = [(40_000 + k * 60_000, 40_000 + k * 60_000 + 2_000, 6.0) for k in range(6)]
+    peaks_c1 = [
+        (40_000 + k * 60_000, 40_000 + k * 60_000 + 2_000, 6.0) for k in range(6)
+    ]
     peak_specs = {"chr1": peaks_c1, "chrNull": []}
     true_bed = [("chr1", s, e) for s, e, _ in peaks_c1]
 
-    # omitted additive shared background variance tau_bg^2 = 4.0 on top of technical sigma
     sig_map, sd_map = _plant_synthetic_tracks(
         rng, chrom_sizes, step_bp, peak_specs, extra_bg_var=4.0
     )
@@ -820,7 +785,10 @@ def test_run_rocco_given_tracks_empirical_bg_var_rescues_underdispersed_sigma(
     with caplog.at_level("WARNING", logger="rocco.rocco"):
         out_fixed = run_rocco(
             {
-                "genomeParams": {"chromSizesFile": str(sizes_file), "useBlacklist": False},
+                "genomeParams": {
+                    "chromSizesFile": str(sizes_file),
+                    "useBlacklist": False,
+                },
                 "inputParams": {"signalTrack": str(sig_bg), "sigmaTrack": str(sd_bg)},
                 "countingParams": {"intervalSizeBP": step_bp},
                 "peakParams": {
@@ -850,15 +818,15 @@ def test_run_rocco_given_tracks_empirical_bg_var_rescues_underdispersed_sigma(
     )
     called_fixed = _load_bed3(Path(out_fixed["outputFile"]))
     called_emp = _load_bed3(Path(out_emp["outputFile"]))
-    # fixed tau_bg=0 overcalls badly under omitted background variance while empirical rescues recovery
     j_fixed = _interval_jaccard(called_fixed, true_bed)
     j_emp = _interval_jaccard(called_emp, true_bed)
     assert j_emp > 0.85
     assert j_emp > j_fixed + 0.30
     assert all(c != "chrNull" for c, _, _ in called_emp)
 
-    # undetrended run skips invariant baselineWindowBP axis in sensitivity TSV
-    sens_lines = Path(out_emp["sensitivityFile"]).read_text(encoding="utf-8").splitlines()
+    sens_lines = (
+        Path(out_emp["sensitivityFile"]).read_text(encoding="utf-8").splitlines()
+    )
     axes = {ln.split("\t")[1] for ln in sens_lines[1:] if ln.strip()}
     assert "baselineWindowBP" not in axes
     assert "gamma" in axes
@@ -871,11 +839,14 @@ def test_run_rocco_given_tracks_budget_modes_small_units_and_cli(tmp_path):
     step_bp = 100
     chrom_sizes = {"chr1": 300_000, "chr2": 300_000}
     peak_specs = {
-        "chr1": [(50_000, 52_000, 6.0), (150_000, 152_000, 6.0), (220_000, 222_000, 6.0)],
+        "chr1": [
+            (50_000, 52_000, 6.0),
+            (150_000, 152_000, 6.0),
+            (220_000, 222_000, 6.0),
+        ],
         "chr2": [(100_000, 102_000, 6.0)],
     }
     true_bed = [(c, s, e) for c, pl in peak_specs.items() for s, e, _ in pl]
-    # tiny user units (~1e-3) to verify minPeakScore=0.0 default does not drop peaks
     sig_map, sd_map = _plant_synthetic_tracks(
         rng, chrom_sizes, step_bp, peak_specs, unit_scale=1.0e-3
     )
@@ -897,7 +868,6 @@ def test_run_rocco_given_tracks_budget_modes_small_units_and_cli(tmp_path):
         ],
     )
 
-    # explicit selectionPenalty + small units
     out_pen = run_rocco(
         {
             "genomeParams": {"chromSizesFile": str(sizes_file), "useBlacklist": False},
@@ -917,7 +887,6 @@ def test_run_rocco_given_tracks_budget_modes_small_units_and_cli(tmp_path):
     assert _interval_jaccard(called_pen, true_bed) > 0.85
     assert len(np_pen) == len(called_pen)
 
-    # explicit flat budget
     out_flat = run_rocco(
         {
             "genomeParams": {"chromSizesFile": str(sizes_file), "useBlacklist": False},
@@ -936,12 +905,14 @@ def test_run_rocco_given_tracks_budget_modes_small_units_and_cli(tmp_path):
     assert Path(out_flat["narrowPeakFile"]).is_file()
     assert len(_load_bed3(Path(out_flat["outputFile"]))) >= 4
 
-    # explicit proportional budget via CLI main()
     yaml_cfg = tmp_path / "cli_run.yaml"
     yaml_cfg.write_text(
         yaml.safe_dump(
             {
-                "genomeParams": {"chromSizesFile": str(sizes_file), "useBlacklist": False},
+                "genomeParams": {
+                    "chromSizesFile": str(sizes_file),
+                    "useBlacklist": False,
+                },
                 "inputParams": {"signalTrack": str(sig_bg), "sigmaTrack": str(sd_bg)},
                 "countingParams": {"intervalSizeBP": step_bp},
                 "peakParams": {
@@ -961,11 +932,12 @@ def test_run_rocco_given_tracks_budget_modes_small_units_and_cli(tmp_path):
 
 
 @pytest.mark.correctness
-def test_given_reader_uncovered_signal_idempotent_read_and_multichunk(tmp_path, monkeypatch):
+def test_given_reader_uncovered_signal_idempotent_read_and_multichunk(
+    tmp_path, monkeypatch
+):
     import rocco.given as rg
 
     chrom_sizes = {"chr1": 1050}
-    # signal has an uncovered gap [200, 300) where sigma is covered and positive
     sig_recs = [(0, 200, 10.0), (300, 1050, 10.0)]
     sd_recs = [(0, 1050, 1.0)]
     sig_bg = _write_bedgraph(
@@ -994,10 +966,11 @@ def test_given_reader_uncovered_signal_idempotent_read_and_multichunk(tmp_path, 
     ) as reader:
         t_bw_multi = reader.readChromosome("chr1", 1050)
 
-    assert t_bg_first is not None and t_bg_second is not None and t_bg_release is not None
+    assert (
+        t_bg_first is not None and t_bg_second is not None and t_bg_release is not None
+    )
     assert t_bg_after is None
     assert t_bw_single is not None and t_bw_multi is not None
-    # uncovered signal bin [200, 300) must be masked identically in bedGraph and BigWig
     assert not t_bg_first["mappableMask"][2]
     assert np.array_equal(t_bg_first["mappableMask"], t_bw_single["mappableMask"])
     assert np.allclose(t_bg_first["signalVec"], t_bw_single["signalVec"])
@@ -1010,7 +983,6 @@ def test_given_reader_uncovered_signal_idempotent_read_and_multichunk(tmp_path, 
 def test_given_two_sided_bg_var_min_effect_null_scale_short_nulls_and_tiny_units():
     rng = np.random.default_rng(404)
 
-    # two-sided differential contrast should not inflate empirical tau_bg^2
     for true_tau_sq in (0.0, 1.0):
         sd = rng.uniform(0.4, 1.6, size=40_000)
         tot = np.sqrt(sd * sd + true_tau_sq)
@@ -1021,25 +993,39 @@ def test_given_two_sided_bg_var_min_effect_null_scale_short_nulls_and_tiny_units
         est = estimateGivenBgSharedVar(y, sd)
         assert abs(est - true_tau_sq) < 0.18
 
-    # heteroscedastic sigma + minEffect > 0 must keep bgNullScale calibrated near 1.0
     sd_h = rng.uniform(0.2, 2.0, size=20_000)
     y_h = rng.normal(0.0, sd_h)
     y_h[5000:5030] += 8.0 * sd_h[5000:5030]
     _, det_zero = scoreGivenLoci(
-        y_h, sd_h, 100, detrend=False, scoreMode="wald", minEffect=0.0, returnDetails=True
+        y_h,
+        sd_h,
+        100,
+        detrend=False,
+        scoreMode="wald",
+        minEffect=0.0,
+        returnDetails=True,
     )
     _, det_shift = scoreGivenLoci(
-        y_h, sd_h, 100, detrend=False, scoreMode="wald", minEffect=2.0, returnDetails=True
+        y_h,
+        sd_h,
+        100,
+        detrend=False,
+        scoreMode="wald",
+        minEffect=2.0,
+        returnDetails=True,
     )
     assert np.isclose(det_shift["bgNullScale"], det_zero["bgNullScale"], atol=1.0e-6)
     assert 0.90 < det_shift["bgNullScale"] < 1.05
 
-    # exact scale invariance even below 1e-12
     s_ref, d_ref = scoreGivenLoci(
         y_h, sd_h, 100, detrend=False, bgSharedVar="empirical", returnDetails=True
     )
     b_ref = estimateGivenTrackBudgets(
-        {"chr1": summarizeGivenBudgetTrack(y_h, sd_h, detrend=False, bgSharedVar="empirical")}
+        {
+            "chr1": summarizeGivenBudgetTrack(
+                y_h, sd_h, detrend=False, bgSharedVar="empirical"
+            )
+        }
     )["chr1"]["budgetFraction"]
     s_tiny, d_tiny = scoreGivenLoci(
         1.0e-18 * y_h,
@@ -1060,15 +1046,18 @@ def test_given_two_sided_bg_var_min_effect_null_scale_short_nulls_and_tiny_units
     assert np.isclose(d_tiny["bgNullScale"], d_ref["bgNullScale"], atol=1.0e-6)
     assert np.isclose(b_tiny, b_ref, rtol=1.0e-6, atol=1.0e-6)
 
-    # short pure-null contigs stay zeroed while HDR scale grid covers extreme SNR
     sd_act = rng.uniform(0.5, 1.5, size=20_000)
     y_act = rng.normal(0.0, sd_act)
     y_act[:600] += 5.0 * sd_act[:600]
-    short_null_summs = {"chrAct": summarizeGivenBudgetTrack(y_act, sd_act, detrend=False)}
+    short_null_summs = {
+        "chrAct": summarizeGivenBudgetTrack(y_act, sd_act, detrend=False)
+    }
     for idx in range(10):
         sd_n = rng.uniform(0.5, 1.5, size=1_000)
         y_n = rng.normal(0.0, sd_n)
-        short_null_summs[f"chrNull{idx}"] = summarizeGivenBudgetTrack(y_n, sd_n, detrend=False)
+        short_null_summs[f"chrNull{idx}"] = summarizeGivenBudgetTrack(
+            y_n, sd_n, detrend=False
+        )
     eb_short = estimateGivenTrackBudgets(short_null_summs)
     for idx in range(10):
         assert eb_short[f"chrNull{idx}"]["budgetFraction"] == 0.0
@@ -1087,13 +1076,14 @@ def test_run_rocco_given_composite_prob_scale_invariance_and_warnings(tmp_path, 
     rng = np.random.default_rng(505)
     step_bp = 100
     chrom_sizes = {"chr1": 400_000, "chrNull": 300_000}
-    peaks_c1 = [(50_000 + k * 50_000, 50_000 + k * 50_000 + 2_000, 6.0) for k in range(6)]
+    peaks_c1 = [
+        (50_000 + k * 50_000, 50_000 + k * 50_000 + 2_000, 6.0) for k in range(6)
+    ]
     peak_specs = {"chr1": peaks_c1, "chrNull": []}
     true_bed = [("chr1", s, e) for s, e, _ in peaks_c1]
     base_sig, base_sd = _plant_synthetic_tracks(rng, chrom_sizes, step_bp, peak_specs)
     sizes_file = _write_chrom_sizes(tmp_path / "sizes.tsv", chrom_sizes)
 
-    # composite and prob modes stay scale-invariant across 1e-3, 1.0, and 1e3 in peakMode="both"
     for mode in ("composite", "prob"):
         beds_by_scale = {}
         broads_by_scale = {}
@@ -1116,7 +1106,10 @@ def test_run_rocco_given_composite_prob_scale_invariance_and_warnings(tmp_path, 
             )
             out = run_rocco(
                 {
-                    "genomeParams": {"chromSizesFile": str(sizes_file), "useBlacklist": False},
+                    "genomeParams": {
+                        "chromSizesFile": str(sizes_file),
+                        "useBlacklist": False,
+                    },
                     "inputParams": {"signalTrack": str(sig_p), "sigmaTrack": str(sd_p)},
                     "countingParams": {"intervalSizeBP": step_bp},
                     "peakParams": {
@@ -1125,7 +1118,9 @@ def test_run_rocco_given_composite_prob_scale_invariance_and_warnings(tmp_path, 
                         "scoreMode": mode,
                         "peakMode": "both",
                     },
-                    "outputParams": {"outputPrefix": str(tmp_path / f"run_{mode}_{scale:g}")},
+                    "outputParams": {
+                        "outputPrefix": str(tmp_path / f"run_{mode}_{scale:g}")
+                    },
                 }
             )
             called = _load_bed3(Path(out["outputFile"]))
@@ -1137,13 +1132,15 @@ def test_run_rocco_given_composite_prob_scale_invariance_and_warnings(tmp_path, 
         assert beds_by_scale[1.0e-3] == beds_by_scale[1.0] == beds_by_scale[1.0e3]
         assert broads_by_scale[1.0e-3] == broads_by_scale[1.0] == broads_by_scale[1.0e3]
 
-    # pre-shrunk track with scoreBgSharedVar=empirical warns on conservative sigma and skips tile-floor warning
     shrunk_sig = rng.normal(0.0, 0.45, size=2_000)
     shrunk_sig[500:520] += 5.0
     shrunk_sizes = _write_chrom_sizes(tmp_path / "shrunk_sizes.tsv", {"chr1": 200_000})
     shrunk_sig_p = _write_bedgraph(
         tmp_path / "shrunk_sig.bedGraph",
-        [("chr1", i * step_bp, (i + 1) * step_bp, float(v)) for i, v in enumerate(shrunk_sig)],
+        [
+            ("chr1", i * step_bp, (i + 1) * step_bp, float(v))
+            for i, v in enumerate(shrunk_sig)
+        ],
     )
     shrunk_sd_p = _write_bedgraph(
         tmp_path / "shrunk_sd.bedGraph",
@@ -1153,8 +1150,14 @@ def test_run_rocco_given_composite_prob_scale_invariance_and_warnings(tmp_path, 
     with caplog.at_level("WARNING", logger="rocco.rocco"):
         res_shrunk = run_rocco(
             {
-                "genomeParams": {"chromSizesFile": str(shrunk_sizes), "useBlacklist": False},
-                "inputParams": {"signalTrack": str(shrunk_sig_p), "sigmaTrack": str(shrunk_sd_p)},
+                "genomeParams": {
+                    "chromSizesFile": str(shrunk_sizes),
+                    "useBlacklist": False,
+                },
+                "inputParams": {
+                    "signalTrack": str(shrunk_sig_p),
+                    "sigmaTrack": str(shrunk_sd_p),
+                },
                 "countingParams": {"intervalSizeBP": step_bp},
                 "peakParams": {
                     "lengthScaleBP": 500,

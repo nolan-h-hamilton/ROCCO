@@ -459,9 +459,7 @@ def score_peaks_from_gls(
     See ref: Shumway and Stoffer (2017), Eq. (1.35), p. 27, and Eq. (A.39), p. 481 (variance of the sample mean)
     """
     totalTestsVal = (
-        None
-        if totalTests is None
-        else checkInt(totalTests, "totalTests", minVal=1)
+        None if totalTests is None else checkInt(totalTests, "totalTests", minVal=1)
     )
     scanMinWidthBPVal = (
         None
@@ -761,7 +759,9 @@ def score_peaks_from_gls(
                 f"{sigValsOutVec[idx]}\t{negLog10PVec[idx]}\t{negLog10QVec[idx]}\t"
                 f"{int(offsetsVec[idx])}\n"
             )
-    logger.debug("GLS-scored narrowPeak output written to %s (%d peaks)", outPath, nPeaks)
+    logger.debug(
+        "GLS-scored narrowPeak output written to %s (%d peaks)", outPath, nPeaks
+    )
     return sigValsVec, bed6ScoresVec, pvalsVec, qvalsVec
 
 
@@ -769,7 +769,10 @@ def score_peaks(
     sources: str | Path | Sequence[str | Path | ccounts.SourceSpec],
     peakFile: str | Path,
     *,
-    controlSources: str | Path | Sequence[str | Path | ccounts.SourceSpec] | None = None,
+    controlSources: str
+    | Path
+    | Sequence[str | Path | ccounts.SourceSpec]
+    | None = None,
     outputFile: str | Path = "scored_peaks.narrowPeak",
     countMatrixFile: str | Path | None = None,
     countOptions: ccounts.CountOptions | None = None,
@@ -1218,7 +1221,9 @@ def score_peaks(
             glsTracks[chrom] = glsEntry
 
     if not glsTracks:
-        raise ValueError("No chromosome tracks contained data for standalone peak scoring")
+        raise ValueError(
+            "No chromosome tracks contained data for standalone peak scoring"
+        )
 
     if countMatrixFile is not None and rawCountsMat is not None:
         _writeCountMatrixTSV(countMatrixFile, peakNames, treatmentIDs, rawCountsMat)

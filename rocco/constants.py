@@ -25,7 +25,6 @@ from ._checking import checkBool, checkExistingFile, checkFloat
 
 
 def rightTruncNormalSdScale(q: float) -> float:
-    """Compute exact SD inflation factor for a right-truncated standard normal at quantile q."""
     qVal = checkFloat(q, "q", minVal=0.0, minStrict=True, maxVal=1.0, maxStrict=True)
     zq = float(stats.norm.ppf(qVal))
     lam = float(stats.norm.pdf(zq) / qVal)
@@ -33,21 +32,25 @@ def rightTruncNormalSdScale(q: float) -> float:
     return float(1.0 / math.sqrt(max(varTrunc, 1.0e-12)))
 
 
-_DEFAULT_GAMMA: float = 1.0 # peakParams.gamma
+_DEFAULT_GAMMA: float = 1.0  # peakParams.gamma
 _GAMMA_REFERENCE_BIN_BP: int = 100
-_DEFAULT_SCALE_MULTIPLIER: float = 8.0 # peakParams.scaleMultiplier
-_DEFAULT_SCORE_MODE: str = "student" # peakParams.scoreMode
-_VALID_SCORE_MODES: frozenset[str] = frozenset(
-    {"wald", "student", "composite", "prob"}
+_DEFAULT_SCALE_MULTIPLIER: float = 8.0  # peakParams.scaleMultiplier
+_DEFAULT_SCORE_MODE: str = "student"  # peakParams.scoreMode
+_VALID_SCORE_MODES: frozenset[str] = frozenset({"wald", "student", "composite", "prob"})
+_DEFAULT_SCORE_SHOT_NOISE: bool = True  # peakParams.scoreShotNoise
+_DEFAULT_SCORE_COMPOSITE_WEIGHTS: tuple[float, float, float] = (
+    1.0,
+    1.0,
+    1.0,
+)  # peakParams.scoreCompositeWeights
+_DEFAULT_SCORE_COMPOSITE_THRESHOLD: float = 0.0  # peakParams.scoreCompositeThreshold
+_DEFAULT_SCORE_PROB_THRESHOLD: float = 0.0  # peakParams.scoreProbThreshold
+_DEFAULT_MIN_PEAK_SCORE: float = 0.01  # peakParams.minPeakScore
+_DEFAULT_BROAD_UNSEEDED_QVALUE: float = 0.01  # peakParams.broadUnseededQValue
+_DEFAULT_BROAD_WEAK_Z: float = float(stats.norm.ppf(0.90))  # peakParams.broadWeakZ
+_DEFAULT_BROAD_PARENT_GAMMA_MULTIPLIER: float = (
+    2.0  # this scales the parent gamma, not absolute
 )
-_DEFAULT_SCORE_SHOT_NOISE: bool = True # peakParams.scoreShotNoise
-_DEFAULT_SCORE_COMPOSITE_WEIGHTS: tuple[float, float, float] = (1.0, 1.0, 1.0) # peakParams.scoreCompositeWeights
-_DEFAULT_SCORE_COMPOSITE_THRESHOLD: float = 0.0 # peakParams.scoreCompositeThreshold
-_DEFAULT_SCORE_PROB_THRESHOLD: float = 0.0 # peakParams.scoreProbThreshold
-_DEFAULT_MIN_PEAK_SCORE: float = 0.01 # peakParams.minPeakScore
-_DEFAULT_BROAD_UNSEEDED_QVALUE: float = 0.01 # peakParams.broadUnseededQValue
-_DEFAULT_BROAD_WEAK_Z: float = float(stats.norm.ppf(0.90)) # peakParams.broadWeakZ
-_DEFAULT_BROAD_PARENT_GAMMA_MULTIPLIER: float = 2.0 # this scales the parent gamma, not absolute
 _DEFAULT_BROAD_MAX_GAP_CAP_BP: int = 20_000
 _DEFAULT_ACF_MAX_LAG_BP: int = 25_000
 _PROB_DP_EXCESS_REF: float = 2.0

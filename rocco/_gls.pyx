@@ -1112,7 +1112,7 @@ cdef void _fitStratumLogVarPooledC(
             dSmMat[a, k - 1] = 0.25 * dRawMat[a, k - 2] + 0.75 * dRawMat[a, k - 1]
             varDSmMat[a, k - 1] = 0.0625 * varDRawMat[a, k - 2] + 0.5625 * varDRawMat[a, k - 1]
 
-    # compute EB dispersion over valid non-zero strata
+    # compute EB dispersion over nonzero strata
     numTau = 0.0
     denTauSum = 0.0
     for s in range(k):
@@ -1743,15 +1743,15 @@ cdef void _bgScoreAutocorrC(
     anchorCountOutPtr[0] = 0
     nullCenterOutPtr[0] = 0.0
     nullScaleOutPtr[0] = 1.0
-    if n < 4 or nValid < 4 or dMax <= 0:
+    if nValid < 4:
         return
 
-    # step over valid indices to keep background coverage
+    # step over indices to keep background coverage
     lagStride = nValid // maxPairs if nValid > maxPairs else 1
     if lagStride < 1:
         lagStride = 1
 
-    # pass 1: estimate mean background score over sampled valid sites <= bgCut
+    # pass 1: estimate mean background score over sampled sites <= bgCut
     t = 0
     while t < nValid:
         i = validIdxVec[t]
@@ -2602,9 +2602,9 @@ def scoreCenteredGls(
     cdef double[::1] vLocView = np.empty(mAct, dtype=np.float64)
     cdef double[::1] e2TotView = np.empty(mAct, dtype=np.float64)
 
-    cdef int k, kCap = max(nStrata, 1)
+    cdef int k, kCap = nStrata
     cdef double[::1] countsView = np.empty(kCap, dtype=np.float64)
-    cdef long long[::1] infoBufView = np.empty(max(subIdxVec.shape[0], 1), dtype=np.int64)
+    cdef long long[::1] infoBufView = np.empty(subIdxVec.shape[0], dtype=np.int64)
     cdef uint8_t[::1] deadLocusValidView
     cdef int64_t nDeadLoci = 0
     cdef Py_ssize_t nSubTotal = subIdxVec.shape[0], nInfoSub = 0, sPos, vPos
@@ -2614,9 +2614,9 @@ def scoreCenteredGls(
         and nValid >= DEAD_LOCI_MIN_VALID
         and (maskU8Vec is None or nMaskValid >= DEAD_LOCI_MIN_VALID)
     )
-    deadLocusValidU8Vec = np.zeros(max(nValid, 1), dtype=np.uint8)
+    deadLocusValidU8Vec = np.zeros(nValid, dtype=np.uint8)
     deadLocusValidView = deadLocusValidU8Vec
-    if canDetectDeadLoci and nSubTotal > 0:
+    if canDetectDeadLoci:
         with nogil:
             nDeadLoci = detectDeadLoci2d(
                 &zView[0, 0],
@@ -2653,7 +2653,7 @@ def scoreCenteredGls(
                 if deadLocusValidView[vPos] != 0:
                     deadLocusMaskView[validIdxView[vPos]] = 1
     cdef long long[::1] fitSubIdxView = fitSubIdxVec
-    cdef long long[::1] infoPosView = np.empty(max(fitSubIdxVec.shape[0], 1), dtype=np.int64)
+    cdef long long[::1] infoPosView = np.empty(fitSubIdxVec.shape[0], dtype=np.int64)
     cdef double[:, ::1] e2SumView = np.empty((mAct, kCap), dtype=np.float64)
     cdef double[::1] qSumView = np.empty(kCap, dtype=np.float64)
     cdef double[::1] ratioSumView = np.empty(mAct, dtype=np.float64)
@@ -2667,7 +2667,7 @@ def scoreCenteredGls(
     cdef long long[::1] stSubView = stSubVec
 
     # step 1b: stratified quasi-REML on informative loci
-    if mAct > 2 and fitSubIdxVec.shape[0] > 0 and k > 0:
+    if mAct > 2:
         with nogil:
             _quasiRemlScalesStratifiedC(
                 zView, activeIdxView, fitSubIdxView, stSubView, k,

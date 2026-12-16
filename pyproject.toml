@@ -53,6 +53,12 @@ rocco = "rocco.rocco:main"
 [project.urls]
 Homepage = "https://github.com/nolan-h-hamilton/rocco"
 
+[dependency-groups]
+dev = ["ruff==0.17.7"]
+
+[tool.ruff]
+include = ["rocco/**/*.py", "tests/**/*.py", "setup.py"]
+
 [tool.setuptools.packages.find]
 include = ["rocco", "rocco.*"]
 namespaces = false

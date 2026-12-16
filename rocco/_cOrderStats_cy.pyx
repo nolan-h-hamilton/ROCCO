@@ -153,14 +153,13 @@ def rollingMedian1d(values, Py_ssize_t windowBins, validMask=None, str endMode="
     if maskU8 is not None:
         maskView = maskU8
         maskPtr = &maskView[0]
-        # check that valid entries are finite
         with nogil:
             for i in range(n):
                 if maskPtr[i] != 0 and not isfinite(srcView[i]):
                     validFinite = 0
                     break
         if validFinite == 0:
-            raise ValueError("`values` contains non-finite values on valid loci")
+            raise ValueError("`values` contains non-finite values on loci")
 
     outVec = np.empty(n, dtype=np.float64)
     cdef double[::1] outView = outVec

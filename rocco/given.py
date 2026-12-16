@@ -73,6 +73,8 @@ _LOWER_TAIL_TRIM_SIGMA: float = 3.5
 _TRUNC_HALF_NORM_MEDIAN: float = float(
     special.ndtri(0.25 + 0.5 * float(special.ndtr(_LOWER_TAIL_TRIM_SIGMA)))
 )
+_BG_VAR_BISECT_ITERS: int = 40
+_BG_VAR_BOUND_FACTOR: float = 4.0
 _LOG_TWO: float = math.log(2.0)
 _SQRT_TWO: float = math.sqrt(2.0)
 _INV_SQRT_TWO: float = 1.0 / _SQRT_TWO
@@ -329,9 +331,7 @@ class GivenTrackReader:
         sigRes = self._fetchTrackChrom(
             chrom, chromLenVal, isSigma=False, release=release
         )
-        sdRes = self._fetchTrackChrom(
-            chrom, chromLenVal, isSigma=True, release=release
-        )
+        sdRes = self._fetchTrackChrom(chrom, chromLenVal, isSigma=True, release=release)
         if sigRes is None or sdRes is None:
             return None
 
@@ -392,12 +392,14 @@ def estimateGivenBgSharedVar(
     *,
     maxFitLoci: int = _DEFAULT_BUDGET_SUBSAMPLE,
 ) -> float:
-    """Estimate residual background variance tau_bg^2 matching lower-tail null spread to unit scale.
+    r"""Estimate residual background variance
 
-    Finds ``tau_bg^2 >= 0`` such that the robust lower-tail scale of
-    ``(mu_0 - y_i) / sqrt(sigma_i^2 + tau_bg^2)`` equals ``1.0`` across valid loci
-    below the empirical null mode ``mu_0``. Reduces to ``max(0, s_bg^2 - sigma^2)``
-    when ``sigma_i`` is constant and remains exact under heteroscedastic ``sigma_i``.
+    Finds :math:`\tau_{\text{bg}}^2 \ge 0` to satisfy
+
+    .. math::
+
+       \frac{\mu_0 - y_i}{\sqrt{\sigma_i^2 + \tau_{\text{bg}}^2}} = 1.0
+
     """
     yArrVec = check1dArray(signalVec, "signalVec", dtype=np.float64, allowEmpty=True)
     sArrVec = check1dArray(sigmaVec, "sigmaVec", dtype=np.float64, allowEmpty=True)
@@ -458,16 +460,22 @@ def estimateGivenBgSharedVar(
     if _lowerTailScale(0.0) <= 1.0:
         return 0.0
 
-    # bound root tau^2 > 0 where lower-tail scale crosses 1 and bisect
+    # bound tau > 0 where lower-tail scale crosses 1 and bisect
     low = 0.0
     medDScale = float(np.median(dVec) / _NORM_PPF_75)
-    high = max(4.0 * medDScale * medDScale, 4.0 * float(np.median(sSqVec)), 1.0)
+
+    # initial guess
+    high = max(
+        _BG_VAR_BOUND_FACTOR * (medDScale * medDScale),
+        _BG_VAR_BOUND_FACTOR * float(np.median(sSqVec)),
+        1.0,
+    )
     while _lowerTailScale(high) > 1.0 and high < 1.0e14:
-        high *= 4.0
+        high *= _BG_VAR_BOUND_FACTOR
     if _lowerTailScale(high) > 1.0:
         return float(high * scaleRef * scaleRef)
 
-    for _ in range(40):
+    for _ in range(_BG_VAR_BISECT_ITERS):
         mid = 0.5 * (low + high)
         if _lowerTailScale(mid) > 1.0:
             low = mid
@@ -566,9 +574,7 @@ def scoreGivenLoci(
         raise ValueError("`sigmaVec` entries must be non-negative")
 
     minEffVal = (
-        0.0
-        if minEffect is None
-        else checkFloat(minEffect, "minEffect", minVal=0.0)
+        0.0 if minEffect is None else checkFloat(minEffect, "minEffect", minVal=0.0)
     )
     compWeightsVec = check1dArray(
         compositeWeights,
@@ -591,9 +597,7 @@ def scoreGivenLoci(
     userMaskVec = checkBoolMask(
         validMask, expectedLen=n, name="validMask", allowNone=True
     )
-    effValidMaskVec = (
-        np.isfinite(sigArrVec) & np.isfinite(sdArrVec) & (sdArrVec > 0.0)
-    )
+    effValidMaskVec = np.isfinite(sigArrVec) & np.isfinite(sdArrVec) & (sdArrVec > 0.0)
     if userMaskVec is not None:
         effValidMaskVec = effValidMaskVec & userMaskVec
 
@@ -651,9 +655,7 @@ def scoreGivenLoci(
         (meanVec - statMinEff) / denomVec, dtype=np.float64
     )
     if scoreModeVal == "prob":
-        scoresVec = np.ascontiguousarray(
-            special.ndtr(statScoresVec), dtype=np.float64
-        )
+        scoresVec = np.ascontiguousarray(special.ndtr(statScoresVec), dtype=np.float64)
     elif scoreModeVal == "composite":
         scoresVec = np.ascontiguousarray(
             _applyCompositeScore1d(
@@ -702,7 +704,9 @@ def scoreGivenLoci(
         return scoresVec
 
     validSdVec = workSdVec[effValidMaskVec]
-    medSigmaSq = float(np.median(validSdVec * validSdVec)) if validSdVec.size > 0 else 0.0
+    medSigmaSq = (
+        float(np.median(validSdVec * validSdVec)) if validSdVec.size > 0 else 0.0
+    )
     sharedBgIcc = (
         float(tauBgSq / (medSigmaSq + tauBgSq))
         if (medSigmaSq + tauBgSq) > 0.0 and tauBgSq > 0.0
@@ -726,7 +730,9 @@ def scoreGivenLoci(
         "standard_error": workSdVec,
         "effectiveStandardError": effSdVec,
         "min_effect": float(minEffVal),
-        "bgScoreAutocorrVec": np.asarray(acMeta["bgScoreAutocorrVec"], dtype=np.float64),
+        "bgScoreAutocorrVec": np.asarray(
+            acMeta["bgScoreAutocorrVec"], dtype=np.float64
+        ),
         "bgScoreSampleCount": int(acMeta["bgScoreSampleCount"]),
         "bgNullCenter": float(acMeta["bgNullCenter"]),
         "bgNullScale": float(acMeta["bgNullScale"]),
@@ -753,7 +759,7 @@ def summarizeGivenBudgetTrack(
     probeWindowsBP: Sequence[int] | None = None,
     probeMaxSubsample: int = _DEFAULT_PROBE_MAX_SUBSAMPLE,
 ) -> dict[str, Any]:
-    """Extract subsampled valid signal and effective SD vectors for joint EB budget estimation."""
+
     sigArrVec = check1dArray(signalVec, "signalVec", dtype=np.float64, allowEmpty=False)
     sdArrVec = check1dArray(sigmaVec, "sigmaVec", dtype=np.float64, allowEmpty=False)
     checkSameLength(sigArrVec, sdArrVec, "signalVec", "sigmaVec")
@@ -965,7 +971,10 @@ def _halfNormalLogLikRatioMat(
     if np.any(posMask):
         uPos = uMat[posMask]
         outMat[posMask] = (
-            _LOG_TWO + logScaleMat[posMask] + 0.5 * (uPos * uPos) + special.log_ndtr(uPos)
+            _LOG_TWO
+            + logScaleMat[posMask]
+            + 0.5 * (uPos * uPos)
+            + special.log_ndtr(uPos)
         )
     return outMat
 
@@ -983,9 +992,7 @@ def _buildHalfNormalScaleGrid(
 
     posMask = allY > 0.0
     if np.any(posMask):
-        posExcessVec = np.sqrt(
-            np.maximum(allY[posMask] ** 2 - allS[posMask] ** 2, 0.0)
-        )
+        posExcessVec = np.sqrt(np.maximum(allY[posMask] ** 2 - allS[posMask] ** 2, 0.0))
         qHigh = float(np.quantile(posExcessVec, 0.999))
         omegaMax = max(4.0 * omegaMin, 1.5 * qHigh)
     else:
@@ -1127,9 +1134,7 @@ def estimateGivenTrackBudgets(
         rowMaxList.append(rowMaxVec)
         b0List.append(np.ascontiguousarray(np.exp(-rowMaxVec), dtype=np.float64))
         bMatList.append(
-            np.ascontiguousarray(
-                np.exp(llrMat - rowMaxVec[:, None]), dtype=np.float64
-            )
+            np.ascontiguousarray(np.exp(llrMat - rowMaxVec[:, None]), dtype=np.float64)
         )
 
     def _emStep(
@@ -1307,9 +1312,7 @@ def estimateGivenTrackBudgets(
             "bgSharedVarMode": str(st.get("bgSharedVarMode", "fixed")),
             "sharedBackgroundSd": shBgSd,
             "sharedBackgroundIcc": float(st.get("sharedBackgroundIcc", 0.0)),
-            "sharedBackgroundToSigmaRatio": (
-                shBgSd / medSig if medSig > 0.0 else 0.0
-            ),
+            "sharedBackgroundToSigmaRatio": (shBgSd / medSig if medSig > 0.0 else 0.0),
             "medianSigma": medSig,
             "ashPi1": float(pi1Out),
             "ashPosteriorOccupancy": float(postOccOut),

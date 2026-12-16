@@ -1915,7 +1915,7 @@ int movMedian1d(
         return ORDER_STATS_ERR_NOMEM;
     }
 
-    /* reject NaN in valid entries and check if all masked */
+    /* reject nans */
     if (validMaskVec != NULL)
     {
         size_t validCount = 0U;

@@ -1,5 +1,3 @@
-"""Single-cell metadata checking, group discovery, and multi-fit execution."""
-
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
@@ -62,7 +60,7 @@ def parseExactGroupList(
     *,
     allowNone: bool = True,
 ) -> tuple[str, ...] | None:
-    """Parse a list of exact group labels without splitting on commas."""
+    """Parse a list of group labels without splitting on commas."""
     if value is None:
         return None if allowNone else ()
     if not isinstance(value, (list, tuple)):
@@ -142,7 +140,9 @@ def _selectionMetadataForDiscovery(
     if sample.barcodeGroupMapFile is not None:
         query["barcodeGroupMapFile"] = sample.barcodeGroupMapFile
     else:
-        meta = sample.cellMetadata if sample.cellMetadata is not None else sharedMetadata
+        meta = (
+            sample.cellMetadata if sample.cellMetadata is not None else sharedMetadata
+        )
         if meta:
             query.update(meta)
         # supply H5AD path when obs columns are read without external metadata path
@@ -255,7 +255,9 @@ def _jsonDefault(obj: Any) -> Any:
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
-def _writeFitsSummary(summaryPath: Path, summaries: Sequence[Mapping[str, Any]]) -> None:
+def _writeFitsSummary(
+    summaryPath: Path, summaries: Sequence[Mapping[str, Any]]
+) -> None:
     summaryPath.parent.mkdir(parents=True, exist_ok=True)
     summaryPath.write_text(
         json.dumps(list(summaries), indent=2, default=_jsonDefault) + "\n",
@@ -408,9 +410,7 @@ def executeSingleCellFits(
                         if not candidates
                         else f"fewer than {_MIN_RETAINED_DONORS} retained donors ({len(candidates)})"
                     )
-                    logger.warning(
-                        "Skipping fit %s: %s", fit.name, summary["reason"]
-                    )
+                    logger.warning("Skipping fit %s: %s", fit.name, summary["reason"])
                     continue
 
                 # pass 2: omit donors with zero events on shared chromosomes
@@ -444,9 +444,7 @@ def executeSingleCellFits(
                         if idx in omissionReasons
                     ]
                     summary["reason"] = "no shared chromosomes"
-                    logger.warning(
-                        "Skipping fit %s: %s", fit.name, summary["reason"]
-                    )
+                    logger.warning("Skipping fit %s: %s", fit.name, summary["reason"])
                     continue
 
                 screeningTotals = reader.libraryTotals(
@@ -485,16 +483,12 @@ def executeSingleCellFits(
                         if not retained
                         else f"fewer than {_MIN_RETAINED_DONORS} retained donors ({len(retained)})"
                     )
-                    logger.warning(
-                        "Skipping fit %s: %s", fit.name, summary["reason"]
-                    )
+                    logger.warning("Skipping fit %s: %s", fit.name, summary["reason"])
                     continue
 
                 keptTreatments = tuple(fitTreatments[idx] for idx in retained)
                 keptControls = (
-                    tuple(fitControls[idx] for idx in retained)
-                    if hasControls
-                    else ()
+                    tuple(fitControls[idx] for idx in retained) if hasControls else ()
                 )
                 keptInput = replace(
                     fitConfig.inputParams,

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields
-import glob # for yaml configs
+import glob  # for yaml configs
 import logging
 import os
 from pathlib import Path
@@ -64,9 +64,7 @@ _RPGC_COUNT_MODES: frozenset[str] = frozenset(
 _VALID_BAM_INPUT_MODES: frozenset[str] = frozenset(
     {"auto", "reads", "read1", "fragments"}
 )
-_VALID_NORM_METHODS: frozenset[str] = frozenset(
-    {"RPGC", "CPM", "RPKM", "SF", "NONE"}
-)
+_VALID_NORM_METHODS: frozenset[str] = frozenset({"RPGC", "CPM", "RPKM", "SF", "NONE"})
 _VALID_PEAK_MODES: frozenset[str] = frozenset({"narrow", "broad", "both"})
 _VALID_BUDGET_MODES: frozenset[str] = frozenset({"proportional", "flat"})
 _VALID_MATRIX_ROWS: frozenset[str] = frozenset({"cells", "pseudobulks"})
@@ -334,9 +332,7 @@ class PeakConfig:
     lengthScaleOptions: dict[str, Any]
     scoreMode: str = _DEFAULT_SCORE_MODE
     scoreShotNoise: bool = _DEFAULT_SCORE_SHOT_NOISE
-    scoreCompositeWeights: tuple[float, float, float] = (
-        _DEFAULT_SCORE_COMPOSITE_WEIGHTS
-    )
+    scoreCompositeWeights: tuple[float, float, float] = _DEFAULT_SCORE_COMPOSITE_WEIGHTS
     scoreCompositeThreshold: float = _DEFAULT_SCORE_COMPOSITE_THRESHOLD
     scoreProbThreshold: float = _DEFAULT_SCORE_PROB_THRESHOLD
     broadUnseededQValue: float | None = _DEFAULT_BROAD_UNSEEDED_QVALUE
@@ -413,11 +409,15 @@ def _parseCommaSafeStrList(
     elif isinstance(value, (list, tuple)):
         rawItems = list(value)
     else:
-        raise ValueError(f"`{name}` must be a list of strings or comma-separated string")
+        raise ValueError(
+            f"`{name}` must be a list of strings or comma-separated string"
+        )
 
     for item in rawItems:
         if not isinstance(item, str):
-            raise ValueError(f"`{name}` entries must be strings, got {type(item).__name__}")
+            raise ValueError(
+                f"`{name}` entries must be strings, got {type(item).__name__}"
+            )
         for part in item.split(","):
             stripped = part.strip()
             if stripped:
@@ -485,7 +485,9 @@ def _resolveConfigPathsInPlace(configData: dict[str, Any], baseDir: Path) -> Non
     if isinstance(genomeSection, dict):
         for field in ("chromSizesFile", "blacklistFile"):
             if field in genomeSection:
-                genomeSection[field] = _resolveRelativePath(genomeSection[field], baseDir)
+                genomeSection[field] = _resolveRelativePath(
+                    genomeSection[field], baseDir
+                )
 
     inputSection = configData.get("inputParams")
     if isinstance(inputSection, dict):
@@ -519,7 +521,9 @@ def _resolveConfigPathsInPlace(configData: dict[str, Any], baseDir: Path) -> Non
     if isinstance(outputSection, dict):
         for field in ("outputFile", "outputPrefix"):
             if field in outputSection:
-                outputSection[field] = _resolveRelativePath(outputSection[field], baseDir)
+                outputSection[field] = _resolveRelativePath(
+                    outputSection[field], baseDir
+                )
 
 
 def _validateConfigKeys(configData: Mapping[str, Any]) -> None:
@@ -534,7 +538,9 @@ def _validateConfigKeys(configData: Mapping[str, Any]) -> None:
                 if key in _configOverrideMappings and isinstance(value, Mapping):
                     pending.append((key, value))
                 elif key not in _configOverrideMappings and isinstance(value, Mapping):
-                    raise ValueError(f"Configuration key {key!r} does not accept a mapping")
+                    raise ValueError(
+                        f"Configuration key {key!r} does not accept a mapping"
+                    )
             elif (isinstance(value, Mapping) or value is None) and any(
                 known.startswith(f"{key}.") for known in _configOverrideKeys
             ):
@@ -604,7 +610,10 @@ def applyConfigOverrides(
                         f"Unknown config override key {key + '.' + str(field)!r}"
                     )
             value = dict(value)
-            if key in {"countingParams.cellMetadata", "scParams.cellMetadata"} and "path" in value:
+            if (
+                key in {"countingParams.cellMetadata", "scParams.cellMetadata"}
+                and "path" in value
+            ):
                 value["path"] = _resolveRelativePath(value["path"], cwd)
         elif key in _SCALAR_PATH_KEYS:
             value = _resolveRelativePath(value, cwd)
@@ -814,7 +823,9 @@ def resolveBamExtensions(
             pairedExts = [
                 int(extMap[treat.name])
                 for treat, pairedCtrl in zip(samples, controlSamples)
-                if pairedCtrl.name == ctrl.name and treat.name in extMap and extMap[treat.name] is not None
+                if pairedCtrl.name == ctrl.name
+                and treat.name in extMap
+                and extMap[treat.name] is not None
             ]
             extMap[ctrl.name] = (
                 int(round(sum(pairedExts) / float(len(pairedExts))))
@@ -835,7 +846,6 @@ def resolveBamExtensions(
 
 def _checkGivenTrackPath(rawPath: Any, name: str, baseDir: Path) -> str:
     parsed = checkStr(rawPath, name)
-    assert parsed is not None
     resolved = _resolveRelativePath(parsed, baseDir)
     lower = Path(resolved).name.lower()
     if not lower.endswith(_GIVEN_TRACK_SUFFIXES):
@@ -880,7 +890,9 @@ def _parseSamples(
     rawControlFiles = _cfgGet(configMap, "inputParams.bamFilesControl", None)
     if rawControlFiles is not None:
         if not isinstance(rawControlFiles, list):
-            raise ValueError("`inputParams.bamFilesControl` must be a list of file paths")
+            raise ValueError(
+                "`inputParams.bamFilesControl` must be a list of file paths"
+            )
         for idx, item in enumerate(rawControlFiles):
             if not isinstance(item, str) or not item.strip():
                 raise ValueError(
@@ -974,15 +986,11 @@ def _parseSamples(
         elif isinstance(entry, Mapping):
             unknown = set(entry) - _SAMPLE_DICT_KEYS
             if unknown:
-                raise ValueError(
-                    f"Unknown keys in `{entryLabel}`: {sorted(unknown)}"
-                )
+                raise ValueError(f"Unknown keys in `{entryLabel}`: {sorted(unknown)}")
             pathStr = checkStr(entry.get("path"), f"{entryLabel}.path")
             entryMap = entry
         else:
-            raise ValueError(
-                f"`{entryLabel}` must be a path string or sample mapping"
-            )
+            raise ValueError(f"`{entryLabel}` must be a path string or sample mapping")
 
         if hasSamples:
             paths = _expandWildCards(pathStr, baseDir)
@@ -1007,7 +1015,11 @@ def _parseSamples(
             entryMap.get("format"),
             f"{entryLabel}.format",
         )
-        if sampleKind is not None and formatKind is not None and sampleKind != formatKind:
+        if (
+            sampleKind is not None
+            and formatKind is not None
+            and sampleKind != formatKind
+        ):
             logger.warning(
                 "`%s.format` (%s) is ignored because `%s.sourceKind` (%s) is also set",
                 entryLabel,
@@ -1147,7 +1159,9 @@ def _parseSamples(
             allowNone=True,
         )
         allowListFile = (
-            None if allowListRaw is None else _resolveRelativePath(allowListRaw, baseDir)
+            None
+            if allowListRaw is None
+            else _resolveRelativePath(allowListRaw, baseDir)
         )
         groupMapRaw = checkStr(
             entryMap.get("barcodeGroupMapFile"),
@@ -1315,7 +1329,11 @@ def _parseGenomeConfig(
         baseNormChroms = list(
             dict.fromkeys(
                 [
-                    *(c for c in ccounts.standardChromosomes[genomeName] if c in chromSizes),
+                    *(
+                        c
+                        for c in ccounts.standardChromosomes[genomeName]
+                        if c in chromSizes
+                    ),
                     *chromosomes,
                 ]
             )
@@ -1410,7 +1428,6 @@ def _parseCountingAndSingleCellConfig(
                 _VALID_NORM_METHODS,
                 uppercase=True,
             )
-            assert parsedNorm is not None
             if parsedNorm != "NONE":
                 raise ValueError(
                     "Library normalization (`countingParams.normMethod`) is not supported "
@@ -1479,9 +1496,7 @@ def _parseCountingAndSingleCellConfig(
             )
     else:
         scDefaultCountMode = (
-            countMode
-            if countMode in _VALID_SC_COUNT_MODES
-            else _SC_DEFAULT_COUNT_MODE
+            countMode if countMode in _VALID_SC_COUNT_MODES else _SC_DEFAULT_COUNT_MODE
         )
 
     bamInputMode = checkChoice(
@@ -1608,7 +1623,9 @@ def _parseCountingAndSingleCellConfig(
         )
         if hasCountBarcodeTag:
             countBarcodeTag = _checkBarcodeTag(
-                _cfgGet(configMap, "countingParams.barcodeTag", _SC_DEFAULT_BARCODE_TAG),
+                _cfgGet(
+                    configMap, "countingParams.barcodeTag", _SC_DEFAULT_BARCODE_TAG
+                ),
                 "countingParams.barcodeTag",
             )
             if countBarcodeTag != barcodeTag:
@@ -1794,9 +1811,10 @@ def _parseCountingAndSingleCellConfig(
             givenViolations.append("countingParams.scaleFactor")
         if fixControl:
             givenViolations.append("countingParams.fixControl")
-        if _cfgHas(configMap, "countingParams.pseudocount") and _cfgGet(
-            configMap, "countingParams.pseudocount"
-        ) is not None:
+        if (
+            _cfgHas(configMap, "countingParams.pseudocount")
+            and _cfgGet(configMap, "countingParams.pseudocount") is not None
+        ):
             givenViolations.append("countingParams.pseudocount")
         if hasCountMode:
             givenViolations.append("countingParams.countMode")
@@ -1824,9 +1842,7 @@ def _parseCountingAndSingleCellConfig(
             None
             if hasMultiFits
             else (
-                sample.selectGroups
-                if sample.selectGroups is not None
-                else selectGroups
+                sample.selectGroups if sample.selectGroups is not None else selectGroups
             )
         )
         if effectiveMeta is not None:
@@ -1848,7 +1864,8 @@ def _parseCountingAndSingleCellConfig(
                 )
         if hasMultiFits or effectiveGroups is not None:
             hasGroupColumn = (
-                effectiveMeta is not None and effectiveMeta.get("groupColumn") is not None
+                effectiveMeta is not None
+                and effectiveMeta.get("groupColumn") is not None
             )
             if not hasGroupColumn and sample.barcodeGroupMapFile is None:
                 sourceLabel = "`scParams.fits`" if hasMultiFits else "`selectGroups`"
@@ -2087,7 +2104,9 @@ def _parsePeakConfig(
     )
     if peakMode in {"broad", "both"}:
         if scoreMinEffect is not None:
-            raise ValueError("Broad peak mode requires z-score optimization (`scoreMinEffect: null`)")
+            raise ValueError(
+                "Broad peak mode requires z-score optimization (`scoreMinEffect: null`)"
+            )
 
     defaultMinPeakScore = 0.0 if hasGivenTracks else _DEFAULT_MIN_PEAK_SCORE
     rawMinPeakScore = _cfgGet(configMap, "peakParams.minPeakScore", None)
@@ -2203,15 +2222,17 @@ def _parsePeakConfig(
             "because `peakParams.lengthScaleBP` is provided"
         )
     if hasGivenTracks:
-        if _cfgHas(configMap, "peakParams.scorePriorDF") and _cfgGet(
-            configMap, "peakParams.scorePriorDF"
-        ) is not None:
+        if (
+            _cfgHas(configMap, "peakParams.scorePriorDF")
+            and _cfgGet(configMap, "peakParams.scorePriorDF") is not None
+        ):
             logger.warning(
                 "`peakParams.scorePriorDF` is ignored for given signal/sigma tracks"
             )
-        if _cfgHas(configMap, "peakParams.scoreShotNoise") and _cfgGet(
-            configMap, "peakParams.scoreShotNoise"
-        ) is not None:
+        if (
+            _cfgHas(configMap, "peakParams.scoreShotNoise")
+            and _cfgGet(configMap, "peakParams.scoreShotNoise") is not None
+        ):
             logger.warning(
                 "`peakParams.scoreShotNoise` is ignored for given signal/sigma tracks"
             )
@@ -2331,7 +2352,9 @@ def resolveConfig(
     """Load, override, and validate a complete ROCCO configuration."""
     if isinstance(configSource, RoccoConfig):
         if overrides:
-            raise ValueError("Cannot apply `--set` overrides to an already-resolved RoccoConfig")
+            raise ValueError(
+                "Cannot apply `--set` overrides to an already-resolved RoccoConfig"
+            )
         return configSource
 
     rawConfig = loadConfig(configSource)
