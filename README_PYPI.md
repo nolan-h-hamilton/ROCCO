@@ -3,19 +3,21 @@
 [![Tests](https://github.com/nolan-h-hamilton/ROCCO/actions/workflows/tests.yml/badge.svg)](https://github.com/nolan-h-hamilton/ROCCO/actions/workflows/tests.yml)
 [![PyPI - Version](https://img.shields.io/pypi/v/rocco?logo=Python&logoColor=%23FFFFFF&color=%233776AB)](https://pypi.org/project/rocco/)
 
-*ROCCO is an assay-flexible algorithm for detection of 'consensus peaks' in replicated, multi-sample epigenomic sequencing datasets*
-
 **Contents**
-- [Input/Output](#inputoutput)
-- [Running and configuring ROCCO](#running-and-configuring-rocco)
-  - [Key parameters](#key-parameters)
-  - [Diagnostics](#diagnostics)
-  - [Examples](#examples)
-    - [Bulk ATAC-seq (`hg38`)](#bulk-atac-seq-hg38)
-- [Paper/Citation](#papercitation)
-- [Installation](#installation)
-  - [PyPI (`pip`)](#pypi-pip)
-  - [Build from Source](#build-from-source)
+- [ROCCO: \[R\]obust \[O\]pen \[C\]hromatin Detection via \[C\]onvex \[O\]ptimization](#rocco-robust-open-chromatin-detection-via-convex-optimization)
+  - [Input/Output](#inputoutput)
+  - [Running and configuring ROCCO](#running-and-configuring-rocco)
+    - [Key parameters](#key-parameters)
+    - [Diagnostics](#diagnostics)
+    - [Examples](#examples)
+      - [Bulk ATAC-seq (`hg38`)](#bulk-atac-seq-hg38)
+      - [Single-cell epigenomic assays](#single-cell-epigenomic-assays)
+  - [Paper/Citation](#papercitation)
+  - [Installation](#installation)
+    - [PyPI (`pip`)](#pypi-pip)
+    - [Build from Source](#build-from-source)
+
+*ROCCO is an assay-flexible algorithm for detection of 'consensus peaks' in replicated, multi-sample epigenomic sequencing datasets*
 
 * Many conventional peak callers only model data generated in a single experiment, ignoring replication and hierarchical structure
 
@@ -38,7 +40,7 @@ ROCCO peak outputs can be used directly as robust genomic annotations or for dow
 
 ## Input/Output
 
-* *Input*: [Sequence alignment files (BAM)](https://samtools.github.io/hts-specs/SAMv1.pdf), [single-cell fragments](https://www.10xgenomics.com/support/software/cell-ranger/latest/analysis/outputs/cr-output-atac-fragments), [AnnData H5AD](https://anndata.readthedocs.io/en/stable/fileformat-prose.html)
+* *Input*: [Sequence alignment files (BAM)](https://samtools.github.io/hts-specs/SAMv1.pdf), [single-cell fragments](https://www.10xgenomics.com/support/software/cell-ranger-atac/latest/analysis/fragments-file), [AnnData H5AD](https://anndata.scverse.org/en/stable/fileformat-prose.html)
   * *m* ≥ 3 samples
   * Bulk and single-cell ChIP-seq, ATAC-seq, Cut&Run, Cut&Tag, etc. are accepted
 * *Output*: 'consensus peaks': a genomic annotation of consensus-enriched loci ([BED](https://genome.ucsc.edu/FAQ/FAQformat.html#format1), [narrowPeak](https://genome.ucsc.edu/FAQ/FAQformat.html#format12), [gappedPeak](https://genome.ucsc.edu/FAQ/FAQformat.html#format14)) and a 4-axis `.sensitivity.tsv` summary
@@ -91,7 +93,7 @@ key parameters include:
 * `countingParams.intervalSizeBP` (default: `100`): size of counting bins in bp. Smaller
 values typically increase peak resolution, and larger values can reduce noisy calls (FPR).
 
-* `peakParams.budget` (default: `null`, domain: `(0, 1]`): bounds the proportion of the genome which can be covered by peaks, i.e., smaller budgets make ROCCO more selective. When left unset, budgets are data-derived for each chromosome automatically.
+* `peakParams.budget` (default: `null`, domain: `(0, 1]`): controls the proportion of the genome which can be covered by peaks, i.e., smaller budgets make ROCCO more selective. When left unset, budgets are data-derived for each chromosome automatically.
 
 * `peakParams.scaleChromBudgets` (default: `1.0`, domain: `(0, inf.)`): scales the data-derived per-chromosome budgets up (`> 1.0`, less stringent) or down (`< 1.0`, more stringent)
 
@@ -156,6 +158,13 @@ Run ROCCO
 ```shell
 rocco --config demoAtac.yaml
 ```
+
+#### Single-cell epigenomic assays
+
+ROCCO accepts data from single-cell assays such as scATAC-seq and scCUT&Tag.
+
+For example, the [CoCUT&Tag study](https://pmc.ncbi.nlm.nih.gov/articles/PMC13142410/) includes paired measurements of H3K27me3 (repressive) and H3K4me3 (active/TSS) in B cells.
+The [BED files and sample sheet](https://zenodo.org/records/18683901) are available on Zenodo.
 
 ## Paper/Citation
 

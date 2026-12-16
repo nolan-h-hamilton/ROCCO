@@ -41,7 +41,7 @@ ROCCO peak outputs can be used directly as robust genomic annotations or for dow
 ## Input/Output
 
 * *Input*: [Sequence alignment files (BAM)](https://samtools.github.io/hts-specs/SAMv1.pdf), [single-cell fragments](https://www.10xgenomics.com/support/software/cell-ranger/latest/analysis/outputs/cr-output-atac-fragments), [AnnData H5AD](https://anndata.readthedocs.io/en/stable/fileformat-prose.html)
-  * $m \geq 3$ samples
+  * $`m \geq 3`$ samples
   * Bulk and single-cell ChIP-seq, ATAC-seq, Cut&Run, Cut&Tag, etc. are accepted
 * *Output*: 'consensus peaks': a genomic annotation of consensus-enriched loci ([BED](https://genome.ucsc.edu/FAQ/FAQformat.html#format1), [narrowPeak](https://genome.ucsc.edu/FAQ/FAQformat.html#format12), [gappedPeak](https://genome.ucsc.edu/FAQ/FAQformat.html#format14)) and a 4-axis `.sensitivity.tsv` summary
 
@@ -101,11 +101,11 @@ values typically increase peak resolution, and larger values can reduce noisy ca
 
 * `peakParams.lengthScaleBP` (default: `null`, domain: positive integer in bp): if set manually as a positive value, this overrides the data-derived genomic length-scale estimate from [`ccounts`](https://github.com/nolan-h-hamilton/ccounts). The length scale controls the width of local reference background window that is used for some scoring and nuisance factor estimation. For familiarity, the length-scale is similar to [`csaw` window size](https://bioconductor.org/books/release/csawBook/counting-reads-into-windows.html#sec:windowsize) or MACS' [local background windows (`--slocal`/`--llocal`)](https://macs3-project.github.io/MACS/docs/callpeak.html#options-controling-peak-calling-behaviors).
 
-* `peakParams.scoreMode` (default: `'student'`, domain: `'student'`, `'wald'`, `'prob'`, `'composite'`): selects how each genomic interval's locus score is computed from the estimated local mean $\hat{\mu}_i$, standard error $\mathrm{SE}_i$, shared background variance $\hat{\tau}_{\mathrm{bg}}^2$, and effective degrees of freedom $\nu_{\mathrm{eff},i}$:
+* `peakParams.scoreMode` (default: `'student'`, domain: `'student'`, `'wald'`, `'prob'`, `'composite'`): selects how each genomic interval's locus score is computed from the estimated local mean $`\hat{\mu}_i`$, standard error $`\mathrm{SE}_i`$, shared background variance $`\hat{\tau}_{\mathrm{bg}}^2`$, and effective degrees of freedom $`\nu_{\mathrm{eff},i}`$:
 
-  * `'student'`: df-adjusted Wald statistic from $\hat{\mu}_i$, $\mathrm{SE}_i$, and $\hat{\tau}_{\mathrm{bg}}^2$, converted to an equivalent $z$-score (optional minimum effect via `peakParams.scoreMinEffect`, default `0`).
-  * `'wald'`: unadjusted Wald $z$-statistic
-  * `'prob'`: Student-$t$ probability in $[0, 1]$ that the local mean ($\mu_i$) exceeds `peakParams.scoreProbThreshold` (default threshold is `0.0`).
+  * `'student'`: df-adjusted Wald statistic from $`\hat{\mu}_i`$, $`\mathrm{SE}_i`$, and $`\hat{\tau}_{\mathrm{bg}}^2`$, converted to an equivalent $`z`$-score (optional minimum effect via `peakParams.scoreMinEffect`, default `0`).
+  * `'wald'`: unadjusted Wald $`z`$-statistic
+  * `'prob'`: Student-$`t`$ probability in $`[0, 1]`$ that the local mean ($`\mu_i`$) exceeds `peakParams.scoreProbThreshold` (default threshold is `0.0`).
   * `'composite'`: combines estimated mean, uncertainty penalty, and local contrast with adjacent bins, weighted by `peakParams.scoreCompositeWeights` (default `[1.0, 1.0, 1.0]`).
 
 Note, when troubleshooting or tuning, it may be useful to limit analysis to a subset of chromosomes for speed.
