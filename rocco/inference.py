@@ -603,8 +603,10 @@ def estimateGaussianEmpiricalNull(
     """Estimate empirical null mean, scale, and pi0
 
     Used by both GLS background variance estimation and Dawid-Skene budgets
+
     * Estimate the null mean as the mode of the lower ``_NULL_MODE_QUANTILE`` proportion
-    * Estimate the null SD as <...>
+    * Estimate the null SD as MAD in the lower prop
+    * Estimate zero proportion as the fraction of scores below the null mean
     """
     scoreVec = check1dArray(scoreTrack, "scoreTrack", dtype=np.float64, allowEmpty=False)
     medSeVal = checkFloat(medSe, "medSe", minVal=0.0)
