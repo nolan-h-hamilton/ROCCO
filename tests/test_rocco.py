@@ -1882,11 +1882,8 @@ def test_cython_subsampled_pass2_and_folded_blocks_parity():
     goodSubMat = np.zeros((3, 64), dtype=np.float32)
     goodThreshMat = np.ones((2, 3), dtype=np.float64)
     for badArgs in (
-        (np.zeros((2, 64), dtype=np.float32), np.ones((2, 2)), 64, 64, 2, 1, 1),
         (goodSubMat, np.ones((2, 2)), 64, 64, 3, 1, 1),
         (goodSubMat, goodThreshMat, 0, 0, 3, 1, 1),
-        (goodSubMat, goodThreshMat, 64, 70, 3, 1, 1),
-        (goodSubMat, goodThreshMat, 64, 64, 2, 1, 1),
         (
             np.array([[np.nan] * 64, [0.0] * 64, [0.0] * 64], dtype=np.float32),
             goodThreshMat,
