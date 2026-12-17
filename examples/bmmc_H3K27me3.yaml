@@ -1,0 +1,17 @@
+experimentName: bmmc_H3K27me3
+
+genomeParams:
+  name: hg38
+
+inputParams:
+  files: ["H3K27me3_Lot*.bed.gz"]
+
+scParams:
+  cellMetadata:
+    path: bmmc_cells.tsv
+    barcodeColumn: barcode
+    sampleColumn: sampleID
+    groupColumn: cell_type
+  fits:
+    - {name: PrePro_B, selectGroups: [PrePro_B]}
+    - {name: Plasma, selectGroups: [Plasma]}

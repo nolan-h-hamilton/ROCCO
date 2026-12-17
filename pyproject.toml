@@ -1,3 +1,67 @@
 [build-system]
-requires = ["setuptools>=42", "wheel", "Cython>=3.0", "numpy>=2.0"]
+requires = ["setuptools>=77", "wheel", "Cython>=3.0", "numpy>=2.0"]
 build-backend = "setuptools.build_meta"
+
+[project]
+name = "rocco"
+dynamic = ["version"]
+description = "Multisample Consensus Peak Calling via Convex Optimization"
+readme = "README_PYPI.md"
+authors = [{name = "Nolan Holt Hamilton", email = "nolan.hamilton@unc.edu"}]
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_LICENSES.md"]
+requires-python = ">=3.10, <4"
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+keywords = [
+    "genomics",
+    "functional genomics",
+    "epigenomics",
+    "epigenetics",
+    "peak calling",
+    "chromatin accessibility",
+    "chromatin",
+    "consensus peak",
+    "DNase",
+    "ATAC",
+    "ChIP-seq",
+]
+dependencies = [
+    "ccounts>=0.7.3b0",
+    "numpy>=2.1",
+    "scipy>=1.11",
+    "pandas>=2.0",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+pytest = ["pytest>=6.0.1", "pysam>=0.22", "anndata>=0.10"]
+
+[project.scripts]
+rocco = "rocco.rocco:main"
+
+[project.urls]
+Homepage = "https://github.com/nolan-h-hamilton/rocco"
+
+[dependency-groups]
+dev = ["ruff==0.17.7"]
+
+[tool.ruff]
+include = ["rocco/**/*.py", "tests/**/*.py", "setup.py"]
+
+[tool.setuptools.packages.find]
+include = ["rocco", "rocco.*"]
+namespaces = false
+
+[tool.setuptools.dynamic]
+version = {attr = "rocco._version.__version__"}

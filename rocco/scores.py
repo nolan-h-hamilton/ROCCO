@@ -44,14 +44,16 @@ from .constants import (
     resolveGenomeSizes,
 )
 from .inference import (
-    _resolveBaselineWindowBP,
+    _resolveBaselineWindowDetails,
     computeAutoBaselineFloor,
+    computeUnifiedLogDivisor,
     score_loci_wls,
 )
 from .readtracks import (
     _buildNormalizationFromParams,
     _estimateLengthScaleFromParams,
     _longTrueRunMask,
+    _normalizationSampleMultipliers,
     _sampleCalibrationBlocksFromParams,
     longAllZeroMask,
     openSourceSpecsReader,
@@ -412,6 +414,21 @@ def _bhAdjustLogPValues(
     return logQVec
 
 
+def _resolveBgSampleCount(track: Mapping[str, Any]) -> int | None:
+    rawCount = track.get("bgScoreSampleCount")
+    if rawCount is not None:
+        return int(rawCount)
+    for key, val in track.items():
+        if (
+            isinstance(key, str)
+            and key.startswith("bgScore")
+            and key.endswith("Count")
+            and val is not None
+        ):
+            return int(val)
+    return None
+
+
 def score_peaks_from_gls(
     peaks: str | Path | Sequence[tuple[Any, ...]],
     chromTracks: Mapping[str, Mapping[str, Any]],
@@ -440,11 +457,11 @@ def score_peaks_from_gls(
     Evaluates one-sided normal tails and Benjamini-Hochberg q-values, reports
     consensus log2 ``effectMean`` as ``signalValue``, places summits at
     ``argmax(scores)``, and writes a 10-column narrowPeak file.
+
+    See ref: Shumway and Stoffer (2017), Eq. (1.35), p. 27, and Eq. (A.39), p. 481 (variance of the sample mean)
     """
     totalTestsVal = (
-        None
-        if totalTests is None
-        else checkInt(totalTests, "totalTests", minVal=1)
+        None if totalTests is None else checkInt(totalTests, "totalTests", minVal=1)
     )
     scanMinWidthBPVal = (
         None
@@ -532,13 +549,13 @@ def score_peaks_from_gls(
             validMaskVec = np.ones(nBins, dtype=bool)
 
         rawAcf = track.get("bgScoreAutocorrVec")
-        rawAnchors = track.get("bgScoreAnchorCount")
-        anchorCount = int(rawAnchors) if rawAnchors is not None else 0
+        rawBgCount = _resolveBgSampleCount(track)
+        bgCount = int(rawBgCount) if rawBgCount is not None else 0
         rawNullCenter = track.get("bgNullCenter")
         rawNullScale = track.get("bgNullScale")
         nullCenter = 0.0
         nullScale = 1.0
-        if rawAnchors is None or anchorCount >= 32:
+        if rawBgCount is None or bgCount >= 32:
             if rawNullCenter is not None:
                 mu0 = float(rawNullCenter)
                 if math.isfinite(mu0):
@@ -551,7 +568,7 @@ def score_peaks_from_gls(
         acfPrefixVec: np.ndarray | None = None
         lagAcfPrefixVec: np.ndarray | None = None
         sumTaperRho = 0.0
-        if rawAcf is not None and anchorCount >= 32:
+        if rawAcf is not None and bgCount >= 32:
             acfVec = check1dArray(
                 rawAcf,
                 f"bgScoreAutocorrVec[{chrom}]",
@@ -744,7 +761,9 @@ def score_peaks_from_gls(
                 f"{sigValsOutVec[idx]}\t{negLog10PVec[idx]}\t{negLog10QVec[idx]}\t"
                 f"{int(offsetsVec[idx])}\n"
             )
-    logger.debug("GLS-scored narrowPeak output written to %s (%d peaks)", outPath, nPeaks)
+    logger.debug(
+        "GLS-scored narrowPeak output written to %s (%d peaks)", outPath, nPeaks
+    )
     return sigValsVec, bed6ScoresVec, pvalsVec, qvalsVec
 
 
@@ -752,7 +771,10 @@ def score_peaks(
     sources: str | Path | Sequence[str | Path | ccounts.SourceSpec],
     peakFile: str | Path,
     *,
-    controlSources: str | Path | Sequence[str | Path | ccounts.SourceSpec] | None = None,
+    controlSources: str
+    | Path
+    | Sequence[str | Path | ccounts.SourceSpec]
+    | None = None,
     outputFile: str | Path = "scored_peaks.narrowPeak",
     countMatrixFile: str | Path | None = None,
     countOptions: ccounts.CountOptions | None = None,
@@ -1039,15 +1061,32 @@ def score_peaks(
                 lengthScaleBP=explicitLengthScaleBP,
                 blacklistRanges=resolvedBlacklist,
             )
-        resolvedBaselineWindowBP = (
-            explicitBaselineWindowBP
-            if explicitBaselineWindowBP is not None
-            else _resolveBaselineWindowBP(
+        # compute smoothing window and log warning on 3 * tileBP floor
+        if explicitBaselineWindowBP is not None:
+            resolvedBaselineWindowBP = explicitBaselineWindowBP
+        else:
+            windowDetails = _resolveBaselineWindowDetails(
                 float(lengthScaleMeta["scaleBP"]),
                 scaleMultVal,
                 stepBP=int(reader.grid.binSizeBP),
             )
-        )
+            resolvedBaselineWindowBP = int(windowDetails["windowBP"])
+            lengthScaleMeta = {
+                **lengthScaleMeta,
+                "baselineWindowBP": resolvedBaselineWindowBP,
+                "rawBaselineWindowBP": int(windowDetails["rawWindowBP"]),
+                "tileFloorBP": int(windowDetails["tileFloorBP"]),
+                "hitTileFloor": bool(windowDetails["hitTileFloor"]),
+            }
+            if bool(windowDetails["hitTileFloor"]):
+                logger.warning(
+                    "Requested baseline window %d bp (scaleMultiplier=%.2f * scaleBP=%.1f bp) is below the 3 * tileBP lower bound (%d bp); using baselineWindowBP=%d bp (hitTileFloor=true)",
+                    int(windowDetails["rawWindowBP"]),
+                    float(scaleMultVal),
+                    float(lengthScaleMeta["scaleBP"]),
+                    int(windowDetails["tileFloorBP"]),
+                    int(resolvedBaselineWindowBP),
+                )
         resolvedWorkingSpanBP = (
             explicitWorkingSpanBP
             if explicitWorkingSpanBP is not None
@@ -1081,6 +1120,19 @@ def score_peaks(
             )
         else:
             resolvedBaselineFloor = explicitBaselineFloor
+
+        chromLogDivisor: float | None = None
+        if not hasControls:
+            normMultipliersVec = _normalizationSampleMultipliers(
+                normalization,
+                int(reader.grid.binSizeBP),
+                len(treatmentIDs),
+                scaleFactor=readScaleFactor,
+            )
+            chromLogDivisor = computeUnifiedLogDivisor(
+                normMultipliersVec,
+                baselineFloor=resolvedBaselineFloor,
+            )
 
         glsTracks: dict[str, dict[str, Any]] = {}
         for chrom in analyzedChroms:
@@ -1159,6 +1211,7 @@ def score_peaks(
                 compositeThreshold=compThreshVal,
                 probThreshold=probThreshVal,
                 acfMaxLagBP=resolvedWorkingSpanBP,
+                logDivisor=None if controlsApplied else chromLogDivisor,
             )
             glsEntry: dict[str, Any] = {
                 "intervals": chromIntervals,
@@ -1184,7 +1237,9 @@ def score_peaks(
             glsTracks[chrom] = glsEntry
 
     if not glsTracks:
-        raise ValueError("No chromosome tracks contained data for standalone peak scoring")
+        raise ValueError(
+            "No chromosome tracks contained data for standalone peak scoring"
+        )
 
     if countMatrixFile is not None and rawCountsMat is not None:
         _writeCountMatrixTSV(countMatrixFile, peakNames, treatmentIDs, rawCountsMat)

@@ -171,15 +171,15 @@ def solve_chrom_exact(
         budget_arr = np.asarray(budget, dtype=np.float64)
         if budget_arr.ndim != 0:
             raise ValueError("`budget` must be scalar")
-        budget_ = checkUnitInterval(float(budget_arr), "budget", includeZero=True, includeOne=True)
+        budget_ = checkUnitInterval(
+            float(budget_arr), "budget", includeZero=True, includeOne=True
+        )
         target_count = int(np.floor(len(scores_) * budget_))
         if budget_ >= 1.0:
             selection_penalty_ = 0.0
         else:
-            penalty_quantile = float(np.clip(1.0 - budget_, 0.0, 1.0))
-            selection_penalty_ = float(
-                max(0.0, np.quantile(scores_, penalty_quantile))
-            )
+            penalty_quantile = float(1.0 - budget_)
+            selection_penalty_ = float(max(0.0, np.quantile(scores_, penalty_quantile)))
         budget_mode = "soft_selection_penalty"
     elif selection_penalty is None:
         selection_penalty_ = 0.0

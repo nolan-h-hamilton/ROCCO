@@ -101,10 +101,14 @@ def checkOrderedBounds(
     """Verify that `lowVal` does not exceed `highVal`."""
     if strict:
         if not (lowVal < highVal):
-            raise ValueError(f"`{lowName}` ({lowVal}) must be < `{highName}` ({highVal})")
+            raise ValueError(
+                f"`{lowName}` ({lowVal}) must be < `{highName}` ({highVal})"
+            )
     else:
         if not (lowVal <= highVal):
-            raise ValueError(f"`{lowName}` ({lowVal}) must not exceed `{highName}` ({highVal})")
+            raise ValueError(
+                f"`{lowName}` ({lowVal}) must not exceed `{highName}` ({highVal})"
+            )
     return lowVal, highVal
 
 
@@ -216,7 +220,9 @@ def checkArrayFinite(
     else:
         maskVec = checkBoolMask(mask, expectedLen=int(arrObj.shape[-1]), name="mask")
         maskedView = arrObj[..., maskVec]
-        isFinite = True if maskedView.size == 0 else bool(np.all(np.isfinite(maskedView)))
+        isFinite = (
+            True if maskedView.size == 0 else bool(np.all(np.isfinite(maskedView)))
+        )
 
     if not isFinite:
         raise ValueError(f"`{name}` contains non-finite values")
@@ -353,7 +359,11 @@ def checkLibraryTotals(totals: Any, *, normMethod: str) -> None:
                 f"Sample {sampleID!r} matched 0 cells after applying barcode/group selection"
             )
         eventMass = record.get("eventMass")
-        if eventMass is None or not np.isfinite(float(eventMass)) or float(eventMass) <= 0.0:
+        if (
+            eventMass is None
+            or not np.isfinite(float(eventMass))
+            or float(eventMass) <= 0.0
+        ):
             raise ValueError(
                 f"Sample {sampleID!r} has zero post-filter count mass over normalization chromosomes"
             )

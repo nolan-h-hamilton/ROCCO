@@ -2,6 +2,8 @@ import importlib as _importlib
 
 from ._version import __version__
 from .config import (
+    SingleCellConfig,
+    SingleCellFitConfig,
     applyConfigOverrides,
     loadConfig,
     resolveConfig,
@@ -18,6 +20,12 @@ from .dp import (
     resolveDpGamma,
     solve_chrom_exact,
     solve_penalized_chain,
+)
+from .given import (
+    GivenTrackReader,
+    estimateGivenBgSharedVar,
+    estimateGivenTrackBudgets,
+    scoreGivenLoci,
 )
 from .inference import (
     estimateDawidSkeneBudget,
@@ -51,14 +59,19 @@ _SUBMODULES = {
     "config",
     "constants",
     "dp",
+    "given",
     "inference",
     "readtracks",
     "rocco",
     "scores",
+    "singlecell",
 }
 
 __all__ = [
     "DEFAULT_EFFECTIVE_GENOME_SIZES",
+    "GivenTrackReader",
+    "SingleCellConfig",
+    "SingleCellFitConfig",
     "__version__",
     "applyConfigOverrides",
     "buildNormalization",
@@ -69,6 +82,8 @@ __all__ = [
     "cscores_quantiles",
     "estimateDawidSkeneBudget",
     "estimateGaussianEmpiricalNull",
+    "estimateGivenBgSharedVar",
+    "estimateGivenTrackBudgets",
     "estimateLengthScale",
     "finalizeChromosomeBudgets",
     "loadConfig",
@@ -84,6 +99,7 @@ __all__ = [
     "resolveEffectiveGenomeSizeBP",
     "resolveGenomeSizes",
     "run_rocco",
+    "scoreGivenLoci",
     "score_loci_wls",
     "score_peaks",
     "score_peaks_from_gls",
