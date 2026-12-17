@@ -85,10 +85,7 @@ If using ROCCO with an assembly not listed above, please provide
 
 ### Key parameters
 
-Many parameters are data-derived in ROCCO so that
-tuning burden is low for typical use cases. But users can
-choose to override these if needed for problem-specific tuning. Some
-key parameters include:
+*Many parameters are data-derived to minimize tuning burden*, but the following bullets list some key parameters and general guidance that may be helpful for certian use cases
 
 * `countingParams.intervalSizeBP` (default: `100`): size of counting bins in bp. Smaller
 values typically increase peak resolution, and larger values can reduce noisy calls (FPR).
@@ -99,7 +96,10 @@ values typically increase peak resolution, and larger values can reduce noisy ca
 
 * `peakParams.gamma` (default: `1.0`, domain: `[0, inf.)`): controls peak resolution - smaller gammas yield finer, more numerous peaks.
 
-* `peakParams.lengthScaleBP` (default: `null`, domain: positive integer in bp): if set manually as a positive value, this overrides the data-derived genomic length-scale estimate from [`ccounts`](https://github.com/nolan-h-hamilton/ccounts). The length scale controls the width of local reference background window that is used for some scoring and nuisance factor estimation. For familiarity, the length-scale is similar to [`csaw` window size](https://bioconductor.org/books/release/csawBook/counting-reads-into-windows.html#sec:windowsize) or MACS' [local background windows (`--slocal`/`--llocal`)](https://macs3-project.github.io/MACS/docs/callpeak.html#options-controling-peak-calling-behaviors).
+* `peakParams.lengthScaleBP` (default: `null`, domain: positive integer in bp): if set manually as a positive value, this overrides the data-derived genomic length-scale estimate from [`ccounts`](https://github.com/nolan-h-hamilton/ccounts). The length scale controls the width of local reference background window that is used for some scoring and nuisance factor estimation.
+  * If flat, low-frequency mass is being declared peak/enriched $\rightarrow$ consider using a smaller value for `peakParams.lengthScaleBP`, e.g., `5000-10000` for chromatin accessibility, TF binding, narrow histone marks like H3K27ac and H3K4me3
+  * If broad-but-enriched peak domains are being missed, consider using a larger value for `peakParams.lengthScaleBP`, e.g., `20000-50000` for broad histone marks like H3K36me3 and H3K27me3
+For familiarity, the length-scale is similar to [`csaw` window size](https://bioconductor.org/books/release/csawBook/counting-reads-into-windows.html#sec:windowsize) or MACS' [local background windows (`--slocal`/`--llocal`)](https://macs3-project.github.io/MACS/docs/callpeak.html#options-controling-peak-calling-behaviors).
 
 * `peakParams.scoreMode` (default: `'student'`, domain: `'student'`, `'wald'`, `'prob'`, `'composite'`): selects how each genomic interval's locus score is computed from the estimated local mean $`\hat{\mu}_i`$, standard error $`\mathrm{SE}_i`$, shared background variance $`\hat{\tau}_{\mathrm{bg}}^2`$, and effective degrees of freedom $`\nu_{\mathrm{eff},i}`$:
 
@@ -163,7 +163,9 @@ rocco --config demoAtac.yaml
 #### Single-cell epigenomic assays
 
 ROCCO can be applied to single-cell epigenomics
-assays like scATAC-seq and scCUT&Tag.
+assays like scATAC-seq and scCUT&Tag. Some metadata
+is required to specify cell types, barcodes, and
+sample information for single-cell analyses.
 
 See [singleCell.md](singleCell.md) for an example
 using [CoCUT&Tag](https://doi.org/10.64898/2026.04.27.721191) in B cells with paired H3K27me3 (repressive) and H3K4me3 (active/TSS) marks.

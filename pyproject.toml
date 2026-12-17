@@ -37,7 +37,7 @@ keywords = [
     "ChIP-seq",
 ]
 dependencies = [
-    "ccounts>=0.7.1b0",
+    "ccounts>=0.7.3b0",
     "numpy>=2.1",
     "scipy>=1.11",
     "pandas>=2.0",
