@@ -686,6 +686,27 @@ def buildNormalization(
     )
 
 
+def _normalizationSampleMultipliers(
+    normalization: ccounts.Normalization | PairedNormalization | None,
+    binSizeBP: int,
+    nSamples: int,
+    *,
+    scaleFactor: float = 1.0,
+) -> np.ndarray | None:
+    if isinstance(normalization, PairedNormalization):
+        return None
+    if normalization is None:
+        return np.full(int(nSamples), float(scaleFactor), dtype=np.float64)
+    return np.asarray(
+        np.where(
+            np.asarray(normalization.widthRules, dtype=bool),
+            normalization.sourceFactors / float(binSizeBP),
+            normalization.sourceFactors,
+        ),
+        dtype=np.float64,
+    )
+
+
 def _longTrueRunMask(flagVec: np.ndarray, minBins: int) -> np.ndarray:
     """Flag contiguous True runs of length at least `minBins`."""
     boolVec = np.asarray(flagVec, dtype=bool)

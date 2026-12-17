@@ -23,6 +23,7 @@ built from source or installed with popular library and package managers
 like [`bioconda`](https://anaconda.org/channels/main/packages/htslib/overview).
 
 ```bash
+cd examples
 beds=data/Janssens_Lab_Data/BMMC_Beds
 
 # this is about 12 Gb 

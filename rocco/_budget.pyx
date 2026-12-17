@@ -1449,6 +1449,8 @@ def summarizeDawidSkeneNullC(
                         )
     finally:
         movMedianFree(movMedWork)
+    if status != 0:
+        raise ValueError("`trackMat` contains non-finite values on valid loci")
 
     outDict = {
         "smoothBins": int(smoothBins),

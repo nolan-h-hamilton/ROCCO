@@ -78,6 +78,7 @@ from rocco.inference import (
     _resolveBaselineWindowDetails,
     aggregateBlockPrior,
     computeAutoBaselineFloor,
+    computeUnifiedLogDivisor,
     finalizeChromosomeBudgets,
     finalizeProbeWindowBudgets,
     resolveSensitivityWindowsBP,
@@ -87,6 +88,7 @@ from rocco.inference import (
 )
 from rocco.readtracks import (
     _longTrueRunMask,
+    _normalizationSampleMultipliers,
     _providedLengthScaleSummary,
     buildNormalization,
     estimateLengthScale,
@@ -1162,12 +1164,27 @@ def _build_chrom_cache(
                     for calBlock in _iterCalibrationBlocks():
                         blockSummaries.append(_summarizeCalBlock(calBlock))
 
+        if chromLogDivisor is None and not inputCfg.hasControls:
+            normMultipliersVec = _normalizationSampleMultipliers(
+                normalization,
+                int(activeReader.grid.binSizeBP),
+                len(inputCfg.samples),
+                scaleFactor=readScaleFactor,
+            )
+            chromLogDivisor = computeUnifiedLogDivisor(
+                normMultipliersVec,
+                baselineFloor=baselineFloor,
+            )
+
         if baselineFloor is not None:
+            effFloorDiv = (
+                float(chromLogDivisor) if chromLogDivisor is not None else 1.0
+            )
             logger.info(
                 "Genome-wide baseline floor: %.4g (%s, log2p1=%.4f)",
                 baselineFloor,
                 baselineFloorSource,
-                math.log2(max(baselineFloor, 0.0) + 1.0),
+                math.log2(max(baselineFloor, 0.0) / effFloorDiv + 1.0),
             )
         if bypassBudgetCalibration:
             blockPrior = {
@@ -1179,7 +1196,9 @@ def _build_chrom_cache(
                 "blockDispersion": 0.0,
                 "sharedBackgroundIcc": None,
                 "sharedBackgroundSdMedian": 0.0,
-                "logDivisor": 1.0,
+                "logDivisor": (
+                    float(chromLogDivisor) if chromLogDivisor is not None else 1.0
+                ),
                 "baselineWindowBP": None,
             }
         else:

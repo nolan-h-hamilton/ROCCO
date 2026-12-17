@@ -46,12 +46,14 @@ from .constants import (
 from .inference import (
     _resolveBaselineWindowDetails,
     computeAutoBaselineFloor,
+    computeUnifiedLogDivisor,
     score_loci_wls,
 )
 from .readtracks import (
     _buildNormalizationFromParams,
     _estimateLengthScaleFromParams,
     _longTrueRunMask,
+    _normalizationSampleMultipliers,
     _sampleCalibrationBlocksFromParams,
     longAllZeroMask,
     openSourceSpecsReader,
@@ -1119,6 +1121,19 @@ def score_peaks(
         else:
             resolvedBaselineFloor = explicitBaselineFloor
 
+        chromLogDivisor: float | None = None
+        if not hasControls:
+            normMultipliersVec = _normalizationSampleMultipliers(
+                normalization,
+                int(reader.grid.binSizeBP),
+                len(treatmentIDs),
+                scaleFactor=readScaleFactor,
+            )
+            chromLogDivisor = computeUnifiedLogDivisor(
+                normMultipliersVec,
+                baselineFloor=resolvedBaselineFloor,
+            )
+
         glsTracks: dict[str, dict[str, Any]] = {}
         for chrom in analyzedChroms:
             track = readChromosomeTrack(
@@ -1196,6 +1211,7 @@ def score_peaks(
                 compositeThreshold=compThreshVal,
                 probThreshold=probThreshVal,
                 acfMaxLagBP=resolvedWorkingSpanBP,
+                logDivisor=None if controlsApplied else chromLogDivisor,
             )
             glsEntry: dict[str, Any] = {
                 "intervals": chromIntervals,

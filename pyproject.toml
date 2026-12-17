@@ -9,7 +9,7 @@ description = "Multisample Consensus Peak Calling via Convex Optimization"
 readme = "README_PYPI.md"
 authors = [{name = "Nolan Holt Hamilton", email = "nolan.hamilton@unc.edu"}]
 license = "MIT"
-license-files = []
+license-files = ["LICENSE", "THIRD_PARTY_LICENSES.md"]
 requires-python = ">=3.10, <4"
 classifiers = [
     "Development Status :: 4 - Beta",
